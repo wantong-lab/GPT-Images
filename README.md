@@ -1,135 +1,52 @@
-# GPT Image Generator ✨
+# 文生图平台
 
-[![SvelteKit](https://img.shields.io/badge/SvelteKit-FF3E00?style=for-the-badge&logo=svelte&logoColor=white)](https://kit.svelte.dev/)
-[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-38B2AC?style=for-the-badge&logo=tailwind-css&logoColor=white)](https://tailwindcss.com/)
-[![OpenAI](https://img.shields.io/badge/OpenAI-412991?style=for-the-badge&logo=openai&logoColor=white)](https://openai.com/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+这个项目正在从纯浏览器 GPT-Images 改造为与 QuantumNous/new-api `v1.0.0-rc.20` 集成的全栈文生图平台。SvelteKit/Node 负责同源页面与 API，生成任务将由独立 Worker 通过 Docker 内网调用 New API。
 
-A modern web application built with SvelteKit and Tailwind CSS that allows users to generate stunning images using OpenAI's image generation models.
+## 开发状态
 
-**Website**: [https://gpt-images.ayfri.com](https://gpt-images.ayfri.com)
+当前分支已切换到 SvelteKit Node adapter，并建立了应用壳、结构化错误、日志和健康检查基础。数据库、队列、SSO、New API 集成和生成工作流仍在开发中，页面不会伪装这些功能已可用。
 
-![Screenshot of the application](static/screenshot.png)
+规格与设计入口：
 
-## New API integration design
+- [需求规格](docs/requirements.md)
+- [系统架构](docs/architecture.md)
+- [API 契约](docs/api-contracts.md)
+- [数据模型](docs/data-model.md)
+- [实施计划](docs/implementation-plan.md)
+- [决策记录](docs/decisions.md)
 
-The approved requirements and technical design for the full-stack New API integration are available in the [development documentation](docs/README.md). The integration described there has not been implemented yet.
+## 安全边界
 
-## Features
+- 不提供视频生成。
+- 不允许用户在浏览器输入或保存真实 API Key。
+- 浏览器最终只会提交 New API `token_id`；真实 Key 只允许在 Worker 内存中短暂存在。
+- Svelte 与 New API 使用独立的 PostgreSQL、Redis、session 和文件卷。
 
-*   **AI Image Generation**: Leverages OpenAI's powerful models to create images from text prompts.
-*   **API Key Management**: Securely stores your OpenAI API key in the browser's IndexedDB.
-*   **Image Gallery**: Displays previously generated images.
-*   **Regenerate Option**: Easily regenerate an image with the same prompt.
-*   **Usage Statistics**: Tracks usage information (details depend on implementation).
-*   **Responsive Design**: Adapts beautifully to different screen sizes thanks to Tailwind CSS.
-*   **Modern UI**: Clean and intuitive user interface built with Svelte.
-*   **SEO Optimized**: Includes comprehensive meta tags and Open Graph properties for better search engine visibility and social sharing.
+## 本地开发
 
-## Tech Stack
+工具链：
 
-*   **Framework**: SvelteKit
-*   **Styling**: Tailwind CSS
-*   **Language**: TypeScript
-*   **AI**: OpenAI API
-*   **Icons**: Lucide Svelte
-*   **Client-side Storage**: IndexedDB (via `idb` library)
-*   **Package Manager**: pnpm
-*   **Build Tool**: Vite
-
-## Getting Started
-
-### Prerequisites
-
-*   Node.js (v18 or higher recommended)
-*   pnpm (Install using `npm install -g pnpm`)
-*   An OpenAI API Key (Get one from [OpenAI Platform](https://platform.openai.com/))
-
-### Installation & Setup
-
-1.  **Clone the repository:**
-    ```bash
-    git clone https://github.com/Ayfri/gpt-images.git
-    cd gpt-images
-    ```
-
-2.  **Install dependencies:**
-    ```bash
-    pnpm install
-    ```
-
-3.  **Environment Variables (Optional):**
-    If the application requires environment variables (e.g., for a backend API key if implemented differently), create a `.env` file in the root directory based on `.env.example` (if provided).
-    ```
-    # Example .env file content
-    OPENAI_API_KEY="your_secret_key_here" # Usually handled client-side in this setup
-    ```
-    *Note: In the current setup, the API key seems to be managed client-side via the UI and stored in IndexedDB. Be mindful of security implications when handling API keys.*
-
-### Running the Development Server
+- Node.js `>=22.12.0`
+- Bun `1.3.13`
 
 ```bash
-pnpm run dev
+bun install --frozen-lockfile
+bun run dev
 ```
 
-This command starts a local development server. Open your browser and navigate to `http://localhost:5173` (or the port specified in the output).
-
-Enter your OpenAI API key in the application's UI to start generating images.
-
-### Building for Production
+基础验证：
 
 ```bash
-pnpm run build
+bun run check
+bun run test
+bun run build
 ```
 
-This command creates an optimized production build of your application in the `build` directory (or as configured in `svelte.config.js`).
+健康端点：
 
-### Previewing the Production Build
-
-```bash
-pnpm run preview
-```
-
-This command starts a local server to preview the production build.
-
-## Project Structure
-
-```
-gpt-images/
-├── .svelte-kit/      # SvelteKit build artifacts (generated)
-├── node_modules/     # Project dependencies (managed by pnpm)
-├── public/           # Static assets (favicon, images, etc.)
-├── src/
-│   ├── app.css       # Global CSS styles
-│   ├── app.html      # HTML template shell
-│   ├── assets/       # Static assets imported by modules
-│   ├── lib/          # Application library (components, utils, etc.)
-│   │   ├── components/ # Reusable Svelte components
-│   │   ├── db/         # Database interaction (IndexedDB)
-│   │   ├── services/   # API interactions (OpenAI)
-│   │   ├── stores/     # Svelte stores
-│   │   └── utils/      # Utility functions
-│   ├── routes/       # Application pages and endpoints
-│   │   ├── +layout.svelte # Root layout component
-│   │   └── +page.svelte   # Main page component
-│   └── ...           # Other SvelteKit files (hooks, service-worker)
-├── .gitignore        # Files/folders ignored by Git
-├── package.json      # Project metadata and dependencies
-├── pnpm-lock.yaml    # Exact dependency versions
-├── pnpm-workspace.yaml # pnpm workspace configuration
-├── postcss.config.js # PostCSS configuration
-├── README.md         # This file
-├── svelte.config.js  # SvelteKit configuration
-├── tailwind.config.js# Tailwind CSS configuration
-├── tsconfig.json     # TypeScript configuration
-├── tsconfig.node.json# TypeScript configuration for Node.js parts
-└── vite.config.ts    # Vite configuration
-```
-
-## Contributing
-
-Contributions are welcome! Please follow standard fork-and-pull-request workflows.
+- `GET /health/live`：进程存活检查。
+- `GET /health/ready`：依赖就绪检查；在 PostgreSQL、Redis 和文件存储接入前会返回 `503`。
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details (if applicable).
+本项目使用 [MIT License](LICENSE)。

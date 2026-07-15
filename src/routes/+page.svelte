@@ -1,55 +1,41 @@
 <script lang="ts">
-	import ApiKeyForm from '$lib/components/ApiKeyForm.svelte';
-	import ImageGenerator from '$lib/components/ImageGenerator.svelte';
-	import MediaGrid from '$lib/components/MediaGrid.svelte';
-	import UsageStats from '$lib/components/UsageStats.svelte';
-	import type { ImageRecord } from '$lib/stores/imageStore';
-
-	let currentPrompt = $state('');
-	let imageForEdit: ImageRecord | null = $state(null); // New state variable
-
-	function handleRegenerate(newPrompt: string) {
-		currentPrompt = newPrompt;
-		imageForEdit = null; // Clear imageForEdit when regenerating
-		// Scroll to form
-		const generatorElement = document.getElementById('generator-section');
-		if (generatorElement) {
-			generatorElement.scrollIntoView({ behavior: 'smooth' });
-		}
-	}
-
-	function handleEditImage(image: ImageRecord) {
-		imageForEdit = image;
-		// Scroll to form
-		const generatorElement = document.getElementById('generator-section');
-		if (generatorElement) {
-			generatorElement.scrollIntoView({ behavior: 'smooth' });
-		}
-	}
+	import { LockKeyhole } from '@lucide/svelte';
+	import GenerationWorkspace from '$lib/components/GenerationWorkspace.svelte';
+	import ServiceStatus from '$lib/components/ServiceStatus.svelte';
 </script>
 
-<div class="mb-10 text-center animate-slide-up">
-	<h1 class="text-4xl sm:text-5xl font-bold mb-4 tracking-tight">
-		<span class="gradient-text">Image Generator</span>
-	</h1>
-	<p class="text-gray-400 max-w-xl mx-auto leading-relaxed">
-		Generate images from text - or drag, paste, or click to attach reference images and let AI use them as a visual guide.
-	</p>
-</div>
+<svelte:head>
+	<title>文生图工作台</title>
+	<meta name="description" content="登录后创建和管理图片生成任务。" />
+</svelte:head>
 
-<div class="grid gap-8 grid-cols-1 md:grid-cols-3">
-	<div class="md:col-span-2">
-		<div id="generator-section" class="mb-8">
-			<ImageGenerator bind:prompt={currentPrompt} bind:imageToEdit={imageForEdit} />
-		</div>
+<section class="page-heading" aria-labelledby="page-title">
+	<p class="section-kicker">工作台</p>
+	<h1 id="page-title">文生图工作台</h1>
+	<p>创建、跟踪并管理图片任务。</p>
+</section>
 
-		<div>
-			<MediaGrid onEditImage={handleEditImage} onRegenerate={handleRegenerate} variant="image" />
-		</div>
-	</div>
+<div class="workspace-layout">
+	<GenerationWorkspace />
 
-	<div class="space-y-8">
-		<ApiKeyForm />
-		<UsageStats />
-	</div>
+	<aside class="side-rail" aria-label="账户与服务信息">
+		<section class="status-panel" aria-labelledby="session-status-title">
+			<div class="panel-heading">
+				<div class="heading-icon">
+					<LockKeyhole aria-hidden="true" size={17} strokeWidth={1.8} />
+				</div>
+				<div>
+					<h2 id="session-status-title">账户会话</h2>
+					<p>单点登录</p>
+				</div>
+			</div>
+			<div class="status-row">
+				<span class="status-dot status-idle"></span>
+				<span>未连接</span>
+			</div>
+			<p class="panel-copy">账户接入后将显示身份与存储配额。</p>
+		</section>
+
+		<ServiceStatus />
+	</aside>
 </div>
