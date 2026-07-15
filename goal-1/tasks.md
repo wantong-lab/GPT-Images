@@ -1,0 +1,45 @@
+# Goal 1 任务清单
+
+状态值：`pending`、`in_progress`、`completed`。
+
+## 执行纪律
+
+- 每次只有一个根任务处于 `in_progress`。
+- 每个任务完成前必须验证其完成标准，并检查是否有遗漏或回归。
+- 每个实现任务完成后创建独立 Git commit，并在“执行记录”中写入摘要和验证结果。
+- 每三个实现任务后执行一次大型 debug 循环。
+- 不回滚用户或其他团队成员的无关改动。
+
+## 任务
+
+| ID | 状态 | 任务 | 独立验证 | 执行记录 |
+| --- | --- | --- | --- | --- |
+| T01 | completed | 固化文档基线、Goal 文件、开发分支、团队边界和工具链 | 文档链接/格式检查；工作树范围确认；基线 commit | 创建 `codex/new-api-image-platform`；组建后端、New API、前端/QA 三名负责人并完成只读审计；修正 SSO state/bootstrap、Redis fail-closed、attempt/净扣费、全局并发等契约；`bun run check` 0 错误，基线 build 成功；文档链接、围栏和空白检查通过。 |
+| T02 | pending | 删除视频与浏览器 Key，切换 SvelteKit Node，并建立应用壳、错误和健康检查 | `rg` 无视频/API Key 可达代码；check/build；健康接口测试 | 待填写 |
+| T03 | pending | 建立 PostgreSQL 迁移、数据访问层、Redis/BullMQ 和安全文件存储 | 迁移测试；Redis/DB 连接测试；文件安全单测 | 待填写 |
+| T04 | pending | 大型 Debug 循环 1：基础层、依赖、构建和安全扫描 | 全量 check/test/build；依赖审计；代码审查 | 待填写 |
+| T05 | pending | 实现 Svelte session、CSRF、角色授权、HMAC 客户端和 URL 安全校验 | 会话/降权/CSRF/HMAC/SSRF 单元与集成测试 | 待填写 |
+| T06 | pending | 实现 New API rc.20 后端 overlay：选项、SSO、用户、Token、模型、Key 和日志接口 | Go 测试；HMAC/票据/权限契约测试；固定 commit 校验 | 待填写 |
+| T07 | pending | 实现 New API rc.20 前端 overlay：侧边栏、系统设置、SUPER_ADMIN 可见性和登出联动 | typecheck/build；选项序列化测试；角色 UI 测试 | 待填写 |
+| T08 | pending | 大型 Debug 循环 2：跨系统身份、Token 和 New API 构建 | SSO/Token 端到端契约；Key 泄漏扫描；双端构建 | 待填写 |
+| T09 | pending | 实现上传验证、幂等任务提交、队列限制和配额预留 | 恶意文件、参数组合、并发幂等和配额集成测试 | 待填写 |
+| T10 | pending | 实现 Worker generations/edits、多参考图、蒙版、重试、uncertain 和扣费关联 | mock 上游故障矩阵；Worker 重启/断线测试；结果校验 | 待填写 |
+| T11 | pending | 实现历史、鉴权图片、配额展示、取消、删除、保留和清理协调器 | 对象级授权；删除结算；24 小时/保留时间测试 | 待填写 |
+| T12 | pending | 大型 Debug 循环 3：任务状态、计费风险、Redis 恢复和文件一致性 | 故障注入；DB/Redis/文件对账；全量测试 | 待填写 |
+| T13 | pending | 实现用户生成界面与 ADMIN/SUPER_ADMIN 管理界面和审计访问 | 组件测试；字段级接口权限；操作审计验证 | 待填写 |
+| T14 | pending | 提供 Docker 镜像、通用 Compose、迁移命令、Secret 示例和运行手册 | Compose config；镜像构建；网络/卷隔离检查 | 待填写 |
+| T15 | pending | 补齐单元、集成、New API 契约和故障注入测试 | 覆盖需求矩阵；无跳过关键测试；重复运行稳定 | 待填写 |
+| T16 | pending | 大型 Debug 循环 4：容器化全栈、权限、上传和依赖安全 | 干净环境启动；全量测试；依赖/密钥/权限审查 | 待填写 |
+| T17 | pending | 完成 Playwright 用户流程、桌面/移动端视觉和可访问性验收 | 截图、像素非空、无重叠、键盘和错误状态测试 | 待填写 |
+| T18 | pending | 执行安全与可靠性专项审计并修复发现 | SSRF/CSRF/IDOR/Key/重复计费/资源耗尽审计 | 待填写 |
+| T19 | pending | 执行逐条需求完成审计，更新 README、运行和升级文档 | 需求到证据映射无缺项；文档与实现一致 | 待填写 |
+| T20 | pending | 最终大型 Debug 循环和发布验收 | 全仓库构建/测试/E2E/容器/安全检查全部通过 | 待填写 |
+
+## 最终完成条件
+
+- T01-T20 全部为 `completed`，且每个任务有执行记录和验证证据。
+- `docs/requirements.md` 中 12 个验收场景全部有直接测试或运行证据。
+- New API 自定义镜像严格基于指定 commit，并可重复构建。
+- 浏览器、日志、PostgreSQL 和 Redis 中没有真实 API Key。
+- 用户、ADMIN 和 SUPER_ADMIN 的接口与页面权限均通过负向测试。
+- 标准 Docker 环境可以从空卷启动并完成迁移、SSO mock、任务和文件流程。

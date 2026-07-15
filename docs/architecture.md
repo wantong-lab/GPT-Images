@@ -1,0 +1,275 @@
+# 文生图平台系统架构
+
+## 用两个独立系统承担不同职责
+
+New API 是身份、角色、API Key 和实际计费的唯一来源。文生图系统拥有自己的会话、任务、队列、配额和文件。两个系统只通过受保护的内部 HTTP 接口合作。
+
+```mermaid
+flowchart LR
+    B["浏览器"]
+    CF1["New API 公网域名"]
+    CF2["文生图公网域名"]
+
+    subgraph NA["New API 独立栈"]
+        N["new-api"]
+        NP[("new-api-postgres")]
+        NR[("new-api-redis")]
+    end
+
+    subgraph IMG["文生图独立栈"]
+        W["image-web / SvelteKit Node"]
+        Q["image-worker / BullMQ"]
+        IP[("image-postgres")]
+        IR[("image-redis")]
+        F[("image-files")]
+    end
+
+    B --> CF1 --> N
+    B --> CF2 --> W
+    W --> IP
+    W --> IR
+    W --> F
+    Q --> IP
+    Q --> IR
+    Q --> F
+    N --> NP
+    N --> NR
+
+    W -- "受保护的内部 HTTP" --> N
+    Q -- "图片请求与内部 HTTP" --> N
+```
+
+隔离要求：
+
+- 两套 PostgreSQL 不共享实例、数据库或凭据。
+- 两套 Redis 不共享实例、逻辑库或 Key 空间。
+- 两套系统不共享 session、Cookie 密钥或文件卷。
+- 共享 Docker 网络只连接 `new-api`、`image-web` 和 `image-worker`。
+- PostgreSQL、Redis 和文件存储不加入共享网络。
+- 浏览器不能访问 New API Docker 内网地址。
+
+## 让每个组件只掌握必要信息
+
+| 组件 | 可以掌握 | 不能掌握或持久化 |
+| --- | --- | --- |
+| 浏览器 | 用户信息、Key 元数据、`token_id`、任务和图片 ID | 真实 API Key、真实文件路径、内部地址 |
+| image-web | Svelte 会话、用户角色、任务元数据、配置 | 真实 API Key、New API session |
+| image-worker | 单次任务执行期间的真实 API Key | 长期 Key、其他用户会话、管理设置写权限 |
+| New API | 用户、角色、Token、扣费日志、SSO 票据 | 文生图文件和文生图数据库 |
+| image-postgres | 文生图用户镜像、会话摘要、任务、配额、文件元数据 | 真实 API Key、New API 密码 |
+| image-redis | BullMQ 状态、短期锁和限流数据 | 权威任务历史、长期会话、真实 API Key |
+
+服务间使用两把独立密钥：
+
+- SSO 服务密钥：供 `image-web` 兑换票据、验证用户和读取 Token 元数据。
+- Worker 服务密钥：供 `image-worker` 在执行前读取真实 Key 和查询扣费日志。
+
+密钥通过文件挂载提供给容器，应用只读取 `*_FILE` 路径。首期不把密钥值放进环境变量或管理页面。
+
+Svelte 还需要 `NEW_API_BOOTSTRAP_INTERNAL_URL`。它是部署时提供的恢复地址，只用于登录握手和持久化配置失效后的管理员恢复；普通生成始终使用 SUPER_ADMIN 保存并测试通过的内网地址。
+
+## 通过一次性票据建立 Svelte 会话
+
+```mermaid
+sequenceDiagram
+    participant U as 浏览器
+    participant N as New API
+    participant R as New API Redis
+    participant W as image-web
+    participant P as image-postgres
+
+    U->>N: GET /api/image-sso/authorize
+    N->>N: 仅 session 鉴权并实时读取数据库用户
+    N->>R: 保存 login-init 摘要，TTL 60 秒
+    N-->>U: 302 到 Svelte /auth/start?request=...
+    U->>W: GET /auth/start?request=...
+    W->>W: 生成 state，保存 HttpOnly state Cookie
+    W->>N: bootstrap 内网绑定 request + state 摘要
+    N-->>W: 固定 New API 公网 authorize URL
+    W-->>U: 303 回 New API authorize
+    U->>N: GET authorize?request=...&state=...
+    N->>R: 消费 login-init，保存绑定 state 的票据
+    N-->>U: 302 到 Svelte /auth/callback?ticket=...&state=...
+    U->>W: GET /auth/callback?ticket=...&state=...
+    W->>W: 常量时间验证 state Cookie
+    W->>N: bootstrap 内网兑换票据 + SSO HMAC
+    N->>R: 原子读取并删除票据
+    N-->>W: 用户 ID、用户名、角色和状态
+    W->>P: 更新用户镜像并创建会话摘要
+    W-->>U: 设置 HttpOnly Cookie，303 到 /
+```
+
+票据使用 256 位以上的不可预测随机值。它是一次性 opaque token，不承载可由浏览器解码的用户信息。
+
+New API 的集成路由要求自己的 Redis 可用。Redis 未配置或运行异常时，不得退化为进程内 ticket/nonce 存储，因为多实例和重启会破坏一次性语义。
+
+Svelte 会话规则：
+
+- Cookie 只保存随机 session token。
+- PostgreSQL 只保存 session token 的密码学哈希。
+- 会话 8 小时滑动续期。
+- 每 5 分钟通过 New API 内部接口重新验证用户。
+- 角色下降时立即按新角色授权，用户无效时撤销会话。
+- 回调成功后立即跳转到无票据 URL，并发送 `Referrer-Policy: no-referrer`。
+- `/api/v1/me` 通过同源 JSON 返回当前 CSRF 原始 token；PostgreSQL 只保存其哈希，前端只放内存。
+
+## 在提交阶段完成校验和空间预留
+
+```mermaid
+sequenceDiagram
+    participant U as 浏览器
+    participant W as image-web
+    participant N as New API
+    participant P as image-postgres
+    participant R as image-redis
+    participant F as image-files
+
+    U->>W: POST /api/v1/jobs（参数、token_id、输入文件）
+    W->>W: 验证 session、CSRF、文件、参数和并发限制
+    W->>N: 内网验证用户、Token 归属和可用模型
+    W->>P: 事务锁定配额账户并预留空间
+    W->>F: 写入临时输入文件
+    W->>P: 创建 queued 任务和输入元数据
+    W->>R: 投递 BullMQ job_id
+    W-->>U: 202 Accepted + job_id
+```
+
+提交使用幂等键。同一用户用相同幂等键和相同请求重试时返回原任务；相同幂等键对应不同请求时返回冲突，防止浏览器重发造成重复计费。
+
+数据库事务是创建任务和预留配额的权威步骤。Redis 投递失败时，任务仍保留为 `queued`，后台协调器会重新投递。
+
+## Worker 只在执行时取得真实 Key
+
+```mermaid
+sequenceDiagram
+    participant Q as image-worker
+    participant P as image-postgres
+    participant N as New API
+    participant F as image-files
+
+    Q->>P: 原子领取 queued 任务
+    Q->>N: 再次验证用户和 token_id
+    N-->>Q: 短暂返回真实 Key
+    Q->>N: POST /v1/images/generations 或 /v1/images/edits
+    N-->>Q: 图片结果与 request_id
+    Q->>F: 原子写入生成文件
+    Q->>P: 保存图片元数据并用实际字节结算配额
+    Q->>N: 按 request_id 查询实际扣费日志
+    Q->>P: 保存扣费元数据，不保存 Key
+    Q->>P: 标记 succeeded
+```
+
+Worker 读取 Key 后不能记录请求头、完整 SDK 配置或未经清洗的异常对象。图片响应既可能包含 base64，也可能包含临时 URL；临时 URL 只能由 Worker 下载，并执行大小、内容类型和重定向限制。
+
+每次上游尝试单独写入 `job_attempts`。一个任务可以有多个 `request_id` 和多笔 consume/refund 日志，不能只在任务行保存最后一次调用。
+
+## 用 PostgreSQL 约束任务状态
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued
+    queued --> processing: Worker 原子领取
+    queued --> cancelled: 用户取消
+    queued --> failed: Key 或参数失效
+    processing --> succeeded: 文件与配额结算成功
+    processing --> failed: 明确的业务失败
+    processing --> uncertain: 请求发出后超时或断线
+    processing --> cancelled: 尽力取消，迟到结果丢弃
+    uncertain --> queued: 用户确认手动重试，创建新任务
+    failed --> queued: 用户手动重试，创建新任务
+```
+
+“手动重试”不会把原任务改回 `queued`，而是创建带 `retry_of_job_id` 的新任务。原任务保留其计费和故障证据。
+
+状态转换必须使用带旧状态条件的 SQL 更新。例如，只有 `queued` 可以被领取为 `processing`。这能阻止两个 Worker 同时执行同一任务。
+
+## 根据是否可能重复计费决定重试
+
+| 失败位置 | 自动重试 | 目标状态 |
+| --- | --- | --- |
+| 请求尚未建立连接 | 可以 | `queued` 或继续当前 attempt |
+| New API 明确标记未转发的 429/502/503 | 最多 2 次，带退避 | 仍失败则 `failed` |
+| 无“未转发”标记的 429/502/503 | 禁止 | `uncertain` |
+| 请求已发送后断线 | 禁止 | `uncertain` |
+| 30 分钟内部超时 | 禁止 | `uncertain` |
+| Key 被删除、禁用或过期 | 禁止 | `failed` |
+| 上游内容安全拒绝 | 禁止 | `failed` |
+| 文件落盘失败 | 不重新调用上游 | 保留可恢复信息并进入 `failed` 或人工处理 |
+
+每次上游调用都记录 attempt、时间和 `request_id`。错误信息必须经过分类和清洗，不能保存完整上游响应。
+
+New API 的“未转发”标记只能由请求进入上游 relay 前的受控错误路径写入。Worker 不能根据普通网络错误、状态码或错误文本自行推断。
+
+## 把 PostgreSQL 作为队列恢复来源
+
+BullMQ 负责高效排队，但不是权威任务历史。
+
+- Worker 启动时把超过租约时间仍为 `processing` 的任务转为 `uncertain`。
+- 协调器定期查找 PostgreSQL 中没有对应 BullMQ job 的 `queued` 任务并重新投递。
+- Redis 丢失后可以从 PostgreSQL 恢复排队任务。
+- Redis 启用 AOF 可以减少重启丢失，但不能替代 PostgreSQL 恢复逻辑。
+- 已经进入 `uncertain` 的任务不会自动重新投递。
+- BullMQ/Redis 维护队列级全局并发槽位，使默认并发 4 在多个 Worker 副本之间共同生效。
+
+## 用文件状态和数据库状态共同保护结果
+
+生成文件采用“临时文件写入、校验、原子重命名、数据库提交”的顺序。数据库只保存相对存储键，任何接口都不能返回宿主机路径。
+
+文件生命周期：
+
+```text
+上传输入 -> 临时输入文件 -> 任务终态后 24 小时删除
+生成响应 -> 临时输出文件 -> 校验并原子提交 -> 长期结果文件
+用户删除 -> pending_delete -> 文件删除成功 -> 释放配额
+```
+
+图片内容通过鉴权接口流式返回。下载响应使用明确的 MIME、`Content-Disposition`、`X-Content-Type-Options: nosniff` 和私有缓存策略。
+
+## 在一个事务中维护配额
+
+配额账户包含实际使用量、临时文件量和预留量。提交任务时锁定用户配额行，检查：
+
+```text
+实际使用 + 临时文件 + 已预留 + 本次预留 <= 有效配额
+```
+
+有效配额优先使用用户覆盖值，否则使用全局默认值。无限制用户跳过上限比较，但仍记录实际字节。
+
+如果实际输出超过预留，任务仍提交成功并把账户标记为超额；后续提交被拒绝，直到用户删除文件或管理员提高配额。
+
+## 限制配置地址形成的 SSRF 风险
+
+保存和请求 New API 地址时执行以下检查：
+
+- 公网 origin 必须是 HTTPS。
+- 内网地址必须解析为允许的 Docker 服务名或私有网络地址。
+- 阻止 loopback、link-local、云元数据地址和地址解析变化导致的绕过。
+- 每次连接都校验最终目标，不自动跟随重定向。
+- `Authorization` 只能发往配置的精确 origin。
+- 管理员连接测试使用无 Key 的状态接口；涉及 Key 的测试由 Worker 服务身份执行。
+
+## 让 Cloudflare 只处理短生命周期请求
+
+文生图公网子域名可以启用 Cloudflare 代理，但浏览器请求必须满足：
+
+- 任务提交在完成本地校验、持久化和入队后立即返回。
+- 状态轮询是短请求。
+- 图片内容是已经生成的本地文件流。
+- 上游 30 分钟超时只存在于 Worker 到 New API Docker 内网链路。
+
+## 通过顶层导航完成跨子域退出
+
+New API 先结束自己的 session，再让浏览器顶层导航到配置好的 Svelte `/auth/logout`。Svelte 清除当前会话后只重定向到数据库中保存并校验过的 New API 公网 origin。整个流程不使用 CORS fetch，也不接受查询参数中的任意 `return_to`。
+
+如果联动导航失败，Svelte 的 5 分钟用户状态复验仍会撤销失效会话。
+
+## 区分存活、就绪和生成暂停
+
+- liveness 只证明进程事件循环可响应。
+- readiness 检查 PostgreSQL、文生图 Redis 和文件卷，供流量入口判断服务能否提供基本页面、历史和管理能力。
+- New API 生成地址无效或 `generation_service_paused = true` 只阻止新任务，不让 readiness 失败；管理员必须仍能登录并修复配置。
+- New API 集成自己的 Redis 不可用时，SSO/内部接口返回 503，但不能让 New API 其他既有功能被文生图集成拖垮。
+
+## 保持首期部署方式中立
+
+首期要求提供标准 Docker 镜像和通用 Compose 开发环境，但不写死 1Panel 路径、面板字段或反向代理操作。后续 1Panel 编排只负责把已定义的服务、卷、密钥和网络映射到实际 VPS，不改变应用契约。

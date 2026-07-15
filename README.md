@@ -11,6 +11,10 @@ A modern web application built with SvelteKit and Tailwind CSS that allows users
 
 ![Screenshot of the application](static/screenshot.png)
 
+## New API integration design
+
+The approved requirements and technical design for the full-stack New API integration are available in the [development documentation](docs/README.md). The integration described there has not been implemented yet.
+
 ## Features
 
 *   **AI Image Generation**: Leverages OpenAI's powerful models to create images from text prompts.
