@@ -96,6 +96,7 @@ export class NewApiWebClient {
 		const response = prepareSchema.safeParse(
 			await this.#post(`${INTERNAL_ROOT}/sso/prepare`, {
 				request,
+				state,
 				state_hash: Buffer.from(stateHash).toString('hex')
 			})
 		);

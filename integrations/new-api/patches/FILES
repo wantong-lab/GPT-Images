@@ -1,0 +1,15 @@
+controller/image_integration.go
+controller/image_integration_test.go
+controller/model.go
+controller/option.go
+middleware/auth.go
+middleware/image_integration.go
+middleware/image_integration_test.go
+middleware/image_secret_owner_other.go
+middleware/image_secret_owner_unix.go
+model/ability.go
+model/image_integration.go
+model/option.go
+router/api-router.go
+router/image_integration_test.go
+types/error.go

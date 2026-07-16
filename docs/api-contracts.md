@@ -71,6 +71,10 @@ Svelte 绑定 state 后的第二次请求：
 
 New API Redis 未启用或不可用时，两阶段 authorize 都返回 503。
 
+### `GET /api/image-sso/logout`
+
+供 New API 两套前端的退出按钮进行浏览器顶层导航。该路由先清除 New API session，再从服务端配置读取并校验 `ImageGenerationPublicUrl`，固定 `302` 到 `${ImageGenerationPublicUrl}/auth/logout`；不能接受 `return_to` 或任何其他查询参数。模块开关关闭后仍应执行该联动，以清理此前已经建立的 Svelte session；只有地址缺失或损坏时才回退到 New API 登录页。
+
 ### `GET /api/image-integration/settings`
 
 权限：New API `RootAuth`。
@@ -82,6 +86,10 @@ New API Redis 未启用或不可用时，两阶段 authorize 都返回 503。
 权限：New API `RootAuth`。
 
 在一个数据库事务中原子更新 `SidebarModulesAdmin.chat.image_generation` 和 `ImageGenerationPublicUrl`。URL 校验失败或任一选项保存失败时整体回滚，不能出现模块开启但 URL 未保存的中间状态。
+
+通用 `/api/option/` 保存 `SidebarModulesAdmin` 时必须在服务端保留当前 `chat.image_generation`，并与专用更新使用同一把事务锁；前端缓存刷新只能改善体验，不能作为防止专用开关被旧表单覆盖的唯一保障。
+
+两套 New API 前端只在 `chat.enabled` 和 `chat.image_generation` 都是布尔值 `true` 时显示文生图入口；损坏或类型错误的管理员配置必须 fail closed。用户侧的 `false`、`"false"` 或 `"0"` 都只能进一步隐藏入口。入口只接受 New API 的有效登录角色 `1/10/100`，配置界面则必须精确匹配 `SUPER_ADMIN = 100`。
 
 ## New API 内部接口使用 HMAC 服务身份
 
@@ -121,7 +129,7 @@ SHA256_HEX(BODY)
 
 权限：`web`，通过 `NEW_API_BOOTSTRAP_INTERNAL_URL` 调用。
 
-请求包含 login-init `request` 和 Svelte 生成的 `state_hash`。New API 验证 request 尚未过期，把 state 摘要绑定到该登录请求，并返回固定的 New API 公网 authorize URL。响应中的 URL 来自服务端配置，不接受浏览器传入 origin。
+请求包含 login-init `request`、Svelte 生成的原始 `state` 和 `state_hash`。New API 必须验证 `SHA-256(state) == state_hash`，再确认 request 尚未过期并把 state 摘要绑定到该登录请求。返回的固定 New API 公网 authorize URL 携带原始 `state`，其 origin 来自服务端 `ServerAddress` 配置，不接受浏览器传入 origin。
 
 ### `POST /api/image-internal/v1/sso/exchange`
 

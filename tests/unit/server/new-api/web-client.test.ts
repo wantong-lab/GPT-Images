@@ -27,6 +27,7 @@ describe('New API web identity client', () => {
 		await expect(client.prepareSso(request, state)).resolves.toContain('/api/image-sso/authorize?');
 		expect(postJson).toHaveBeenCalledWith('/api/image-internal/v1/sso/prepare', {
 			request,
+			state,
 			state_hash: expect.stringMatching(/^[0-9a-f]{64}$/)
 		});
 	});
