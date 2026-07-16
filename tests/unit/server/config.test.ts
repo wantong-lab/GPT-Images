@@ -13,6 +13,30 @@ describe('server config', () => {
 
 	it('rejects an invalid configured origin', () => {
 		expect(() => parseConfig({ APP_ORIGIN: 'not-a-url' })).toThrow();
+		expect(() => parseConfig({ APP_ORIGIN: 'https://images.example/path' })).toThrow();
+		expect(() => parseConfig({ APP_ORIGIN: 'http://images.example', NODE_ENV: 'production' })).toThrow();
+	});
+
+	it('normalizes safe origins and rejects dangerous bootstrap URLs', () => {
+		expect(
+			parseConfig({
+				APP_ORIGIN: 'https://Images.Example:443',
+				NEW_API_BOOTSTRAP_INTERNAL_URL: 'http://new-api:3000'
+			})
+		).toMatchObject({
+			appOrigin: 'https://images.example',
+			newApiBootstrapInternalUrl: 'http://new-api:3000'
+		});
+
+		for (const value of [
+			'file:///etc/passwd',
+			'http://user:password@new-api:3000',
+			'http://127.0.0.1:3000',
+			'http://169.254.169.254:3000',
+			'https://new-api:3000/path?query=1'
+		]) {
+			expect(() => parseConfig({ NEW_API_BOOTSTRAP_INTERNAL_URL: value }), value).toThrow();
+		}
 	});
 
 	it('tracks whether production supplied an explicit storage volume path', () => {

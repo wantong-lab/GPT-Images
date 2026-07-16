@@ -1,8 +1,19 @@
-import { describe, expect, it } from 'vitest';
-import { handle } from '../../../src/hooks.server';
+import { describe, expect, it, vi } from 'vitest';
+import { createHandle, handle } from '../../../src/hooks.server';
+
+function cookies(value?: string) {
+	return {
+		delete: vi.fn(),
+		get: vi.fn().mockReturnValue(value),
+		getAll: vi.fn(),
+		serialize: vi.fn(),
+		set: vi.fn()
+	};
+}
 
 function eventWithRequestId(requestId?: string) {
 	return {
+		cookies: cookies(),
 		locals: {} as App.Locals,
 		request: new Request('https://images.example.test/workspace', {
 			headers: requestId ? { 'X-Request-Id': requestId } : undefined
@@ -48,5 +59,42 @@ describe('server hooks', () => {
 				}
 			} as never)
 		).rejects.toBe(controlFlow);
+	});
+
+	it('does not load sessions for any health probe', async () => {
+		const authLoader = vi.fn();
+		const healthHandle = createHandle(authLoader);
+		const event = {
+			...eventWithRequestId(),
+			url: new URL('https://images.example.test/health/live')
+		};
+		await healthHandle({ event, resolve: async () => new Response('ok') } as never);
+		expect(authLoader).not.toHaveBeenCalled();
+		expect(event.locals.auth).toEqual({ clearCookie: false, kind: 'anonymous' });
+	});
+
+	it('refreshes an authenticated session cookie without exposing it to locals', async () => {
+		const sessionToken = 'a'.repeat(43);
+		const cookieJar = cookies(sessionToken);
+		const authLoader = vi.fn().mockResolvedValue({
+			csrfToken: 'c'.repeat(43),
+			kind: 'authenticated',
+			refreshCookie: true,
+			sessionExpiresAt: new Date('2026-07-16T18:00:00Z'),
+			sessionId: crypto.randomUUID(),
+			storage: { quotaBytes: 1, reservedBytes: 0, resultBytes: 0, temporaryBytes: 0, unlimited: false },
+			user: { id: crypto.randomUUID(), newApiUserId: 1, role: 1, username: 'user' }
+		});
+		const authHandle = createHandle(authLoader);
+		const event = { ...eventWithRequestId(), cookies: cookieJar };
+		await authHandle({ event, resolve: async () => new Response('ok') } as never);
+
+		expect(authLoader).toHaveBeenCalledWith(sessionToken);
+		expect(cookieJar.set).toHaveBeenCalledWith(
+			'__Host-gpt_images_session',
+			sessionToken,
+			expect.objectContaining({ httpOnly: true, path: '/', secure: true })
+		);
+		expect(JSON.stringify(event.locals)).not.toContain(sessionToken);
 	});
 });

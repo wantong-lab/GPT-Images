@@ -1,3 +1,5 @@
+import type { RequestAuth } from '$lib/server/auth/types';
+
 declare global {
 	namespace App {
 		interface Error {
@@ -8,6 +10,7 @@ declare global {
 		}
 
 		interface Locals {
+			auth: RequestAuth;
 			requestId: string;
 		}
 	}

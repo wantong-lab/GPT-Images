@@ -49,6 +49,21 @@ describe('server logging redaction', () => {
 		expect(input.context.payload.apiKey).toBe('sk-nested-secret');
 	});
 
+	it('redacts SSO state, nonce and HMAC signatures', () => {
+		expect(
+			redactSensitiveValue({
+				headers: { 'X-Image-Nonce': 'nonce-value', 'X-Image-Signature': 'signature-value' },
+				state: 'browser-state'
+			})
+		).toEqual({
+			headers: { 'X-Image-Nonce': '[REDACTED]', 'X-Image-Signature': '[REDACTED]' },
+			state: '[REDACTED]'
+		});
+		expect(redactSensitiveText('https://app.test/callback?state=secret-state&nonce=secret-nonce')).not.toContain(
+			'secret-state'
+		);
+	});
+
 	it('handles circular structures without throwing', () => {
 		const input: Record<string, unknown> = {};
 		input.self = input;

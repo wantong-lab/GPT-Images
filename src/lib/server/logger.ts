@@ -15,22 +15,27 @@ const REDACT_PATHS = [
 	'headers.cookie',
 	'hmac',
 	'key',
+	'nonce',
 	'password',
 	'redisUrl',
 	'req.headers.authorization',
 	'req.headers.cookie',
 	'secret',
 	'sessionToken',
+	'signature',
+	'state',
 	'ticket',
-	'token'
+	'token',
+	'x-image-nonce',
+	'x-image-signature'
 ];
-const SENSITIVE_FIELD = /^(?:api[_-]?key|authorization|connection[_-]?string|cookie|csrf[_-]?token|database[_-]?url|hmac|key|password|private[_-]?key|redis[_-]?url|refresh[_-]?token|secret|session[_-]?token|ticket|token)$/i;
+const SENSITIVE_FIELD = /^(?:api[_-]?key|authorization|connection[_-]?string|cookie|csrf[_-]?token|database[_-]?url|hmac|key|nonce|password|private[_-]?key|redis[_-]?url|refresh[_-]?token|secret|session[_-]?token|signature|state|ticket|token|x-image-(?:nonce|signature))$/i;
 
 const sensitiveTextPatterns: ReadonlyArray<readonly [RegExp, string]> = [
 	[/\bBearer\s+[^\s,;]+/gi, REDACTED],
 	[/\bsk-[A-Za-z0-9_-]{8,}\b/g, REDACTED],
 	[/\b((?:postgres(?:ql)?|rediss?):\/\/)[^\s/@]+@/gi, `$1${REDACTED}@`],
-	[/([?&](?:ticket|token|key|secret|password)=)[^&#\s]+/gi, `$1${REDACTED}`],
+	[/([?&](?:ticket|token|key|secret|password|state|nonce|signature)=)[^&#\s]+/gi, `$1${REDACTED}`],
 	[/((?:authorization|cookie|password)\s*[:=]\s*)[^\s,;]+/gi, `$1${REDACTED}`]
 ];
 

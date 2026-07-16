@@ -4,7 +4,7 @@
 
 ## 开发状态
 
-当前分支已切换到 SvelteKit Node adapter，并建立了应用壳、结构化错误、日志、健康检查、PostgreSQL 迁移、Redis/BullMQ 队列基础和私有文件存储。SSO、New API 集成和生成工作流仍在开发中，页面不会伪装这些功能已可用。
+当前分支已切换到 SvelteKit Node adapter，并建立了应用壳、结构化错误、日志、健康检查、PostgreSQL 迁移、Redis/BullMQ 队列基础、私有文件存储，以及 Svelte 独立会话、CSRF、角色授权、HMAC 内部客户端和私网 URL 校验。New API overlay 和生成工作流仍在开发中，因此 SSO 尚不能端到端使用，页面不会伪装这些功能已可用。
 
 规格与设计入口：
 
@@ -47,6 +47,12 @@ bun run build
 
 - `GET /health/live`：进程存活检查。
 - `GET /health/ready`：依赖就绪检查；在 PostgreSQL、Redis 和文件存储接入前会返回 `503`。
+
+身份端点：
+
+- `GET /auth/start`、`GET /auth/callback`：New API 两阶段 SSO 入口与回调。
+- `GET /auth/logout`、`POST /api/v1/auth/logout`：联动退出与同源 CSRF 保护退出。
+- `GET /api/v1/me`：当前 Svelte 会话、角色、CSRF token 和存储摘要。
 
 ## License
 
