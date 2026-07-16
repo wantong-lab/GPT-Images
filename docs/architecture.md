@@ -47,6 +47,7 @@ flowchart LR
 - 共享 Docker 网络只连接 `new-api`、`image-web` 和 `image-worker`。
 - PostgreSQL、Redis 和文件存储不加入共享网络。
 - 浏览器不能访问 New API Docker 内网地址。
+- 文件卷根由部署预先创建为 `0700`，只挂载给受控的 image-web/image-worker；同 UID 卷写权限属于可信组件边界，不向不可信 sidecar 开放。
 
 ## 让每个组件只掌握必要信息
 
@@ -207,6 +208,7 @@ BullMQ 负责高效排队，但不是权威任务历史。
 - Worker 启动时把超过租约时间仍为 `processing` 的任务转为 `uncertain`。
 - 协调器定期查找 PostgreSQL 中没有对应 BullMQ job 的 `queued` 任务并重新投递。
 - Redis 丢失后可以从 PostgreSQL 恢复排队任务。
+- 恢复扫描按 `(created_at, id)` keyset 分页遍历全部 queued，不能让前一页仍存在的任务饿死后续缺失任务。
 - Redis 启用 AOF 可以减少重启丢失，但不能替代 PostgreSQL 恢复逻辑。
 - 已经进入 `uncertain` 的任务不会自动重新投递。
 - BullMQ/Redis 维护队列级全局并发槽位，使默认并发 4 在多个 Worker 副本之间共同生效。

@@ -10,6 +10,22 @@ describe('server logging redaction', () => {
 		expect(redacted).not.toContain('opaque');
 	});
 
+	it('redacts PostgreSQL and Redis credentials in fields and free text', () => {
+		const input = {
+			databaseUrl: 'postgresql://app:db-password@postgres:5432/image',
+			nested: {
+				connectionString: 'redis://default:redis-password@redis:6379/0',
+				message: 'connect postgresql://app:db-password@postgres:5432/image?password=query-secret'
+			}
+		};
+
+		const redacted = JSON.stringify(redactSensitiveValue(input));
+		expect(redacted).not.toContain('db-password');
+		expect(redacted).not.toContain('redis-password');
+		expect(redacted).not.toContain('query-secret');
+		expect(redacted).toContain('[REDACTED]');
+	});
+
 	it('sanitizes error messages and stacks', () => {
 		const serialized = serializeError(new Error('failed with sk-abcdefgh12345678'));
 

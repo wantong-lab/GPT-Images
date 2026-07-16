@@ -16,7 +16,7 @@
 | --- | --- | --- | --- | --- |
 | T01 | completed | 固化文档基线、Goal 文件、开发分支、团队边界和工具链 | 文档链接/格式检查；工作树范围确认；基线 commit | 创建 `codex/new-api-image-platform`；组建后端、New API、前端/QA 三名负责人并完成只读审计；修正 SSO state/bootstrap、Redis fail-closed、attempt/净扣费、全局并发等契约；`bun run check` 0 错误，基线 build 成功；文档链接、围栏和空白检查通过。 |
 | T02 | completed | 删除视频与浏览器 Key，切换 SvelteKit Node，并建立应用壳、错误和健康检查 | `rg` 无视频/API Key 可达代码；check/build；健康接口测试 | 删除视频、浏览器 OpenAI/Key、IndexedDB/OPFS 可达实现和 Cloudflare adapter；切换 adapter-node，建立明确禁用的工作台壳、request ID、安全头、结构化错误、递归日志脱敏及 live/ready 探针；用 Bun 1.3.13 重建锁文件并通过 frozen install、`svelte-check` 0 错误/0 警告、13 个单测、Node 生产构建；实际运行验证 live=200、ready=503、首页=200 且安全头/request ID 正确；残留和凭据扫描通过。 |
-| T03 | pending | 建立 PostgreSQL 迁移、数据访问层、Redis/BullMQ 和安全文件存储 | 迁移测试；Redis/DB 连接测试；文件安全单测 | 待填写 |
+| T03 | completed | 建立 PostgreSQL 迁移、数据访问层、Redis/BullMQ 和安全文件存储 | 迁移测试；Redis/DB 连接测试；文件安全单测 | 建立 PostgreSQL 17 forward-only checksum/advisory-lock 迁移、事务/健康/queued 查询层和严格业务约束；建立最小 BullMQ payload、脱敏错误处理、终态保留与 PostgreSQL keyset 全量恢复协调器；建立 `0700` 预置卷、安全相对键、原子 no-clobber 写入、鉴权流读取、完整像素解码和输入/输出资源上限；readiness 接入 DB/Redis/文件卷并对漏挂 fail-closed。Bun 1.3.13 下 `svelte-check` 0/0、79 个单元测试、fresh PostgreSQL 17 + Redis 7.4 集成测试 14/14、裸 Node 生产构建和运行时探针通过；DB/Redis/日志/client build 凭据扫描无泄漏，依赖暂停时 ready=503、恢复后=200。 |
 | T04 | pending | 大型 Debug 循环 1：基础层、依赖、构建和安全扫描 | 全量 check/test/build；依赖审计；代码审查 | 待填写 |
 | T05 | pending | 实现 Svelte session、CSRF、角色授权、HMAC 客户端和 URL 安全校验 | 会话/降权/CSRF/HMAC/SSRF 单元与集成测试 | 待填写 |
 | T06 | pending | 实现 New API rc.20 后端 overlay：选项、SSO、用户、Token、模型、Key 和日志接口 | Go 测试；HMAC/票据/权限契约测试；固定 commit 校验 | 待填写 |

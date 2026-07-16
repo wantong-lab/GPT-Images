@@ -12,7 +12,7 @@ const configSchema = z.object({
 	),
 	DATABASE_URL: optionalNonEmptyString,
 	IMAGE_SSO_HMAC_FILE: optionalNonEmptyString,
-	IMAGE_STORAGE_ROOT: z.string().trim().min(1).default('./data/images'),
+	IMAGE_STORAGE_ROOT: optionalNonEmptyString,
 	IMAGE_WORKER_HMAC_FILE: optionalNonEmptyString,
 	LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
 	NEW_API_BOOTSTRAP_INTERNAL_URL: z.preprocess(
@@ -28,6 +28,7 @@ export type AppConfig = Readonly<{
 	databaseUrl?: string;
 	imageSsoHmacFile?: string;
 	imageStorageRoot: string;
+	imageStorageRootConfigured: boolean;
 	imageWorkerHmacFile?: string;
 	logLevel: z.infer<typeof configSchema>['LOG_LEVEL'];
 	newApiBootstrapInternalUrl?: string;
@@ -44,7 +45,8 @@ export function parseConfig(source: NodeJS.ProcessEnv = process.env): AppConfig 
 		appOrigin: parsed.APP_ORIGIN,
 		databaseUrl: parsed.DATABASE_URL,
 		imageSsoHmacFile: parsed.IMAGE_SSO_HMAC_FILE,
-		imageStorageRoot: parsed.IMAGE_STORAGE_ROOT,
+		imageStorageRoot: parsed.IMAGE_STORAGE_ROOT ?? './data/images',
+		imageStorageRootConfigured: parsed.IMAGE_STORAGE_ROOT !== undefined,
 		imageWorkerHmacFile: parsed.IMAGE_WORKER_HMAC_FILE,
 		logLevel: parsed.LOG_LEVEL,
 		newApiBootstrapInternalUrl: parsed.NEW_API_BOOTSTRAP_INTERNAL_URL,

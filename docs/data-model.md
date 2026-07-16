@@ -267,6 +267,8 @@ HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
 
 任务完成时日志可能尚未落库，因此扣费同步允许异步重试。一个任务可以有多个 attempt 和多笔计费摘要；缺少扣费记录不能改变图片任务的成功状态。
 
+`pending` 和 `not_found` 的三项额度与 `observed_at` 均为空；`found` 必须同时写入 consume、refund、按两者计算的 net 以及发现时间。未找到的最近查询时间由 `updated_at` 表示。
+
 ## 用审计日志记录敏感管理操作
 
 ### `audit_logs`

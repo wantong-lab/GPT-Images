@@ -62,6 +62,10 @@
 | T-012 | 跨子域退出使用固定顶层导航，不使用 CORS fetch 或任意 return URL |
 | T-013 | New API 文生图开关和 Svelte URL 通过专用 Root 接口原子保存 |
 | T-014 | New API 内部接口使用独立的 HMAC 后限流，不共享浏览器全局限流预算 |
+| T-015 | 上传文件保持 10 MiB 限制；生成结果和任意单个存储对象采用 100 MiB 防资源耗尽硬上限，配额仍按实际字节结算 |
+| T-016 | 生产文件卷根必须显式配置、预先存在且权限为 `0700`，只允许受控的 image-web/image-worker 同 UID 写入 |
+| T-017 | BullMQ 终态记录只作短期诊断：成功最多 1 小时/1000 条，失败最多 24 小时/1000 条，PostgreSQL 始终是权威历史 |
+| T-018 | Redis 恢复协调器按 PostgreSQL `(created_at, id)` keyset 全量分页，不能只重复扫描最老的一页 |
 
 ## 延期处理的事项
 
