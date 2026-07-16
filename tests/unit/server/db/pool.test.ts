@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { closeDbPool, createDbPool } from '$lib/server/db/pool';
+import { closeDbPool, createDbPool, getDbPool } from '$lib/server/db/pool';
 
 describe('database pool', () => {
 	let pool: ReturnType<typeof createDbPool> | undefined;
@@ -33,5 +33,12 @@ describe('database pool', () => {
 
 		expect(pool.options.max).toBe(4);
 		expect(pool.options.application_name).toBe('image-worker');
+	});
+
+	it('binds the default pool to one explicit connection string', () => {
+		pool = getDbPool('postgresql://localhost/image_platform');
+
+		expect(getDbPool('postgresql://localhost/image_platform')).toBe(pool);
+		expect(() => getDbPool('postgresql://localhost/other')).toThrow('already bound');
 	});
 });

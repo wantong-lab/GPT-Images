@@ -4,7 +4,7 @@
 
 ## 开发状态
 
-当前分支已切换到 SvelteKit Node adapter，并建立了应用壳、结构化错误、日志和健康检查基础。数据库、队列、SSO、New API 集成和生成工作流仍在开发中，页面不会伪装这些功能已可用。
+当前分支已切换到 SvelteKit Node adapter，并建立了应用壳、结构化错误、日志、健康检查、PostgreSQL 迁移、Redis/BullMQ 队列基础和私有文件存储。SSO、New API 集成和生成工作流仍在开发中，页面不会伪装这些功能已可用。
 
 规格与设计入口：
 
@@ -38,6 +38,7 @@ bun run dev
 
 ```bash
 bun run check
+bun run lint
 bun run test
 bun run build
 ```

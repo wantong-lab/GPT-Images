@@ -123,6 +123,20 @@ describe('FileStorage', () => {
 		});
 	});
 
+	it('retries root initialization after a temporary volume failure', async () => {
+		const base = await mkdtemp(path.join(tmpdir(), 'image-store-recovery-'));
+		roots.push(base);
+		const root = path.join(base, 'mounted-volume');
+		const store = new FileStorage({ root });
+		const key = `users/${userId}/${jobId}/${fileId}.png`;
+
+		await expect(store.stat(key)).rejects.toMatchObject({ code: 'STORAGE_IO_ERROR' });
+		await mkdir(root, { mode: 0o700 });
+		await expect(
+			store.put({ userId, jobId, fileId, extension: 'png', data: Buffer.from('recovered') })
+		).resolves.toMatchObject({ key });
+	});
+
 	it('writes atomically and returns size plus SHA-256 without a host path', async () => {
 		const store = await createStore();
 		const data = Buffer.from('atomic payload');

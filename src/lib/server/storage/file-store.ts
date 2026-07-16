@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { mkdir, open, link, rm, lstat, realpath, unlink } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import path from 'node:path';
+import { syncDirectory } from './durability';
 import { StorageError } from './errors';
 import {
 	buildStorageKey,
@@ -118,20 +119,6 @@ async function collectChunks(source: BinarySource, maximumBytes: number): Promis
 	return result;
 }
 
-async function syncDirectory(directory: string): Promise<void> {
-	try {
-		const handle = await open(directory, 'r');
-		try {
-			await handle.sync();
-		} finally {
-			await handle.close();
-		}
-	} catch {
-		// Some filesystems/platforms do not permit fsync on directories. The
-		// file fsync and atomic rename remain mandatory; directory sync is best effort.
-	}
-}
-
 export class FileStorage {
 	readonly root: string;
 	private rootRealPathPromise: Promise<string> | undefined;
@@ -144,7 +131,13 @@ export class FileStorage {
 	}
 
 	private getRootRealPath(): Promise<string> {
-		if (!this.rootRealPathPromise) this.rootRealPathPromise = this.ensureRoot();
+		if (!this.rootRealPathPromise) {
+			const pending = this.ensureRoot().catch((error: unknown) => {
+				if (this.rootRealPathPromise === pending) this.rootRealPathPromise = undefined;
+				throw error;
+			});
+			this.rootRealPathPromise = pending;
+		}
 		return this.rootRealPathPromise;
 	}
 

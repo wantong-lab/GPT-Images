@@ -1,22 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { open, lstat, realpath, readFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { syncDirectory } from './durability';
 
 export type StorageHealth = { readonly ok: true } | { readonly ok: false };
-
-async function syncDirectory(directory: string): Promise<void> {
-	try {
-		const handle = await open(directory, 'r');
-		try {
-			await handle.sync();
-		} finally {
-			await handle.close();
-		}
-	} catch {
-		// Directory fsync is not supported by every filesystem. The probe file
-		// itself is still fsynced before the successful health result.
-	}
-}
 
 /**
  * Exercise the configured storage volume without creating a business object.

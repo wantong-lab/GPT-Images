@@ -15,7 +15,7 @@
 
 ## 当前基线
 
-- GPT-Images 当前仍是浏览器直连 OpenAI 的 SvelteKit 前端，尚未完成本文档描述的后端改造。
+- GPT-Images 已切换为 SvelteKit/Node，并完成 PostgreSQL、Redis/BullMQ 和私有文件存储基础；身份与生成工作流仍在开发。
 - New API 集成基于 `QuantumNous/new-api v1.0.0-rc.20`，固定提交为 `6ce7305cd36f16506fb6a2c3c524a5a318539ba7`。
 - 文生图服务使用独立的 SvelteKit/Node、Worker、PostgreSQL、Redis 和文件卷。
 - New API 与文生图服务不共享数据库、Redis、会话或文件卷。

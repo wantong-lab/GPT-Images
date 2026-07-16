@@ -38,6 +38,13 @@ describe('database migrations', () => {
 		expect(files[0]?.checksum).toBe(createHash('sha256').update(sql).digest('hex'));
 	});
 
+	it('fails closed when the configured directory contains no migrations', async () => {
+		const directory = await migrationDirectory();
+		await writeFile(join(directory, 'README.md'), 'not a migration');
+
+		await expect(loadMigrationFiles(directory)).rejects.toThrow('No migration SQL files');
+	});
+
 	it('takes the advisory lock and records applied migrations on the same client', async () => {
 		const directory = await migrationDirectory();
 		await writeFile(join(directory, '0001_first.sql'), 'SELECT 1;\n');
@@ -125,6 +132,7 @@ describe('database migrations', () => {
 
 	it('destroys a client when the advisory lock cannot be released', async () => {
 		const directory = await migrationDirectory();
+		await writeFile(join(directory, '0001_first.sql'), 'SELECT 1;\n');
 		const client = {
 			query: vi.fn(async (sql: string) => {
 				if (sql.startsWith('SELECT version, checksum')) return { rows: [] };
@@ -136,7 +144,7 @@ describe('database migrations', () => {
 		const pool = { connect: vi.fn(async () => client) };
 
 		await expect(runMigrations(pool as never, { migrationsDir: directory })).resolves.toEqual({
-			applied: [],
+			applied: ['0001_first'],
 			skipped: 0
 		});
 		expect(client.release).toHaveBeenCalledWith(true);

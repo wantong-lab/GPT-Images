@@ -1,17 +1,18 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
 	import logo from '../../assets/logo.png';
 	import { Image as ImageIcon, UserRound } from '@lucide/svelte';
 </script>
 
 <header class="site-header">
 	<div class="shell-container header-inner">
-		<a class="brand" href="/" aria-label="文生图工作台首页">
+		<a class="brand" href={resolve('/')} aria-label="文生图工作台首页">
 			<img src={logo} alt="" class="brand-logo" />
 			<span>文生图</span>
 		</a>
 
 		<nav aria-label="主导航" class="primary-nav">
-			<a href="/" aria-current="page" class="nav-link">
+			<a href={resolve('/')} aria-current="page" class="nav-link">
 				<ImageIcon aria-hidden="true" size={16} strokeWidth={1.8} />
 				<span>工作台</span>
 			</a>

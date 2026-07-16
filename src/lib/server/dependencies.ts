@@ -56,8 +56,8 @@ function defaultProbes(config: AppConfig): DependencyProbes {
 	if (existing) return existing;
 
 	const probes = {
-		postgres: async () => (await checkDatabase(getDbPool())).ok,
-		redis: async () => (await checkRedis(getRedisConnection())).ok,
+		postgres: async () => (await checkDatabase(getDbPool(config))).ok,
+		redis: async () => (await checkRedis(getRedisConnection(config))).ok,
 		storage: async () => (await checkStorage(config.imageStorageRoot)).ok
 	};
 	defaultProbeSets.set(config, probes);

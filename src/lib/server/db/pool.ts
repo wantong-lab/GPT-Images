@@ -13,6 +13,7 @@ const DEFAULT_POOL_OPTIONS: DatabasePoolOptions = {
 };
 
 let defaultPool: Pool | undefined;
+let defaultPoolConnectionString: string | undefined;
 
 function configuredConnectionString(source: string | AppConfig): string | undefined {
 	return typeof source === 'string' ? source : source.databaseUrl;
@@ -34,8 +35,16 @@ export function createDbPool(
 	});
 }
 
-export function getDbPool(): Pool {
-	if (!defaultPool) defaultPool = createDbPool();
+export function getDbPool(source: string | AppConfig = getConfig()): Pool {
+	const connectionString = configuredConnectionString(source);
+	if (!connectionString) throw new Error('DATABASE_URL is required to create the database pool');
+	if (defaultPool && connectionString !== defaultPoolConnectionString) {
+		throw new Error('The default database pool is already bound to another connection string');
+	}
+	if (!defaultPool) {
+		defaultPool = createDbPool(connectionString);
+		defaultPoolConnectionString = connectionString;
+	}
 	return defaultPool;
 }
 
@@ -44,5 +53,8 @@ export async function closeDbPool(pool?: Pool): Promise<void> {
 	if (!target) return;
 
 	await target.end();
-	if (target === defaultPool) defaultPool = undefined;
+	if (target === defaultPool) {
+		defaultPool = undefined;
+		defaultPoolConnectionString = undefined;
+	}
 }

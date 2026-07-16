@@ -8,7 +8,7 @@ export interface QueuedImageJobCursor {
 	id: string;
 }
 
-export interface QueuedImageJobRow extends QueuedImageJobCursor {}
+export type QueuedImageJobRow = QueuedImageJobCursor;
 
 function validateLimit(limit: number): number {
 	if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_QUEUED_JOB_SCAN_LIMIT) {

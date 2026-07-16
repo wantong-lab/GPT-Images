@@ -17,6 +17,7 @@ const DEFAULT_REDIS_OPTIONS: Pick<
 };
 
 let defaultConnection: Redis | undefined;
+let defaultRedisUrl: string | undefined;
 const protectedConnections = new WeakSet<Redis>();
 
 /** Ensure even caller-supplied ioredis instances cannot fall back to raw stderr errors. */
@@ -53,8 +54,16 @@ export function createRedisConnection(
 	return attachSafeRedisErrorHandler(connection);
 }
 
-export function getRedisConnection(): Redis {
-	if (!defaultConnection) defaultConnection = createRedisConnection();
+export function getRedisConnection(source: string | AppConfig = getConfig()): Redis {
+	const redisUrl = configuredRedisUrl(source);
+	if (!redisUrl) throw new Error('REDIS_URL is required to create the Redis connection');
+	if (defaultConnection && redisUrl !== defaultRedisUrl) {
+		throw new Error('The default Redis connection is already bound to another URL');
+	}
+	if (!defaultConnection) {
+		defaultConnection = createRedisConnection(redisUrl);
+		defaultRedisUrl = redisUrl;
+	}
 	return defaultConnection;
 }
 
@@ -71,5 +80,8 @@ export async function closeRedisConnection(connection?: Redis): Promise<void> {
 			target.disconnect();
 		});
 	}
-	if (target === defaultConnection) defaultConnection = undefined;
+	if (target === defaultConnection) {
+		defaultConnection = undefined;
+		defaultRedisUrl = undefined;
+	}
 }

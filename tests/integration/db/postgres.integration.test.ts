@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
+	checkDatabase,
 	closeDbPool,
 	createDbPool,
 	loadMigrationFiles,
@@ -67,6 +68,19 @@ describe('PostgreSQL integration', () => {
 					'generated_images_retention_idx', 'user_sessions_expires_idx')`
 		);
 		expect(new Set(indexes.rows.map((row) => row.indexname)).size).toBe(4);
+	});
+
+	it('reports ready only when the application schema exists on the active search path', async () => {
+		expect(await checkDatabase(pool)).toEqual({ ok: true });
+		const client = await pool.connect();
+		try {
+			await client.query('BEGIN');
+			await client.query('SET LOCAL search_path TO pg_temp');
+			expect(await checkDatabase(client)).toEqual({ ok: false });
+		} finally {
+			await client.query('ROLLBACK');
+			client.release();
+		}
 	});
 
 	it('rejects checksum tampering instead of silently accepting a changed migration', async () => {

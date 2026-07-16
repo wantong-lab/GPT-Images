@@ -1,11 +1,16 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 
-/** Throws when PostgreSQL cannot complete a minimal round-trip. */
-export async function pingDatabase(pool: Pool): Promise<void> {
-	await pool.query('SELECT 1');
+/** Throws until PostgreSQL can answer and the required application schema exists. */
+export async function pingDatabase(pool: Pool | PoolClient): Promise<void> {
+	const result = await pool.query<{ ready: boolean }>(
+		`SELECT to_regclass('schema_migrations') IS NOT NULL
+		        AND to_regclass('image_jobs') IS NOT NULL
+		        AND to_regclass('generated_images') IS NOT NULL AS ready`
+	);
+	if (result.rows[0]?.ready !== true) throw new Error('Database schema is not ready');
 }
 
-export async function checkDatabase(pool: Pool): Promise<{ ok: boolean }> {
+export async function checkDatabase(pool: Pool | PoolClient): Promise<{ ok: boolean }> {
 	try {
 		await pingDatabase(pool);
 		return { ok: true };

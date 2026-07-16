@@ -5,6 +5,10 @@
 
 @import 'tailwindcss';
 
+.svelte-shell {
+	display: contents;
+}
+
 :root {
 	font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 	color: #1b211e;

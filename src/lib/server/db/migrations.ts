@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import type { Pool, PoolClient } from 'pg';
 
@@ -67,6 +67,7 @@ export async function loadMigrationFiles(migrationsDir = resolve(process.cwd(), 
 			checksum: createHash('sha256').update(sql).digest('hex')
 		});
 	}
+	if (files.length === 0) throw new Error('No migration SQL files were found');
 
 	files.sort((left, right) => left.version.localeCompare(right.version));
 	const versions = new Set<string>();

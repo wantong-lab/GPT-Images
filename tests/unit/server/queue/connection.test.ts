@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { closeRedisConnection, createRedisConnection } from '$lib/server/queue/connection';
+import { closeRedisConnection, createRedisConnection, getRedisConnection } from '$lib/server/queue/connection';
 import { logger } from '$lib/server/logger';
 
 describe('Redis producer connection', () => {
@@ -48,5 +48,13 @@ describe('Redis producer connection', () => {
 		expect(serialized).not.toContain('sentinel-password');
 		expect(serialized).not.toContain('command');
 		expect(serialized).toContain('[REDACTED]');
+	});
+
+	it('binds the default connection to one explicit Redis URL', () => {
+		const connection = getRedisConnection('redis://localhost:6379/15');
+		connections.push(connection);
+
+		expect(getRedisConnection('redis://localhost:6379/15')).toBe(connection);
+		expect(() => getRedisConnection('redis://localhost:6379/14')).toThrow('already bound');
 	});
 });
