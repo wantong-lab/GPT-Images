@@ -45,7 +45,10 @@ export async function validateImageBuffer(
 	if (!(data instanceof Uint8Array)) {
 		throw new StorageError('STORAGE_INVALID_IMAGE', 'Image input must be binary data.');
 	}
-	if (data.byteLength === 0 || data.byteLength > maximumImageBytes(kind)) {
+	if (data.byteLength === 0) {
+		throw new StorageError('STORAGE_INVALID_IMAGE', 'Image file is empty.');
+	}
+	if (data.byteLength > maximumImageBytes(kind)) {
 		throw new StorageError('STORAGE_IMAGE_TOO_LARGE', 'Image file exceeds the size limit.');
 	}
 
@@ -54,7 +57,9 @@ export async function validateImageBuffer(
 		throw new StorageError('STORAGE_INVALID_IMAGE', 'Unsupported or invalid image format.');
 	}
 	const mimeType = MIME_BY_EXTENSION[detected.ext];
-	if (!mimeType) throw new StorageError('STORAGE_INVALID_IMAGE', 'Unsupported image format.');
+	if (!mimeType || detected.mime !== mimeType) {
+		throw new StorageError('STORAGE_INVALID_IMAGE', 'Unsupported image format.');
+	}
 
 	let metadata;
 	let image;
@@ -71,6 +76,9 @@ export async function validateImageBuffer(
 		metadata = await image.metadata();
 	} catch (error) {
 		throw new StorageError('STORAGE_INVALID_IMAGE', 'Image data could not be decoded.', error as Error);
+	}
+	if (!metadata.format || MIME_BY_EXTENSION[metadata.format] !== mimeType) {
+		throw new StorageError('STORAGE_INVALID_IMAGE', 'Image format checks did not agree.');
 	}
 	if (!metadata.width || !metadata.height || metadata.width * metadata.height > MAX_IMAGE_PIXELS) {
 		throw new StorageError('STORAGE_IMAGE_DIMENSIONS', 'Image dimensions exceed the limit.');

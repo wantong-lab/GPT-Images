@@ -92,6 +92,11 @@ const PUBLIC_ERRORS = {
 	},
 	SERVICE_PAUSED: { message: '生成服务已暂停。', status: 503 },
 	SESSION_EXPIRED: { message: '会话已过期，请重新登录。', status: 401 },
+	SUBMISSION_OUTCOME_UNKNOWN: {
+		message: '任务提交状态暂时无法确认，请使用相同请求重试。',
+		status: 503
+	},
+	SUBMISSION_UNAVAILABLE: { message: '任务提交服务暂时不可用。', status: 503 },
 	TOKEN_DISABLED: { message: '所选密钥已被禁用或额度不足。', status: 403 },
 	TOKEN_EXPIRED: { message: '所选密钥已过期。', status: 403 },
 	TOKEN_IP_NOT_ALLOWED: { message: '当前 Worker 地址不在密钥 IP 白名单中。', status: 403 },

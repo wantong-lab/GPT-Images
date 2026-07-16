@@ -132,6 +132,14 @@ queued | processing | succeeded | failed | uncertain | cancelled
 - 全站并发限制必须跨 Worker 副本生效，不能按单进程分别计算。
 - 每任务最多生成 10 张图片。
 - 管理员可以调整这些限制。
+- `n` 超过管理员当前输出上限时返回 422 参数错误，不得返回 503 服务不可用。
+
+提交可靠性要求：
+
+- PostgreSQL 已提交的 `queued` 任务是 durable outbox。Redis/BullMQ 立即投递失败时，首次创建仍返回 202，同请求幂等重放仍返回 200，协调器后续补投。
+- 同用户提交使用 PostgreSQL advisory transaction lock，并按账户、配额策略、设置和模型的固定顺序加锁，并发幂等、排队和配额不得超售。
+- 缺少单用户配额行表示继承全局默认配额；不表示无限制，也不是服务故障。
+- COMMIT 响应丢失且无法确认最终结果时，返回 503 `SUBMISSION_OUTCOME_UNKNOWN`，保留输入文件，并要求使用相同幂等键和完全相同请求重试。其他暂时依赖或策略变化使用 `SUBMISSION_UNAVAILABLE`，不得吞掉可明确归类的业务错误。
 
 重试规则：
 
@@ -177,11 +185,16 @@ queued | processing | succeeded | failed | uncertain | cancelled
 - 每任务最多 10 张参考图，另加 1 张蒙版。
 - 单文件最大 10 MiB。
 - 单次请求所有文件合计最大 50 MiB。
+- 编码后的完整 multipart 最大 52 MiB，adapter-node 设置有限的 `BODY_SIZE_LIMIT=53M`；两层上限不能代替单文件和实际文件合计检查。
+- 后端必须流式解析 multipart，限制部件数、头部、JSON 字段和编码后总字节，不得依赖客户端 `Content-Length`。
 - 参考图只允许 PNG、JPEG 和 WebP。
 - 蒙版必须是 PNG。
 - 后端校验文件签名、实际解码格式和尺寸，不能只信任扩展名或 MIME。
 - 单文件最多 25MP，避免解压炸弹和异常内存占用。
 - SVG、GIF 和伪造图片必须被拒绝。
+- 通过签名和完整解码的输入使用随机最终存储键，在 PostgreSQL admission 前写入。任何明确失败必须尽力删除本次新文件；孤儿对账作为删除失败和进程中断的最终兜底。
+- 上传文件名命中 Key、Bearer 或其他凭据特征时必须改用通用名，真实原值不得进入 PostgreSQL、Redis 或日志。
+- `prompt` 命中 Key、Bearer、连接凭据或其他凭据特征时必须拒绝提交，不能将疑似真实凭据写入任务表。
 
 ## 依赖上游执行内容审核
 

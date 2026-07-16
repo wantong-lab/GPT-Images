@@ -270,6 +270,7 @@ export class FileStorage {
 
 			const temporaryPath = path.join(target.parent, `.${path.basename(target.filePath)}.${randomUUID()}.tmp`);
 			let handle: Awaited<ReturnType<typeof open>> | undefined;
+			let finalObjectInstalled = false;
 			let sizeBytes = 0;
 			const hash = createHash('sha256');
 			try {
@@ -297,6 +298,7 @@ export class FileStorage {
 				// file is in the same directory, so this is a durable atomic commit.
 				try {
 					await link(temporaryPath, target.filePath);
+					finalObjectInstalled = true;
 				} catch (error) {
 					if (isExists(error)) throw new StorageError('STORAGE_KEY_EXISTS', 'Storage key already exists.', error as Error);
 					throw new StorageError('STORAGE_IO_ERROR', 'Storage object could not be committed.', error as Error);
@@ -317,10 +319,27 @@ export class FileStorage {
 						// Preserve the original storage error.
 					}
 				}
+				if (finalObjectInstalled) {
+					try {
+						await unlink(target.filePath);
+					} catch (cleanupError) {
+						if (!isMissing(cleanupError)) {
+							// A later orphan sweep must reconcile an installed object that
+							// could not be removed after a failed durability barrier.
+						}
+					}
+				}
 				try {
 					await rm(temporaryPath, { force: true });
 				} catch {
 					// A later orphan cleanup job can remove an unreferenced temp file.
+				}
+				if (finalObjectInstalled) {
+					try {
+						await syncDirectory(target.parent);
+					} catch {
+						// Preserve the original storage error.
+					}
 				}
 				if (error instanceof StorageError) throw error;
 				throw new StorageError('STORAGE_IO_ERROR', 'Storage write failed.', error as Error);

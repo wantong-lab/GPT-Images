@@ -317,6 +317,14 @@ X-CSRF-Token: 当前会话 CSRF token
 - `images`：0 到 10 个参考图文件。
 - `mask`：0 或 1 个 PNG 蒙版。
 
+传输和解析规则：
+
+- 服务端流式解析 multipart，不用 `request.formData()` 把整个请求读入内存。
+- 编码后的完整 multipart 最大 52 MiB；adapter-node 使用有限的 `BODY_SIZE_LIMIT=53M` 作外层保护。
+- 单文件最大 10 MiB，全部参考图和蒙版的实际字节合计最大 50 MiB。
+- 字段数、文件数、头部和 `request` 字段大小都有独立上限；只接受 identity content encoding。
+- 文件名只是元数据，需移除路径和控制字符并限长；命中凭据特征时改用通用文件名，不将原值写入 PostgreSQL。
+
 `request` 示例：
 
 ```json
@@ -337,6 +345,10 @@ X-CSRF-Token: 当前会话 CSRF token
 
 没有参考图时调用 generations；有参考图时调用 edits。`mask` 存在但没有参考图时返回 422。
 
+参数需同时通过 Token 模型交集、模型能力和当前 `max_outputs_per_job` 校验。管理员上限可在 1 到 10 之间配置；`n` 超过当前上限时返回 422 `INVALID_PARAMETER_COMBINATION`，`details.fields` 包含 `n`，不得当成服务故障。`prompt` 命中 Key、Bearer、连接凭据或其他已知凭据形状时拒绝提交，避免用户误粘的真实凭据进入 PostgreSQL。
+
+每次尝试先为任务和输入文件生成随机 UUID，完成文件签名、解码和尺寸校验后，以不覆盖方式写入最终私有存储键，再进入 PostgreSQL admission 事务。明确的参数、Token、配额、队列上限或事务失败会删除本次新文件；文件所有权只在任务事务明确提交后转给数据库记录。
+
 成功响应：
 
 ```json
@@ -351,7 +363,11 @@ X-CSRF-Token: 当前会话 CSRF token
 }
 ```
 
-同一幂等键和相同请求返回原任务及 200/202；相同幂等键对应不同请求返回 409 `IDEMPOTENCY_CONFLICT`。
+首次成功创建返回 202；同一幂等键和相同请求重放返回原任务及 200；相同幂等键对应不同请求返回 409 `IDEMPOTENCY_CONFLICT`。重放的 fingerprint 只包含规范化参数、有序参考图内容摘要和蒙版摘要，不受 JSON 键顺序、文件名或客户端 MIME 影响。
+
+PostgreSQL 中已提交的 `queued` 行是 durable outbox。BullMQ `add` 失败不回滚任务、文件或配额：首次创建仍返回 202，幂等重放仍返回 200，协调器依据 PostgreSQL 补投。响应不暴露 Redis 错误或是否立即投递成功。
+
+COMMIT 响应丢失后，一次查询未找到任务不足以证明回滚。无法确定结果时保留本次输入文件，返回 503 `SUBMISSION_OUTCOME_UNKNOWN`；客户端必须用完全相同的 `Idempotency-Key`、参数和文件重试。普通的依赖、配置或策略瞬时错误使用 503 `SUBMISSION_UNAVAILABLE`；该错误不得代替可归类的 409、422 或 429 业务拒绝。
 
 ## 用短轮询读取任务和历史
 

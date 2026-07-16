@@ -108,9 +108,10 @@ describe('PostgreSQL integration', () => {
 		const invalidValues: Array<[string, unknown]> = [
 			['default_quota_bytes', -1],
 			['default_quota_bytes', 9_007_199_254_740_992],
-			['retention_days', 1.5],
-			['worker_concurrency', 0],
-			['max_outputs_per_job', 32_768],
+				['retention_days', 1.5],
+				['worker_concurrency', 0],
+				['max_outputs_per_job', 11],
+				['max_outputs_per_job', 32_768],
 			['new_api_internal_url', { url: 'http://new-api:3000' }],
 			['generation_service_paused', 'true']
 		];
@@ -120,9 +121,33 @@ describe('PostgreSQL integration', () => {
 				pool.query('UPDATE app_settings SET value = $2::jsonb WHERE key = $1', [key, JSON.stringify(value)])
 			).rejects.toThrow();
 		}
-	});
+		});
 
-	it('keeps transaction work on one client and rolls back failed writes', async () => {
+		it('enforces the absolute output count limit on persisted jobs', async () => {
+			const userId = randomUUID();
+			const newApiUserId = Math.floor(Date.now() / 1000) + Math.floor(Math.random() * 100_000);
+			await pool.query(
+				`INSERT INTO user_profiles
+				 (id, new_api_user_id, username, role, status, last_verified_at)
+				 VALUES ($1, $2, $3, 1, 1, now())`,
+				[userId, newApiUserId, `integration-${userId}`]
+			);
+			try {
+				await expect(
+					pool.query(
+						`INSERT INTO image_jobs
+						 (user_id, token_id, mode, status, model, requested_outputs,
+						  idempotency_key, request_fingerprint)
+						 VALUES ($1, 1, 'generation', 'queued', 'test-model', 11, $2, $3)`,
+						[userId, randomUUID(), Buffer.alloc(32)]
+					)
+				).rejects.toThrow();
+			} finally {
+				await pool.query('DELETE FROM user_profiles WHERE id = $1', [userId]);
+			}
+		});
+
+		it('keeps transaction work on one client and rolls back failed writes', async () => {
 		const userId = randomUUID();
 		await expect(
 			withTransaction(pool, async (client) => {

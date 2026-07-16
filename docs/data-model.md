@@ -104,6 +104,8 @@ new_api_internal_url
 generation_service_paused
 ```
 
+`max_outputs_per_job` 只能配置为 1 到 10；请求 schema、模型能力和数据库任务行都使用相同的绝对上限。
+
 HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
 
 ### `model_capabilities`
@@ -136,6 +138,7 @@ HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
 
 - `fixed` 必须有非负 `quota_bytes`。
 - `inherit` 和 `unlimited` 的 `quota_bytes` 必须为空。
+- 用户没有该表记录是规范的 `inherit` 表示，使用 `app_settings.default_quota_bytes`，不能当成数据损坏或无限配额。
 
 ### `storage_accounts`
 
@@ -149,6 +152,8 @@ HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
 | `updated_at` | timestamptz | 最近结算时间 |
 
 所有容量字段必须大于等于零。定期核对任务和文件元数据的计算值，发现差异时告警，不能静默覆盖。
+
+新任务 admission 先取用户级 advisory transaction lock，然后按固定顺序读取有效用户、幂等记录、`storage_accounts FOR UPDATE`、可选的 `user_storage_quotas FOR SHARE`、`app_settings FOR SHARE` 和 `model_capabilities FOR SHARE`。所有 Web 提交都遵守同一顺序，使用数据库 bigint 算术检查配额，不依赖 session 中的旧快照。
 
 ## 明确保存任务核心字段
 
@@ -190,8 +195,11 @@ HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
 - (`status`, `lease_expires_at`) 支持 Worker 恢复。
 - (`last_request_id`) 支持快速关联，完整历史以 `job_attempts` 为准。
 - `prompt` 最长 32,000 字符；实际模型限制还需由能力目录收紧。
+- 已提交的 `queued` 行是 BullMQ 投递的 durable outbox；Redis 记录可以丢失和重建，不能反向覆盖该状态。
 
-`params` 只保存允许的图片 API 字段，不保存文件、Key、内部 URL或 SDK 对象。任务内容删除后允许把它设为空。
+`request_fingerprint` 是带版本域隔离的 SHA-256，覆盖规范化参数、按顺序排列的参考图内容 SHA-256 和可选蒙版 SHA-256；不包含文件名、客户端 MIME、存储键或原始文件字节。`params` 只保存允许的图片 API 字段，不保存文件、Key、内部 URL 或 SDK 对象。任务内容删除后允许把它设为空。
+
+COMMIT 返回错误后，新连接查到匹配幂等记录可确认提交；查询失败或暂时未找到都不足以证明回滚。这类结果使用 `SUBMISSION_OUTCOME_UNKNOWN`，保留本次随机存储键，由同幂等键重试和后续孤儿对账收敛，不得根据一次 missing 结果删除文件。
 
 ### `job_attempts`
 
@@ -222,7 +230,7 @@ HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
 | `kind` | text | `reference` 或 `mask` |
 | `position` | smallint | 参考图顺序 |
 | `storage_key` | text nullable | 相对文件键，删除后清空 |
-| `original_name` | text | 清洗后的原始文件名 |
+| `original_name` | text | 清洗后的文件名；命中凭据特征时使用通用名 |
 | `mime_type` | text | 后端实际检测值 |
 | `size_bytes` | bigint | 实际字节数 |
 | `width` | integer | 解码宽度 |
@@ -234,7 +242,7 @@ HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
 | `updated_at` | timestamptz | 删除状态更新时间 |
 | `deleted_at` | timestamptz nullable | 实际删除时间 |
 
-约束：每个任务最多 10 个 `reference` 和 1 个 `mask`；总字节限制在提交事务前后都要校验。
+约束：每个任务最多 10 个 `reference` 和 1 个 `mask`；同一任务中未删除文件的 (`kind`, `position`) 唯一；单文件最大 10 MiB，全部输入实际字节合计最大 50 MiB。编码后 multipart 的 52 MiB 上限属于 HTTP 传输层，不写入本表。
 
 ### `generated_images`
 

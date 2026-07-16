@@ -106,6 +106,7 @@ describe('session PostgreSQL integration', () => {
 	it('stores token and CSRF only as SHA-256 digests and persists the server binding', async () => {
 		const fixture = await createFixture();
 		const result = await pool.query<{
+			created_at: Date;
 			csrf_hash: string;
 			row_text: string;
 			session_binding: string;
@@ -113,6 +114,7 @@ describe('session PostgreSQL integration', () => {
 		}>(
 			`SELECT encode(token_hash, 'hex') AS token_hash,
 			        encode(csrf_hash, 'hex') AS csrf_hash,
+			        created_at,
 			        session_binding,
 			        to_jsonb(user_sessions)::text AS row_text
 			 FROM user_sessions WHERE id = $1`,
@@ -121,6 +123,7 @@ describe('session PostgreSQL integration', () => {
 		const row = result.rows[0];
 		expect(row?.token_hash).toMatch(/^[0-9a-f]{64}$/);
 		expect(row?.csrf_hash).toMatch(/^[0-9a-f]{64}$/);
+		expect(row?.created_at).toEqual(new Date('2026-07-16T10:00:00Z'));
 		expect(row?.session_binding).toBe(fixture.sessionBinding);
 		expect(row?.row_text).not.toContain(fixture.created.token);
 		expect(row?.row_text).not.toContain(fixture.created.auth.csrfToken);

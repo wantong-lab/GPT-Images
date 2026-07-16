@@ -224,8 +224,8 @@ export class SessionRepository {
 			await client.query(
 				`INSERT INTO user_sessions
 				 (token_hash, user_id, csrf_hash, expires_at, last_seen_at, last_verified_at,
-				  session_binding)
-				 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+				  session_binding, created_at)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7, $5)`,
 				[
 					session.tokenHash,
 					userId,

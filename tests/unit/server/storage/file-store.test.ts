@@ -251,6 +251,12 @@ describe('FileStorage', () => {
 });
 
 describe('image input validation', () => {
+	it('classifies an empty upload as an invalid image rather than an oversized image', async () => {
+		await expect(validateImageBuffer(new Uint8Array())).rejects.toMatchObject({
+			code: 'STORAGE_INVALID_IMAGE'
+		});
+	});
+
 	it('uses separate upload and generated-output byte limits', () => {
 		expect(maximumImageBytes('reference')).toBe(MAX_UPLOAD_IMAGE_BYTES);
 		expect(maximumImageBytes('mask')).toBe(MAX_UPLOAD_IMAGE_BYTES);
