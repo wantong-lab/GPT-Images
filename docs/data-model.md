@@ -26,7 +26,8 @@ PostgreSQL 保存权威业务状态，Redis 只负责队列、短期锁和限流
 | `role` | smallint | `1`、`10` 或 `100` |
 | `status` | smallint | 最近同步的 New API 状态 |
 | `last_token_id` | bigint nullable | 用户最后选择的 Token ID |
-| `last_verified_at` | timestamptz | 最近一次 New API 状态校验 |
+| `last_verified_at` | timestamptz | 最近一次已接受的 New API 状态校验，只能单调前进 |
+| `auth_version` | bigint | 用户身份写入与撤销的 CAS fence，从 1 开始递增 |
 | `created_at` | timestamptz | 创建时间 |
 | `updated_at` | timestamptz | 更新时间 |
 
@@ -34,6 +35,7 @@ PostgreSQL 保存权威业务状态，Redis 只负责队列、短期锁和限流
 
 - `new_api_user_id` 全局唯一。
 - `role` 只能是受支持角色。
+- `auth_version` 必须大于 0。
 - 本地角色只能由 New API 同步，不能通过 Svelte 管理接口直接提升。
 
 ## 只保存会话 token 的哈希
@@ -46,9 +48,10 @@ PostgreSQL 保存权威业务状态，Redis 只负责队列、短期锁和限流
 | `token_hash` | bytea unique | 随机 Cookie token 的 SHA-256 哈希 |
 | `user_id` | uuid FK | `user_profiles.id` |
 | `csrf_hash` | bytea | CSRF token 哈希 |
-| `expires_at` | timestamptz | 滑动过期时间 |
-| `last_seen_at` | timestamptz | 最近活动时间 |
-| `last_verified_at` | timestamptz | 最近 New API 校验时间 |
+| `session_binding` | text | 仅服务端流转的 New API opaque binding；允许同一 binding 对应多个本地会话 |
+| `expires_at` | timestamptz | 8 小时滑动过期时间，只能单调前进 |
+| `last_seen_at` | timestamptz | 最近活动时间，只能单调前进 |
+| `last_verified_at` | timestamptz | 该会话最近成功复验时间，只能单调前进 |
 | `revoked_at` | timestamptz nullable | 撤销时间 |
 | `created_at` | timestamptz | 创建时间 |
 
@@ -56,9 +59,24 @@ PostgreSQL 保存权威业务状态，Redis 只负责队列、短期锁和限流
 
 - unique(`token_hash`)
 - (`user_id`, `revoked_at`, `expires_at`)
+- (`session_binding`) where not null，用于按 New API session 粒度撤销
 - (`expires_at`) 用于清理
 
-Cookie 原值只存在于浏览器和当前请求内存。日志不能记录 Cookie 或 token 哈希。
+Cookie 原值只存在于浏览器和当前请求内存。`session_binding` 只保存在 Svelte 服务端数据库和请求内存，用于 5 分钟复验，不能返回浏览器或写入日志；日志也不能记录 Cookie 或 token 哈希。
+
+### `session_binding_revocations`
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `user_id` | uuid PK/FK | binding 所属的本地用户 |
+| `binding_hash` | bytea PK | 原始 binding 的 SHA-256，固定 32 字节 |
+| `revoked_at` | timestamptz | 最近一次确认撤销的时间 |
+
+该表是 binding 级持久化 tombstone，只保存 SHA-256，不保存原始 binding。binding 被 New API 拒绝时，在同一用户级事务锁下推进 `auth_version`、upsert tombstone，并撤销该用户所有匹配原始 binding 的本地会话；重复撤销使用较新的 `revoked_at`。
+
+用户级撤销不另存原始 binding：它把 `user_profiles.status` 置为无效、单调推进 `last_verified_at` 和 `auth_version`，并撤销该用户全部会话。SSO 提交在同一把用户锁下要求 `auth_version` 与 fresh verify 前读取的 fence 相同且 binding tombstone 不存在，再原子更新用户镜像、推进版本并插入会话；这同时阻止并发用户撤销和 binding 撤销被旧 SSO 复活。
+
+普通 touch 使用 `GREATEST` 更新 `expires_at` 和 `last_seen_at`；每次可接受的成功复验还以 `GREATEST` 推进两层 `last_verified_at`，并推进 `auth_version`。角色通过条件更新只允许保持或降低；升权复验保留当前本地角色，但仍推进验证时间和版本 fence。完成 touch 或复验后都重新联表读取 `user_profiles`，不能用操作前缓存的角色授权。
 
 ## 用设置表保存可审计的运行参数
 
@@ -354,10 +372,11 @@ New API 自己的 Redis 保存：
 ```text
 image-sso:init:<digest>        60 秒两阶段登录请求与 state 摘要
 image-sso:ticket:<digest>      60 秒绑定 state 的一次性票据
+image-sso:binding:<digest>     9 小时滑动的 New API session -> 用户绑定；digest 是 binding SHA-256
 image-service:nonce:<digest>   60 秒 HMAC 防重放 nonce
 ```
 
-两类 Key 不能放进同一个 Redis 实例。
+New API 的签名 session Cookie 也只保存 binding SHA-256 reference；该 Redis hash value 才保存原始 binding 和用户 ID。两类 Key 不能放进同一个 Redis 实例。
 
 ## 使用向前迁移并验证数据不变量
 

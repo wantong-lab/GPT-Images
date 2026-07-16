@@ -2,11 +2,13 @@ controller/image_integration.go
 controller/image_integration_test.go
 controller/model.go
 controller/option.go
+controller/user.go
 middleware/auth.go
 middleware/image_integration.go
 middleware/image_integration_test.go
 middleware/image_secret_owner_other.go
 middleware/image_secret_owner_unix.go
+middleware/testdata/image_hmac_golden.json
 model/ability.go
 model/image_integration.go
 model/option.go
@@ -17,6 +19,8 @@ web/classic/package.json
 web/classic/src/components/layout/SiderBar.jsx
 web/classic/src/components/settings/OperationSetting.jsx
 web/classic/src/components/settings/PersonalSetting.jsx
+web/classic/src/helpers/api.js
+web/classic/src/helpers/api.oauth.test.js
 web/classic/src/helpers/imageIntegration.js
 web/classic/src/helpers/imageIntegration.test.js
 web/classic/src/helpers/render.jsx
@@ -30,6 +34,8 @@ web/default/src/components/layout/components/nav-group.tsx
 web/default/src/components/layout/types.ts
 web/default/src/components/sign-out-dialog.tsx
 web/default/src/context/search-provider.tsx
+web/default/src/features/auth/hooks/use-oauth-login.test.ts
+web/default/src/features/auth/hooks/use-oauth-login.ts
 web/default/src/features/profile/components/dialogs/delete-account-dialog.tsx
 web/default/src/features/system-settings/api.ts
 web/default/src/features/system-settings/integrations/image-integration-section.tsx

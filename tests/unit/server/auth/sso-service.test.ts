@@ -7,6 +7,7 @@ import type { NewApiWebClient } from '$lib/server/new-api/web-client';
 const request = 'r'.repeat(43);
 const state = Buffer.alloc(32, 2).toString('base64url');
 const ticket = 't'.repeat(43);
+const sessionBinding = Buffer.alloc(32, 4).toString('base64url');
 
 describe('SSO service', () => {
 	it('prepares a two-stage login using a server-generated state', async () => {
@@ -36,13 +37,17 @@ describe('SSO service', () => {
 	});
 
 	it('exchanges a bound ticket and creates an independent Svelte session', async () => {
-		const user = { id: 7, role: 1 as const, status: 1, username: 'user' };
+		const identity = {
+			issuedAt: new Date('2026-07-16T10:00:00Z'),
+			sessionBinding,
+			user: { id: 7, role: 1 as const, status: 1, username: 'user' }
+		};
 		const created = { auth: { kind: 'authenticated' }, token: 'local-session' };
-		const newApi = { exchangeSso: vi.fn().mockResolvedValue(user) };
+		const newApi = { exchangeSso: vi.fn().mockResolvedValue(identity) };
 		const sessions = { create: vi.fn().mockResolvedValue(created) };
 		const service = new SsoService(newApi as unknown as NewApiWebClient, sessions as unknown as SessionService);
 		await expect(service.callback(ticket, state, state)).resolves.toBe(created);
 		expect(newApi.exchangeSso).toHaveBeenCalledWith(ticket, state);
-		expect(sessions.create).toHaveBeenCalledWith(user);
+		expect(sessions.create).toHaveBeenCalledWith(identity);
 	});
 });

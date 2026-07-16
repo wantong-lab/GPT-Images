@@ -12,7 +12,6 @@ const configSchema = z.object({
 	DATABASE_URL: optionalNonEmptyString,
 	IMAGE_SSO_HMAC_FILE: optionalNonEmptyString,
 	IMAGE_STORAGE_ROOT: optionalNonEmptyString,
-	IMAGE_WORKER_HMAC_FILE: optionalNonEmptyString,
 	LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
 	NEW_API_BOOTSTRAP_INTERNAL_URL: optionalNonEmptyString,
 	NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -25,7 +24,6 @@ export type AppConfig = Readonly<{
 	imageSsoHmacFile?: string;
 	imageStorageRoot: string;
 	imageStorageRootConfigured: boolean;
-	imageWorkerHmacFile?: string;
 	logLevel: z.infer<typeof configSchema>['LOG_LEVEL'];
 	newApiBootstrapInternalUrl?: string;
 	nodeEnv: z.infer<typeof configSchema>['NODE_ENV'];
@@ -49,7 +47,6 @@ export function parseConfig(source: NodeJS.ProcessEnv = process.env): AppConfig 
 		imageSsoHmacFile: parsed.IMAGE_SSO_HMAC_FILE,
 		imageStorageRoot: parsed.IMAGE_STORAGE_ROOT ?? './data/images',
 		imageStorageRootConfigured: parsed.IMAGE_STORAGE_ROOT !== undefined,
-		imageWorkerHmacFile: parsed.IMAGE_WORKER_HMAC_FILE,
 		logLevel: parsed.LOG_LEVEL,
 		newApiBootstrapInternalUrl,
 		nodeEnv: parsed.NODE_ENV,

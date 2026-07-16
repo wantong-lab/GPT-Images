@@ -46,4 +46,15 @@ describe('server config', () => {
 			imageStorageRootConfigured: true
 		});
 	});
+
+	it('keeps the worker HMAC secret outside the image-web configuration boundary', () => {
+		const config = parseConfig({
+			IMAGE_SSO_HMAC_FILE: '/run/secrets/image_sso_hmac',
+			IMAGE_WORKER_HMAC_FILE: '/run/secrets/image_worker_hmac'
+		});
+
+		expect(config.imageSsoHmacFile).toBe('/run/secrets/image_sso_hmac');
+		expect(config).not.toHaveProperty('imageWorkerHmacFile');
+		expect(JSON.stringify(config)).not.toContain('image_worker_hmac');
+	});
 });

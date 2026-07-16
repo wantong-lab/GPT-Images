@@ -1,7 +1,10 @@
 import pino from 'pino';
 import { getConfig } from './config';
+import {
+	REDACTED_VALUE,
+	redactSensitiveText
+} from './security/sensitive-text';
 
-const REDACTED = '[REDACTED]';
 const CIRCULAR = '[Circular]';
 const REDACT_PATHS = [
 	'apiKey',
@@ -31,20 +34,7 @@ const REDACT_PATHS = [
 ];
 const SENSITIVE_FIELD = /^(?:api[_-]?key|authorization|connection[_-]?string|cookie|csrf[_-]?token|database[_-]?url|hmac|key|nonce|password|private[_-]?key|redis[_-]?url|refresh[_-]?token|secret|session[_-]?token|signature|state|ticket|token|x-image-(?:nonce|signature))$/i;
 
-const sensitiveTextPatterns: ReadonlyArray<readonly [RegExp, string]> = [
-	[/\bBearer\s+[^\s,;]+/gi, REDACTED],
-	[/\bsk-[A-Za-z0-9_-]{8,}\b/g, REDACTED],
-	[/\b((?:postgres(?:ql)?|rediss?):\/\/)[^\s/@]+@/gi, `$1${REDACTED}@`],
-	[/([?&](?:ticket|token|key|secret|password|state|nonce|signature)=)[^&#\s]+/gi, `$1${REDACTED}`],
-	[/((?:authorization|cookie|password)\s*[:=]\s*)[^\s,;]+/gi, `$1${REDACTED}`]
-];
-
-export function redactSensitiveText(value: string): string {
-	return sensitiveTextPatterns.reduce(
-		(redacted, [pattern, replacement]) => redacted.replace(pattern, replacement),
-		value
-	);
-}
+export { redactSensitiveText };
 
 function redactValue(value: unknown, seen: WeakSet<object>): unknown {
 	if (typeof value === 'string') return redactSensitiveText(value);
@@ -59,7 +49,7 @@ function redactValue(value: unknown, seen: WeakSet<object>): unknown {
 
 	const redacted: Record<string, unknown> = {};
 	for (const [key, nestedValue] of Object.entries(value)) {
-		redacted[key] = SENSITIVE_FIELD.test(key) ? REDACTED : redactValue(nestedValue, seen);
+		redacted[key] = SENSITIVE_FIELD.test(key) ? REDACTED_VALUE : redactValue(nestedValue, seen);
 	}
 	return redacted;
 }
@@ -88,7 +78,7 @@ export const logger = pino({
 	},
 	level: getConfig().logLevel,
 	redact: {
-		censor: REDACTED,
+		censor: REDACTED_VALUE,
 		paths: REDACT_PATHS
 	},
 	timestamp: pino.stdTimeFunctions.isoTime

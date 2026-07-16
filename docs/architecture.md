@@ -53,11 +53,11 @@ flowchart LR
 
 | 组件 | 可以掌握 | 不能掌握或持久化 |
 | --- | --- | --- |
-| 浏览器 | 用户信息、Key 元数据、`token_id`、任务和图片 ID | 真实 API Key、真实文件路径、内部地址 |
+| Svelte 文生图浏览器 | 用户信息、Key 元数据、`token_id`、任务和图片 ID | 真实 API Key、真实文件路径、内部地址 |
 | image-web | Svelte 会话、用户角色、任务元数据、配置 | 真实 API Key、New API session |
 | image-worker | 单次任务执行期间的真实 API Key | 长期 Key、其他用户会话、管理设置写权限 |
-| New API | 用户、角色、Token、扣费日志、SSO 票据 | 文生图文件和文生图数据库 |
-| image-postgres | 文生图用户镜像、会话摘要、任务、配额、文件元数据 | 真实 API Key、New API 密码 |
+| New API | 用户、角色、Token、扣费日志、SSO 票据和 binding | 文生图文件和文生图数据库 |
+| image-postgres | 文生图用户镜像、会话 token/CSRF 摘要、server binding、任务、配额、文件元数据 | 真实 API Key、New API 密码 |
 | image-redis | BullMQ 状态、短期锁和限流数据 | 权威任务历史、长期会话、真实 API Key |
 
 服务间使用两把独立密钥：
@@ -66,6 +66,7 @@ flowchart LR
 - Worker 服务密钥：供 `image-worker` 在执行前读取真实 Key 和查询扣费日志。
 
 密钥通过文件挂载提供给容器，应用只读取 `*_FILE` 路径。首期不把密钥值放进环境变量或管理页面。
+New API 每次验签同时验证两个密钥文件确实不同；同路径、同 inode 或相同内容都 fail closed。`image-web` 不解析也不挂载 Worker 密钥，Worker 容器不挂载 Web 密钥。
 
 Svelte 还需要 `NEW_API_BOOTSTRAP_INTERNAL_URL`。它是部署时提供的恢复地址，只用于登录握手和持久化配置失效后的管理员恢复；普通生成始终使用 SUPER_ADMIN 保存并测试通过的内网地址。
 
@@ -95,12 +96,16 @@ sequenceDiagram
     W->>W: 常量时间验证 state Cookie
     W->>N: bootstrap 内网兑换票据 + SSO HMAC
     N->>R: 原子读取并删除票据
-    N-->>W: 用户 ID、用户名、角色和状态
-    W->>P: 更新用户镜像并创建会话摘要
+    N-->>W: 用户快照 + session_binding
+    W->>N: 用 user_id + binding 再做 fresh verify
+    N-->>W: 实时有效用户
+    W->>P: auth_version CAS + tombstone 检查 + 创建会话
     W-->>U: 设置 HttpOnly Cookie，303 到 /
 ```
 
 票据使用 256 位以上的不可预测随机值。它是一次性 opaque token，不承载可由浏览器解码的用户信息。
+
+New API 为自身 session 生成独立的 256 位 binding：签名 session Cookie 和 Redis Key 只保存 binding 的 SHA-256 reference，New API 一侧的原始 binding 只存在 Redis value，并经 HMAC 服务接口交给 Svelte 服务端；Svelte 只在自己的 PostgreSQL 服务端会话记录中保存它，用于后续复验。binding 使用 9 小时滑动 TTL，比本地 8 小时不活动过期多 1 小时余量；authorize 创建或续期 binding，exchange 和有效用户复验也会续期。
 
 New API 的集成路由要求自己的 Redis 可用。Redis 未配置或运行异常时，不得退化为进程内 ticket/nonce 存储，因为多实例和重启会破坏一次性语义。
 
@@ -108,9 +113,11 @@ Svelte 会话规则：
 
 - Cookie 只保存随机 session token。
 - PostgreSQL 只保存 session token 的密码学哈希。
-- 会话 8 小时滑动续期。
-- 每 5 分钟通过 New API 内部接口重新验证用户。
-- 角色下降时立即按新角色授权，用户无效时撤销会话。
+- 每次 SSO 兑换后都以 binding 再做 fresh verify，不能直接信任票据中的用户快照。
+- 会话在成功认证活动后滑动到 8 小时；达到 5 分钟边界时通过 New API 内部接口 fresh verify，临时故障不续期也不永久撤销。
+- SSO commit、每次可接受的成功复验以及用户/binding 撤销都会推进 `auth_version`；SSO 再以该版本 CAS 和 binding SHA-256 tombstone 阻止旧回调复活，冲突最多重新 fresh verify 一次。
+- 角色下降时立即按新角色授权；复验发现升权时仍推进验证 fence，但保留本地较低角色，角色上升必须重新 SSO。用户无效时撤销全部会话，binding 无效时只撤销共享该 binding 的会话。
+- `expires_at`、`last_seen_at`、`last_verified_at` 只允许单调前进；fast touch 和成功复验后都重新读取用户镜像，避免并发降权后返回旧角色。
 - 回调成功后立即跳转到无票据 URL，并发送 `Referrer-Policy: no-referrer`。
 - `/api/v1/me` 通过同源 JSON 返回当前 CSRF 原始 token；PostgreSQL 只保存其哈希，前端只放内存。
 
@@ -263,7 +270,7 @@ BullMQ 负责高效排队，但不是权威任务历史。
 
 New API 先结束自己的 session，再让浏览器顶层导航到配置好的 Svelte `/auth/logout`。Svelte 清除当前会话后只重定向到数据库中保存并校验过的 New API 公网 origin。整个流程不使用 CORS fetch，也不接受查询参数中的任意 `return_to`。
 
-如果联动导航失败，Svelte 的 5 分钟用户状态复验仍会撤销失效会话。
+New API session 还持有一个只在服务端流转的随机 binding；退出时先清理并保存 New API session，再尽力撤销该 binding。即使 Redis 暂时不可用，本地 session 清理和顶层 Svelte logout 仍继续执行。联动导航失败时，Svelte 的 5 分钟复验会携带 binding；binding 已撤销则只清理该 New API session 对应的本地会话，用户被禁用或删除才清理全部本地会话。
 
 ## 区分存活、就绪和生成暂停
 

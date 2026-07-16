@@ -1,16 +1,28 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
-import type { NewApiUser } from '../new-api/web-client';
-import { NewApiIdentityRejectedError, NewApiUnavailableError } from '../new-api/web-client';
+import type { NewApiSsoIdentity, NewApiUser } from '../new-api/web-client';
+import {
+	isValidNewApiSessionBinding,
+	NewApiIdentityRejectedError,
+	NewApiSessionBindingRejectedError,
+	NewApiUnavailableError
+} from '../new-api/web-client';
 import { deriveCsrfToken, hashOpaqueToken, isValidSessionToken } from './csrf';
-import type { SessionRecord, SessionRepository } from './session-repository';
+import {
+	SessionCreationRejectedError,
+	type SessionRecord,
+	type SessionRepository
+} from './session-repository';
 import type { CreatedSession, RequestAuth } from './types';
 
 export const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 export const USER_REVERIFY_INTERVAL_MS = 5 * 60 * 1000;
+export const SSO_ISSUED_AT_MAX_AGE_MS = 2 * 60 * 1000;
+export const SSO_ISSUED_AT_MAX_FUTURE_SKEW_MS = 30 * 1000;
+const SESSION_CREATE_MAX_ATTEMPTS = 2;
 
 export interface NewApiUserVerifier {
-	verifyUser(userId: number): Promise<NewApiUser>;
+	verifyUser(userId: number, sessionBinding: string): Promise<NewApiUser>;
 }
 
 export class SessionService {
@@ -56,8 +68,19 @@ export class SessionService {
 			if (now.getTime() - record.lastVerifiedAt.getTime() >= USER_REVERIFY_INTERVAL_MS) {
 				let verified: NewApiUser;
 				try {
-					verified = await this.verifier.verifyUser(record.user.newApiUserId);
+					verified = await this.verifier.verifyUser(
+						record.user.newApiUserId,
+						record.sessionBinding
+					);
 				} catch (error) {
+					if (error instanceof NewApiSessionBindingRejectedError) {
+						await this.repository.revokeBindingSessions(
+							record.user.id,
+							record.sessionBinding,
+							now
+						);
+						return { clearCookie: true, kind: 'anonymous' };
+					}
 					if (error instanceof NewApiIdentityRejectedError) {
 						await this.repository.revokeUserSessions(record.user.id, now);
 						return { clearCookie: true, kind: 'anonymous' };
@@ -79,7 +102,8 @@ export class SessionService {
 			} else {
 				const touched = await this.repository.touch(record.sessionId, expiresAt, now);
 				if (!touched) return { clearCookie: true, kind: 'anonymous' };
-				record = { ...record, expiresAt };
+				record = await this.repository.findByTokenHash(tokenHash, now);
+				if (!record) return { clearCookie: true, kind: 'anonymous' };
 			}
 
 			const authenticated = this.#authenticated(record, sessionToken);
@@ -92,28 +116,78 @@ export class SessionService {
 		}
 	}
 
-	async create(user: NewApiUser): Promise<CreatedSession> {
-		if (user.status !== 1) throw new NewApiIdentityRejectedError();
-		const now = this.now();
-		const token = randomBytes(32).toString('base64url');
-		const csrfToken = deriveCsrfToken(token);
-		const tokenHash = hashOpaqueToken(token);
-		const csrfHash = hashOpaqueToken(csrfToken);
-		try {
-			const record = await this.repository.create(user, {
-				csrfHash,
-				expiresAt: new Date(now.getTime() + SESSION_TTL_MS),
-				lastSeenAt: now,
-				lastVerifiedAt: now,
-				tokenHash
-			});
-			const auth = this.#authenticated(record, token);
-			if (auth.kind !== 'authenticated') throw new Error('Persisted CSRF hash does not match session');
-			return { auth, token };
-		} finally {
-			tokenHash.fill(0);
-			csrfHash.fill(0);
+	async create(identity: NewApiSsoIdentity): Promise<CreatedSession> {
+		const receivedAt = this.now();
+		const issuedAt = identity.issuedAt.getTime();
+		if (
+			identity.user.status !== 1 ||
+			!Number.isFinite(issuedAt) ||
+			issuedAt < receivedAt.getTime() - SSO_ISSUED_AT_MAX_AGE_MS ||
+			issuedAt > receivedAt.getTime() + SSO_ISSUED_AT_MAX_FUTURE_SKEW_MS ||
+			!isValidNewApiSessionBinding(identity.sessionBinding)
+		) {
+			throw new NewApiUnavailableError();
 		}
+
+		for (let attempt = 0; attempt < SESSION_CREATE_MAX_ATTEMPTS; attempt += 1) {
+			const fence = await this.repository.prepareSessionCreation(identity.user, receivedAt);
+			let verified: NewApiUser;
+			try {
+				verified = await this.verifier.verifyUser(identity.user.id, identity.sessionBinding);
+			} catch (error) {
+				const rejectedAt = this.now();
+				if (error instanceof NewApiSessionBindingRejectedError) {
+					await this.repository.revokeBindingSessions(
+						fence.userId,
+						identity.sessionBinding,
+						rejectedAt
+					);
+				}
+				if (error instanceof NewApiIdentityRejectedError) {
+					await this.repository.revokeUserSessions(fence.userId, rejectedAt);
+				}
+				throw error;
+			}
+			if (verified.id !== identity.user.id || verified.status !== 1) throw new NewApiUnavailableError();
+
+			const verifiedAt = this.now();
+			const token = randomBytes(32).toString('base64url');
+			const csrfToken = deriveCsrfToken(token);
+			const tokenHash = hashOpaqueToken(token);
+			const csrfHash = hashOpaqueToken(csrfToken);
+			try {
+				let record: SessionRecord;
+				try {
+					record = await this.repository.create(
+						verified,
+						{
+							csrfHash,
+							expiresAt: new Date(verifiedAt.getTime() + SESSION_TTL_MS),
+							lastSeenAt: verifiedAt,
+							lastVerifiedAt: verifiedAt,
+							sessionBinding: identity.sessionBinding,
+							tokenHash
+						},
+						fence
+					);
+				} catch (error) {
+					if (error instanceof SessionCreationRejectedError) {
+						if (attempt + 1 < SESSION_CREATE_MAX_ATTEMPTS) continue;
+						throw new NewApiUnavailableError();
+					}
+					throw error;
+				}
+				const auth = this.#authenticated(record, token);
+				if (auth.kind !== 'authenticated') {
+					throw new Error('Persisted CSRF hash does not match session');
+				}
+				return { auth, token };
+			} finally {
+				tokenHash.fill(0);
+				csrfHash.fill(0);
+			}
+		}
+		throw new NewApiUnavailableError();
 	}
 
 	async logout(sessionToken: string | undefined): Promise<void> {

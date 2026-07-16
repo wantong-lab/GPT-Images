@@ -1,9 +1,9 @@
 diff --git a/controller/image_integration.go b/controller/image_integration.go
 new file mode 100644
-index 0000000..32c8b22
+index 00000000..a3142c96
 --- /dev/null
 +++ b/controller/image_integration.go
-@@ -0,0 +1,816 @@
+@@ -0,0 +1,1148 @@
 +package controller
 +
 +import (
@@ -39,12 +39,14 @@ index 0000000..32c8b22
 +)
 +
 +const (
-+	imageSSOTTL           = 60 * time.Second
-+	imageRedisTimeout     = 2 * time.Second
-+	imageRequestBodyLimit = 64 * 1024
-+	imageTokenListLimit   = 10000
-+	imageBillingNotFound  = "not_found"
-+	imageBillingSettled   = "settled"
++	imageSSOTTL                     = 60 * time.Second
++	imageSessionBindingTTL          = 9 * time.Hour
++	imageSessionBindingReferenceKey = "image_session_binding_ref"
++	imageRedisTimeout               = 2 * time.Second
++	imageRequestBodyLimit           = 64 * 1024
++	imageTokenListLimit             = 10000
++	imageBillingNotFound            = "not_found"
++	imageBillingSettled             = "settled"
 +)
 +
 +var (
@@ -58,7 +60,10 @@ index 0000000..32c8b22
 +  return 0
 +end
 +redis.call('HSET', KEYS[1], 'user_id', ARGV[1], 'state_hash', ARGV[2])
-+redis.call('EXPIRE', KEYS[1], ARGV[3])
++if ARGV[3] ~= '' then
++  redis.call('HSET', KEYS[1], 'session_binding', ARGV[3])
++end
++redis.call('EXPIRE', KEYS[1], ARGV[4])
 +return 1
 +`
 +
@@ -90,14 +95,69 @@ index 0000000..32c8b22
 +const imageConsumeTicketScript = `
 +local user_id = redis.call('HGET', KEYS[1], 'user_id')
 +local state_hash = redis.call('HGET', KEYS[1], 'state_hash')
-+if not user_id or not state_hash then
++local session_binding = redis.call('HGET', KEYS[1], 'session_binding')
++if not user_id or not state_hash or not session_binding or session_binding == '' then
 +  return {}
 +end
 +if state_hash ~= ARGV[1] then
 +  return {'mismatch'}
 +end
 +redis.call('DEL', KEYS[1])
-+return {user_id, state_hash}
++return {user_id, state_hash, session_binding}
++`
++
++const imageRegisterSessionBindingScript = `
++local current_user_id = redis.call('HGET', KEYS[1], 'user_id')
++local current_binding = redis.call('HGET', KEYS[1], 'session_binding')
++if current_user_id or current_binding then
++  if current_user_id ~= ARGV[1] or current_binding ~= ARGV[2] then
++    return -1
++  end
++end
++redis.call('HSET', KEYS[1], 'user_id', ARGV[1], 'session_binding', ARGV[2])
++redis.call('EXPIRE', KEYS[1], ARGV[3])
++return 1
++`
++
++const imageResolveSessionBindingScript = `
++local user_id = redis.call('HGET', KEYS[1], 'user_id')
++local session_binding = redis.call('HGET', KEYS[1], 'session_binding')
++if not user_id and not session_binding then
++  return {'missing'}
++end
++if not user_id or not session_binding or user_id ~= ARGV[1] then
++  return {'mismatch'}
++end
++redis.call('EXPIRE', KEYS[1], ARGV[2])
++return {'ok', session_binding}
++`
++
++const imageCheckSessionBindingScript = `
++local current_user_id = redis.call('HGET', KEYS[1], 'user_id')
++local current_binding = redis.call('HGET', KEYS[1], 'session_binding')
++if not current_user_id or not current_binding or current_user_id ~= ARGV[1] or current_binding ~= ARGV[2] then
++  return 0
++end
++return 1
++`
++
++const imageRenewSessionBindingScript = `
++local current_user_id = redis.call('HGET', KEYS[1], 'user_id')
++local current_binding = redis.call('HGET', KEYS[1], 'session_binding')
++if not current_user_id or not current_binding or current_user_id ~= ARGV[1] or current_binding ~= ARGV[2] then
++  return 0
++end
++redis.call('EXPIRE', KEYS[1], ARGV[3])
++return 1
++`
++
++const imageDeleteSessionBindingScript = `
++local current_binding = redis.call('HGET', KEYS[1], 'session_binding')
++if current_binding and ARGV[1] ~= '' and current_binding ~= ARGV[1] then
++  return -1
++end
++redis.call('DEL', KEYS[1])
++return 1
 +`
 +
 +type imageIntegrationSettings struct {
@@ -118,6 +178,11 @@ index 0000000..32c8b22
 +
 +type imageUserRequest struct {
 +	UserID int `json:"user_id"`
++}
++
++type imageVerifyUserRequest struct {
++	SessionBinding string `json:"session_binding"`
++	UserID         int    `json:"user_id"`
 +}
 +
 +type imageTokenRequest struct {
@@ -197,8 +262,11 @@ index 0000000..32c8b22
 +func ImageSSOLogout(c *gin.Context) {
 +	setImageRedirectHeaders(c)
 +	session := sessions.Default(c)
++	bindingReference, _ := session.Get(imageSessionBindingReferenceKey).(string)
 +	session.Clear()
-+	if err := session.Save(); err != nil {
++	saveErr := session.Save()
++	revokeImageSessionBindingReference(c.Request.Context(), bindingReference)
++	if saveErr != nil {
 +		imageControllerError(c, http.StatusServiceUnavailable)
 +		return
 +	}
@@ -241,6 +309,11 @@ index 0000000..32c8b22
 +		return
 +	}
 +	if !imageRedisAvailable() {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
++	binding, err := ensureImageSessionBinding(c, user.Id)
++	if err != nil {
 +		imageControllerError(c, http.StatusServiceUnavailable)
 +		return
 +	}
@@ -296,7 +369,7 @@ index 0000000..32c8b22
 +		imageControllerError(c, http.StatusServiceUnavailable)
 +		return
 +	}
-+	ticket, err := createImageSSORecord(c, "image-sso:ticket:", liveUser.Id, hex.EncodeToString(stateDigest[:]))
++	ticket, err := createImageSSOTicket(c, liveUser.Id, hex.EncodeToString(stateDigest[:]), binding)
 +	if err != nil {
 +		imageControllerError(c, http.StatusServiceUnavailable)
 +		return
@@ -376,7 +449,12 @@ index 0000000..32c8b22
 +		imageControllerError(c, http.StatusServiceUnavailable)
 +		return
 +	}
-+	if len(values) != 2 {
++	if len(values) != 3 {
++		imageControllerError(c, http.StatusUnauthorized)
++		return
++	}
++	binding := values[2]
++	if !validImageSessionBinding(binding) {
 +		imageControllerError(c, http.StatusUnauthorized)
 +		return
 +	}
@@ -395,28 +473,60 @@ index 0000000..32c8b22
 +		imageControllerError(c, http.StatusServiceUnavailable)
 +		return
 +	}
++	bound, err := renewImageSessionBinding(c.Request.Context(), binding, userID)
++	if err != nil {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
++	if !bound {
++		imageControllerError(c, http.StatusUnauthorized)
++		return
++	}
 +	c.JSON(http.StatusOK, gin.H{
-+		"issued_at": time.Now().UTC().Format(time.RFC3339),
-+		"user":      imageUserDTO(user),
++		"issued_at":       time.Now().UTC().Format(time.RFC3339),
++		"session_binding": binding,
++		"user":            imageUserDTO(user),
 +	})
 +}
 +
 +func ImageVerifyUser(c *gin.Context) {
-+	var request imageUserRequest
-+	if err := decodeImageJSON(c, &request, "user_id"); err != nil || request.UserID <= 0 {
++	var request imageVerifyUserRequest
++	if err := decodeImageJSON(c, &request, "session_binding", "user_id"); err != nil || request.UserID <= 0 {
 +		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	if !validImageSessionBinding(request.SessionBinding) {
++		imageControllerError(c, http.StatusForbidden)
++		return
++	}
++	bound, err := checkImageSessionBinding(c.Request.Context(), request.SessionBinding, request.UserID)
++	if err != nil {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
++	if !bound {
++		imageControllerError(c, http.StatusForbidden)
 +		return
 +	}
 +	user, err := model.GetImageIntegrationUser(request.UserID)
 +	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && !imageUserActive(user)) {
-+		imageControllerError(c, http.StatusForbidden)
++		c.JSON(http.StatusOK, gin.H{"active": false})
 +		return
 +	}
 +	if err != nil {
 +		imageControllerError(c, http.StatusServiceUnavailable)
 +		return
 +	}
-+	c.JSON(http.StatusOK, gin.H{"user": imageUserDTO(user)})
++	bound, err = renewImageSessionBinding(c.Request.Context(), request.SessionBinding, request.UserID)
++	if err != nil {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
++	if !bound {
++		imageControllerError(c, http.StatusForbidden)
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"active": true, "user": imageUserDTO(user)})
 +}
 +
 +func ImageListTokens(c *gin.Context) {
@@ -462,7 +572,7 @@ index 0000000..32c8b22
 +			ID:             token.ID,
 +			MaskedKey:      "sk-" + maskImageTokenParts(token.KeyPrefix, token.KeySuffix, token.KeyLength),
 +			Name:           token.Name,
-+			RemainingQuota: token.RemainQuota,
++			RemainingQuota: maxImageInt(0, token.RemainQuota),
 +			Status:         token.EffectiveStatus(now),
 +			UnlimitedQuota: token.UnlimitedQuota,
 +		})
@@ -504,7 +614,7 @@ index 0000000..32c8b22
 +		imageControllerError(c, http.StatusBadRequest)
 +		return
 +	}
-+	user, token, status := loadUsableImageToken(request.UserID, request.TokenID, false)
++	user, token, status := loadUsableImageTokenMetadata(request.UserID, request.TokenID)
 +	if status != 0 {
 +		imageControllerError(c, status)
 +		return
@@ -528,17 +638,23 @@ index 0000000..32c8b22
 +}
 +
 +func ImageGetTokenKey(c *gin.Context) {
++	if c.GetString(middleware.ImageServiceContextKey) != "worker" {
++		imageControllerError(c, http.StatusUnauthorized)
++		return
++	}
 +	var request imageTokenKeyRequest
 +	if err := decodeImageJSON(c, &request, "job_id", "token_id", "user_id"); err != nil || request.UserID <= 0 || request.TokenID <= 0 {
 +		imageControllerError(c, http.StatusBadRequest)
 +		return
 +	}
 +	parsedJobID, err := uuid.Parse(request.JobID)
-+	if err != nil || parsedJobID.String() != strings.ToLower(request.JobID) {
++	if err != nil || parsedJobID == uuid.Nil || parsedJobID.String() != request.JobID ||
++		parsedJobID.Variant() != uuid.RFC4122 ||
++		(parsedJobID.Version() != uuid.Version(4) && parsedJobID.Version() != uuid.Version(7)) {
 +		imageControllerError(c, http.StatusBadRequest)
 +		return
 +	}
-+	user, token, status := loadUsableImageToken(request.UserID, request.TokenID, true)
++	user, token, status := loadUsableImageTokenMetadata(request.UserID, request.TokenID)
 +	if status != 0 {
 +		imageControllerError(c, status)
 +		return
@@ -551,12 +667,44 @@ index 0000000..32c8b22
 +		imageControllerCodeError(c, http.StatusForbidden, "token_ip_not_allowed")
 +		return
 +	}
-+	if token.Key == "" {
++	rawKey, err := model.GetImageIntegrationTokenKey(user.Id, token.Id, common.GetTimestamp())
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		imageControllerError(c, http.StatusForbidden)
++		return
++	}
++	if err != nil {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
++	if rawKey == "" {
 +		imageControllerError(c, http.StatusInternalServerError)
 +		return
 +	}
++	requestID := c.GetString(common.RequestIdKey)
++	if requestID == "" {
++		requestID = common.NewRequestId()
++		c.Set(common.RequestIdKey, requestID)
++		c.Header(common.RequestIdKey, requestID)
++	}
++	if err := model.RecordImageTokenKeyAccess(user.Id, token.Id, request.JobID, requestID, "worker"); err != nil {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
++	user, token, status = loadUsableImageTokenMetadata(request.UserID, request.TokenID)
++	if status != 0 {
++		imageControllerError(c, status)
++		return
++	}
++	if !imageTokenGroupAllowed(user, token) {
++		imageControllerError(c, http.StatusForbidden)
++		return
++	}
++	if !imageTokenIPAllowed(c, token) {
++		imageControllerCodeError(c, http.StatusForbidden, "token_ip_not_allowed")
++		return
++	}
 +	c.Header("Cache-Control", "no-store")
-+	c.JSON(http.StatusOK, gin.H{"key": "sk-" + token.Key, "token_id": token.Id})
++	c.JSON(http.StatusOK, gin.H{"key": "sk-" + rawKey, "token_id": token.Id})
 +}
 +
 +func ImageLookupLogs(c *gin.Context) {
@@ -657,16 +805,7 @@ index 0000000..32c8b22
 +		if err != nil {
 +			return "", err
 +		}
-+		ctx, cancel := context.WithTimeout(c.Request.Context(), imageRedisTimeout)
-+		created, err := common.RDB.Eval(
-+			ctx,
-+			imageCreateRecordScript,
-+			[]string{imageRedisKey(prefix, opaque)},
-+			strconv.Itoa(userID),
-+			stateHash,
-+			int(imageSSOTTL/time.Second),
-+		).Int64()
-+		cancel()
++		created, err := storeImageSSORecord(c.Request.Context(), prefix, opaque, userID, stateHash, "")
 +		if err != nil {
 +			return "", err
 +		}
@@ -675,6 +814,40 @@ index 0000000..32c8b22
 +		}
 +	}
 +	return "", errors.New("failed to allocate one-time value")
++}
++
++func createImageSSOTicket(c *gin.Context, userID int, stateHash string, binding string) (string, error) {
++	if !validImageSessionBinding(binding) {
++		return "", errors.New("invalid image session binding")
++	}
++	for attempt := 0; attempt < 3; attempt++ {
++		ticket, err := randomImageOpaque()
++		if err != nil {
++			return "", err
++		}
++		created, err := storeImageSSORecord(c.Request.Context(), "image-sso:ticket:", ticket, userID, stateHash, binding)
++		if err != nil {
++			return "", err
++		}
++		if created == 1 {
++			return ticket, nil
++		}
++	}
++	return "", errors.New("failed to allocate one-time ticket")
++}
++
++func storeImageSSORecord(ctx context.Context, prefix string, opaque string, userID int, stateHash string, sessionBinding string) (int64, error) {
++	requestContext, cancel := context.WithTimeout(ctx, imageRedisTimeout)
++	defer cancel()
++	return common.RDB.Eval(
++		requestContext,
++		imageCreateRecordScript,
++		[]string{imageRedisKey(prefix, opaque)},
++		strconv.Itoa(userID),
++		stateHash,
++		sessionBinding,
++		int(imageSSOTTL/time.Second),
++	).Int64()
 +}
 +
 +func randomImageOpaque() (string, error) {
@@ -690,6 +863,165 @@ index 0000000..32c8b22
 +	return prefix + hex.EncodeToString(digest[:])
 +}
 +
++func imageSessionBindingRedisKey(binding string) string {
++	return imageSessionBindingRedisKeyFromReference(imageSessionBindingReference(binding))
++
++}
++
++func imageSessionBindingRedisKeyFromReference(reference string) string {
++	return "image-sso:binding:" + reference
++}
++
++func imageSessionBindingReference(binding string) string {
++	digest := sha256.Sum256([]byte(binding))
++	return hex.EncodeToString(digest[:])
++}
++
++func validImageSessionBindingReference(reference string) bool {
++	return imageStateHashPattern.MatchString(reference)
++}
++
++func validImageSessionBinding(binding string) bool {
++	if len(binding) != 43 || !imageOpaquePattern.MatchString(binding) {
++		return false
++	}
++	decoded, err := base64.RawURLEncoding.DecodeString(binding)
++	if err != nil || len(decoded) != 32 {
++		return false
++	}
++	return base64.RawURLEncoding.EncodeToString(decoded) == binding
++}
++
++func ensureImageSessionBinding(c *gin.Context, userID int) (string, error) {
++	if userID <= 0 || !imageRedisAvailable() {
++		return "", errors.New("image session binding is unavailable")
++	}
++	session := sessions.Default(c)
++	bindingReference, _ := session.Get(imageSessionBindingReferenceKey).(string)
++	if validImageSessionBindingReference(bindingReference) {
++		binding, status, err := resolveImageSessionBinding(c.Request.Context(), bindingReference, userID)
++		if err != nil {
++			return "", err
++		}
++		switch status {
++		case "ok":
++			return binding, nil
++		case "mismatch":
++			return "", errors.New("image session binding owner mismatch")
++		}
++	}
++
++	for attempt := 0; attempt < 3; attempt++ {
++		binding, err := randomImageOpaque()
++		if err != nil {
++			return "", err
++		}
++		bindingReference = imageSessionBindingReference(binding)
++		registered, err := registerImageSessionBinding(c.Request.Context(), binding, userID)
++		if err != nil {
++			return "", err
++		}
++		if registered != 1 {
++			continue
++		}
++		session.Set(imageSessionBindingReferenceKey, bindingReference)
++		if err := session.Save(); err != nil {
++			revokeImageSessionBindingReference(c.Request.Context(), bindingReference)
++			return "", err
++		}
++		return binding, nil
++	}
++	return "", errors.New("failed to allocate image session binding")
++}
++
++func registerImageSessionBinding(ctx context.Context, binding string, userID int) (int64, error) {
++	requestContext, cancel := context.WithTimeout(ctx, imageRedisTimeout)
++	defer cancel()
++	return common.RDB.Eval(
++		requestContext,
++		imageRegisterSessionBindingScript,
++		[]string{imageSessionBindingRedisKey(binding)},
++		strconv.Itoa(userID),
++		binding,
++		int(imageSessionBindingTTL/time.Second),
++	).Int64()
++}
++
++func resolveImageSessionBinding(ctx context.Context, reference string, userID int) (string, string, error) {
++	requestContext, cancel := context.WithTimeout(ctx, imageRedisTimeout)
++	defer cancel()
++	values, err := common.RDB.Eval(
++		requestContext,
++		imageResolveSessionBindingScript,
++		[]string{imageSessionBindingRedisKeyFromReference(reference)},
++		strconv.Itoa(userID),
++		int(imageSessionBindingTTL/time.Second),
++	).StringSlice()
++	if err != nil {
++		return "", "", err
++	}
++	if len(values) == 1 && (values[0] == "missing" || values[0] == "mismatch") {
++		return "", values[0], nil
++	}
++	if len(values) != 2 || values[0] != "ok" || !validImageSessionBinding(values[1]) || imageSessionBindingReference(values[1]) != reference {
++		return "", "", errors.New("invalid image session binding record")
++	}
++	return values[1], "ok", nil
++}
++
++func checkImageSessionBinding(ctx context.Context, binding string, userID int) (bool, error) {
++	if !imageRedisAvailable() || !validImageSessionBinding(binding) || userID <= 0 {
++		return false, errors.New("image session binding is unavailable")
++	}
++	requestContext, cancel := context.WithTimeout(ctx, imageRedisTimeout)
++	defer cancel()
++	matched, err := common.RDB.Eval(
++		requestContext,
++		imageCheckSessionBindingScript,
++		[]string{imageSessionBindingRedisKey(binding)},
++		strconv.Itoa(userID),
++		binding,
++	).Int64()
++	if err != nil {
++		return false, err
++	}
++	return matched == 1, nil
++}
++
++func renewImageSessionBinding(ctx context.Context, binding string, userID int) (bool, error) {
++	if !imageRedisAvailable() || !validImageSessionBinding(binding) || userID <= 0 {
++		return false, errors.New("image session binding is unavailable")
++	}
++	requestContext, cancel := context.WithTimeout(ctx, imageRedisTimeout)
++	defer cancel()
++	renewed, err := common.RDB.Eval(
++		requestContext,
++		imageRenewSessionBindingScript,
++		[]string{imageSessionBindingRedisKey(binding)},
++		strconv.Itoa(userID),
++		binding,
++		int(imageSessionBindingTTL/time.Second),
++	).Int64()
++	if err != nil {
++		return false, err
++	}
++	return renewed == 1, nil
++}
++
++func revokeImageSessionBindingReference(ctx context.Context, reference string) {
++	if !imageRedisAvailable() || !validImageSessionBindingReference(reference) {
++		return
++	}
++	requestContext, cancel := context.WithTimeout(ctx, imageRedisTimeout)
++	defer cancel()
++	_ = common.RDB.Eval(
++		requestContext,
++		imageDeleteSessionBindingScript,
++		[]string{imageSessionBindingRedisKeyFromReference(reference)},
++		"",
++	).Err()
++}
++
 +func imageUserActive(user *model.User) bool {
 +	if user == nil || user.Status != common.UserStatusEnabled || strings.TrimSpace(user.Username) == "" {
 +		return false
@@ -701,7 +1033,7 @@ index 0000000..32c8b22
 +	return imageUserResponse{ID: user.Id, Role: user.Role, Status: user.Status, Username: user.Username}
 +}
 +
-+func loadUsableImageToken(userID int, tokenID int, includeKey bool) (*model.User, *model.Token, int) {
++func loadUsableImageTokenMetadata(userID int, tokenID int) (*model.User, *model.Token, int) {
 +	user, err := model.GetImageIntegrationUser(userID)
 +	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && !imageUserActive(user)) {
 +		return nil, nil, http.StatusForbidden
@@ -709,7 +1041,7 @@ index 0000000..32c8b22
 +	if err != nil {
 +		return nil, nil, http.StatusServiceUnavailable
 +	}
-+	token, err := model.GetImageIntegrationToken(userID, tokenID, includeKey)
++	token, err := model.GetImageIntegrationTokenMetadata(userID, tokenID)
 +	if errors.Is(err, gorm.ErrRecordNotFound) {
 +		return user, nil, http.StatusNotFound
 +	}
@@ -822,10 +1154,10 @@ index 0000000..32c8b22
 +}
 diff --git a/controller/image_integration_test.go b/controller/image_integration_test.go
 new file mode 100644
-index 0000000..488b0dd
+index 00000000..513530ff
 --- /dev/null
 +++ b/controller/image_integration_test.go
-@@ -0,0 +1,530 @@
+@@ -0,0 +1,996 @@
 +package controller
 +
 +import (
@@ -837,7 +1169,9 @@ index 0000000..488b0dd
 +	"net/http/httptest"
 +	"net/url"
 +	"os"
++	"strconv"
 +	"strings"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +
@@ -911,6 +1245,31 @@ index 0000000..488b0dd
 +	return ctx, recorder
 +}
 +
++func imageWorkerKeyRequest(t *testing.T, payload imageTokenKeyRequest) (*gin.Context, *httptest.ResponseRecorder) {
++	t.Helper()
++	ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/tokens/key", payload)
++	ctx.Set(middleware.ImageServiceContextKey, "worker")
++	return ctx, recorder
++}
++
++func observeImageTokenKeyReads(t *testing.T, db *gorm.DB) *atomic.Int64 {
++	t.Helper()
++	const callbackName = "image-test:observe-token-key-read"
++	var reads atomic.Int64
++	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
++		for _, selection := range tx.Statement.Selects {
++			if strings.Contains(selection, "image_token_key") {
++				reads.Add(1)
++				return
++			}
++		}
++	}))
++	t.Cleanup(func() {
++		require.NoError(t, db.Callback().Query().Remove(callbackName))
++	})
++	return &reads
++}
++
 +func createActiveImageUser(t *testing.T, db *gorm.DB, userID int) *model.User {
 +	t.Helper()
 +	user := &model.User{
@@ -924,6 +1283,37 @@ index 0000000..488b0dd
 +	}
 +	require.NoError(t, db.Create(user).Error)
 +	return user
++}
++
++func setupImageIntegrationRedis(t *testing.T) *redis.Client {
++	t.Helper()
++	redisAddress := os.Getenv("IMAGE_TEST_REDIS_ADDR")
++	if redisAddress == "" {
++		t.Skip("IMAGE_TEST_REDIS_ADDR is required for the Redis contract test")
++	}
++	client := redis.NewClient(&redis.Options{Addr: redisAddress, DB: 15})
++	require.NoError(t, client.FlushDB(context.Background()).Err())
++	previousRDB := common.RDB
++	previousRedisEnabled := common.RedisEnabled
++	common.RDB = client
++	common.RedisEnabled = true
++	t.Cleanup(func() {
++		common.RDB = previousRDB
++		common.RedisEnabled = previousRedisEnabled
++		_ = client.Close()
++	})
++	return client
++}
++
++func imageIntegrationSessionCookie(t *testing.T, recorder *httptest.ResponseRecorder) *http.Cookie {
++	t.Helper()
++	for _, sessionCookie := range recorder.Result().Cookies() {
++		if sessionCookie.Name == "session" {
++			return sessionCookie
++		}
++	}
++	t.Fatal("session cookie is missing")
++	return nil
 +}
 +
 +func TestImageIntegrationSettingsPreserveUnknownModules(t *testing.T) {
@@ -1142,6 +1532,7 @@ index 0000000..488b0dd
 +		{Id: 1, UserId: user.Id, Key: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKL", Name: "enabled", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 10},
 +		{Id: 2, UserId: user.Id, Key: "secret-expired-token-key-abcdefghijklmnopqrstuvwxyz", Name: "expired", Status: common.TokenStatusEnabled, ExpiredTime: common.GetTimestamp() - 1, RemainQuota: 10},
 +		{Id: 3, UserId: user.Id, Key: "secret-exhausted-token-key-abcdefghijklmnopqr", Name: "exhausted", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 0},
++		{Id: 4, UserId: user.Id, Key: "secret-negative-quota-key-abcdefghijklmnopqr", Name: "negative", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: -50},
 +	}).Error)
 +	ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/tokens/list", imageUserRequest{UserID: user.Id})
 +
@@ -1153,15 +1544,26 @@ index 0000000..488b0dd
 +		Tokens []imageTokenMetadata `json:"tokens"`
 +	}
 +	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
-+	require.Len(t, response.Tokens, 3)
++	require.Len(t, response.Tokens, 4)
 +	statuses := map[string]string{}
++	remaining := map[string]int{}
 +	for _, token := range response.Tokens {
 +		statuses[token.Name] = token.Status
++		remaining[token.Name] = token.RemainingQuota
 +		assert.True(t, strings.HasPrefix(token.MaskedKey, "sk-"))
 +	}
 +	assert.Equal(t, "enabled", statuses["enabled"])
 +	assert.Equal(t, "expired", statuses["expired"])
 +	assert.Equal(t, "exhausted", statuses["exhausted"])
++	assert.Equal(t, "exhausted", statuses["negative"])
++	assert.Zero(t, remaining["negative"])
++
++	metadata, err := model.GetImageIntegrationTokenMetadata(user.Id, 1)
++	require.NoError(t, err)
++	assert.Empty(t, metadata.Key)
++	withKey, err := model.GetImageIntegrationTokenKey(user.Id, 1, common.GetTimestamp())
++	require.NoError(t, err)
++	assert.Equal(t, "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKL", withKey)
 +}
 +
 +func TestImageTokenModelsRequireEnabledAbility(t *testing.T) {
@@ -1203,20 +1605,187 @@ index 0000000..488b0dd
 +		Id: 20, UserId: owner.Id, Key: rawKey, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100,
 +	}).Error)
 +
-+	ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/tokens/key", imageTokenKeyRequest{
++	ctx, recorder := imageWorkerKeyRequest(t, imageTokenKeyRequest{
 +		JobID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d17", TokenID: 20, UserID: owner.Id,
 +	})
++	ctx.Set(common.RequestIdKey, "image-key-request-12345678")
 +	ImageGetTokenKey(ctx)
 +	require.Equal(t, http.StatusOK, recorder.Code)
 +	assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
 +	assert.Contains(t, recorder.Body.String(), `"key":"sk-`+rawKey+`"`)
++	var audit model.Log
++	require.NoError(t, model.LOG_DB.Where("request_id = ?", "image-key-request-12345678").First(&audit).Error)
++	assert.Equal(t, owner.Id, audit.UserId)
++	assert.Equal(t, 20, audit.TokenId)
++	assert.NotContains(t, audit.Content+audit.Other, rawKey)
++	assert.JSONEq(t, `{
++		"event":"security_audit",
++		"action":"image.token_key.access",
++		"service":"worker",
++		"user_id":103,
++		"token_id":20,
++		"job_id":"0198b4cc-f390-7e10-8d4f-04ecf16f3d17",
++		"request_id":"image-key-request-12345678"
++	}`, audit.Other)
 +
-+	wrongOwnerContext, wrongOwnerRecorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/tokens/key", imageTokenKeyRequest{
++	wrongOwnerContext, wrongOwnerRecorder := imageWorkerKeyRequest(t, imageTokenKeyRequest{
 +		JobID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d17", TokenID: 20, UserID: other.Id,
 +	})
 +	ImageGetTokenKey(wrongOwnerContext)
 +	require.Equal(t, http.StatusNotFound, wrongOwnerRecorder.Code)
 +	assert.NotContains(t, wrongOwnerRecorder.Body.String(), rawKey)
++	var auditCount int64
++	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Count(&auditCount).Error)
++	assert.Equal(t, int64(1), auditCount)
++}
++
++func TestImageWorkerKeyRequiresWorkerContextBeforeReadingKey(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	owner := createActiveImageUser(t, mainDB, 109)
++	rawKey := "worker-context-token-key-abcdefghijklmnopqrstuvwxyz"
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 23, UserId: owner.Id, Key: rawKey, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100,
++	}).Error)
++	keyReads := observeImageTokenKeyReads(t, mainDB)
++	ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/tokens/key", imageTokenKeyRequest{
++		JobID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d17", TokenID: 23, UserID: owner.Id,
++	})
++
++	ImageGetTokenKey(ctx)
++
++	require.Equal(t, http.StatusUnauthorized, recorder.Code)
++	assert.NotContains(t, recorder.Body.String(), rawKey)
++	assert.Zero(t, keyReads.Load())
++	var auditCount int64
++	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Count(&auditCount).Error)
++	assert.Zero(t, auditCount)
++}
++
++func TestImageWorkerKeyRejectsGroupBeforeReadingKey(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	owner := createActiveImageUser(t, mainDB, 112)
++	rawKey := "group-rejected-worker-token-key-abcdefghijklmnopqr"
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 26, UserId: owner.Id, Key: rawKey, Status: common.TokenStatusEnabled, ExpiredTime: -1,
++		RemainQuota: 100, Group: "image-group-that-is-not-user-usable",
++	}).Error)
++	keyReads := observeImageTokenKeyReads(t, mainDB)
++	ctx, recorder := imageWorkerKeyRequest(t, imageTokenKeyRequest{
++		JobID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d17", TokenID: 26, UserID: owner.Id,
++	})
++
++	ImageGetTokenKey(ctx)
++
++	require.Equal(t, http.StatusForbidden, recorder.Code)
++	assert.NotContains(t, recorder.Body.String(), rawKey)
++	assert.Zero(t, keyReads.Load())
++}
++
++func TestImageWorkerKeyRechecksLiveStatusAfterAuditedRead(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	owner := createActiveImageUser(t, mainDB, 110)
++	rawKey := "recheck-worker-token-key-abcdefghijklmnopqrstuvwxyz"
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 24, UserId: owner.Id, Key: rawKey, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100,
++	}).Error)
++
++	const callbackName = "image-test:disable-token-after-key-read"
++	var hookErr error
++	var triggered atomic.Bool
++	require.NoError(t, mainDB.Callback().Query().After("gorm:query").Register(callbackName, func(tx *gorm.DB) {
++		for _, selection := range tx.Statement.Selects {
++			if strings.Contains(selection, "image_token_key") && triggered.CompareAndSwap(false, true) {
++				hookErr = mainDB.Session(&gorm.Session{NewDB: true, SkipHooks: true}).
++					Model(&model.Token{}).
++					Where("id = ?", 24).
++					Update("status", common.TokenStatusDisabled).Error
++				return
++			}
++		}
++	}))
++	t.Cleanup(func() {
++		require.NoError(t, mainDB.Callback().Query().Remove(callbackName))
++	})
++
++	ctx, recorder := imageWorkerKeyRequest(t, imageTokenKeyRequest{
++		JobID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d17", TokenID: 24, UserID: owner.Id,
++	})
++	ctx.Set(common.RequestIdKey, "image-key-recheck-12345678")
++	ImageGetTokenKey(ctx)
++
++	require.True(t, triggered.Load())
++	require.NoError(t, hookErr)
++	require.Equal(t, http.StatusForbidden, recorder.Code)
++	assert.NotContains(t, recorder.Body.String(), rawKey)
++	var auditCount int64
++	require.NoError(t, model.LOG_DB.Where("request_id = ?", "image-key-recheck-12345678").Model(&model.Log{}).Count(&auditCount).Error)
++	assert.Equal(t, int64(1), auditCount)
++}
++
++func TestImageWorkerKeyFailsClosedWhenAuditDatabaseIsUnavailable(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	owner := createActiveImageUser(t, mainDB, 111)
++	rawKey := "audit-failure-worker-token-key-abcdefghijklmnopqrstu"
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 25, UserId: owner.Id, Key: rawKey, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100,
++	}).Error)
++	keyReads := observeImageTokenKeyReads(t, mainDB)
++	previousLogDB := model.LOG_DB
++	model.LOG_DB = nil
++	t.Cleanup(func() { model.LOG_DB = previousLogDB })
++
++	ctx, recorder := imageWorkerKeyRequest(t, imageTokenKeyRequest{
++		JobID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d17", TokenID: 25, UserID: owner.Id,
++	})
++	ImageGetTokenKey(ctx)
++
++	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
++	assert.NotContains(t, recorder.Body.String(), rawKey)
++	assert.Equal(t, int64(1), keyReads.Load())
++}
++
++func TestImageWorkerKeyAcceptsOnlyCanonicalRFC4122V4OrV7JobIDs(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	owner := createActiveImageUser(t, mainDB, 107)
++	rawKey := "job-id-worker-token-key-abcdefghijklmnopqrstuvwxyz"
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 22, UserId: owner.Id, Key: rawKey, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100,
++	}).Error)
++
++	valid := []string{
++		"550e8400-e29b-41d4-a716-446655440000",
++		"0198b4cc-f390-7e10-8d4f-04ecf16f3d17",
++	}
++	for _, jobID := range valid {
++		t.Run("valid "+jobID, func(t *testing.T) {
++			ctx, recorder := imageWorkerKeyRequest(t, imageTokenKeyRequest{
++				JobID: jobID, TokenID: 22, UserID: owner.Id,
++			})
++			ImageGetTokenKey(ctx)
++			require.Equal(t, http.StatusOK, recorder.Code)
++			assert.Contains(t, recorder.Body.String(), rawKey)
++		})
++	}
++
++	invalid := map[string]string{
++		"nil":          "00000000-0000-0000-0000-000000000000",
++		"version 1":    "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
++		"uppercase":    "550E8400-E29B-41D4-A716-446655440000",
++		"noncanonical": "550e8400e29b41d4a716446655440000",
++	}
++	for name, jobID := range invalid {
++		t.Run(name, func(t *testing.T) {
++			ctx, recorder := imageWorkerKeyRequest(t, imageTokenKeyRequest{
++				JobID: jobID, TokenID: 22, UserID: owner.Id,
++			})
++			ImageGetTokenKey(ctx)
++			require.Equal(t, http.StatusBadRequest, recorder.Code)
++			assert.NotContains(t, recorder.Body.String(), rawKey)
++		})
++	}
++	var auditCount int64
++	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Count(&auditCount).Error)
++	assert.Equal(t, int64(len(valid)), auditCount)
 +}
 +
 +func TestImageWorkerKeyEnforcesDirectIPAllowlist(t *testing.T) {
@@ -1231,21 +1800,25 @@ index 0000000..488b0dd
 +	payload := imageTokenKeyRequest{
 +		JobID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d17", TokenID: 21, UserID: owner.Id,
 +	}
++	keyReads := observeImageTokenKeyReads(t, mainDB)
 +
-+	allowedContext, allowedRecorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/tokens/key", payload)
++	allowedContext, allowedRecorder := imageWorkerKeyRequest(t, payload)
 +	allowedContext.Request.RemoteAddr = "192.0.2.44:12345"
 +	allowedContext.Request.Header.Set("X-Forwarded-For", "203.0.113.9")
 +	ImageGetTokenKey(allowedContext)
 +	require.Equal(t, http.StatusOK, allowedRecorder.Code)
 +	assert.Contains(t, allowedRecorder.Body.String(), rawKey)
++	assert.Equal(t, int64(1), keyReads.Load())
++	keyReads.Store(0)
 +
-+	deniedContext, deniedRecorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/tokens/key", payload)
++	deniedContext, deniedRecorder := imageWorkerKeyRequest(t, payload)
 +	deniedContext.Request.RemoteAddr = "198.51.100.7:12345"
 +	deniedContext.Request.Header.Set("X-Forwarded-For", "192.0.2.44")
 +	ImageGetTokenKey(deniedContext)
 +	require.Equal(t, http.StatusForbidden, deniedRecorder.Code)
 +	assert.Contains(t, deniedRecorder.Body.String(), "token_ip_not_allowed")
 +	assert.NotContains(t, deniedRecorder.Body.String(), rawKey)
++	assert.Zero(t, keyReads.Load())
 +}
 +
 +func TestImageBillingLookupUsesIndependentLogDatabase(t *testing.T) {
@@ -1284,29 +1857,34 @@ index 0000000..488b0dd
 +}
 +
 +func TestImageSSOTwoStageTicketIsSingleUse(t *testing.T) {
-+	redisAddress := os.Getenv("IMAGE_TEST_REDIS_ADDR")
-+	if redisAddress == "" {
-+		t.Skip("IMAGE_TEST_REDIS_ADDR is required for the Redis contract test")
-+	}
 +	mainDB, _ := setupImageIntegrationTestDB(t)
 +	user := createActiveImageUser(t, mainDB, 105)
-+	client := redis.NewClient(&redis.Options{Addr: redisAddress, DB: 15})
-+	require.NoError(t, client.FlushDB(context.Background()).Err())
-+	previousRDB := common.RDB
-+	previousRedisEnabled := common.RedisEnabled
-+	common.RDB = client
-+	common.RedisEnabled = true
-+	t.Cleanup(func() {
-+		common.RDB = previousRDB
-+		common.RedisEnabled = previousRedisEnabled
-+		_ = client.Close()
++	client := setupImageIntegrationRedis(t)
++
++	router := gin.New()
++	router.Use(sessions.Sessions("session", cookie.NewStore([]byte(strings.Repeat("s", 32)))))
++	router.GET("/login", func(c *gin.Context) {
++		session := sessions.Default(c)
++		session.Set("id", user.Id)
++		require.NoError(t, session.Save())
++		c.Status(http.StatusNoContent)
++	})
++	router.GET("/api/image-sso/authorize", func(c *gin.Context) {
++		c.Set(middleware.ImageUserContextKey, user)
++		ImageSSOAuthorize(c)
++	})
++	router.GET("/session-binding-reference", func(c *gin.Context) {
++		c.JSON(http.StatusOK, gin.H{"binding_reference": sessions.Default(c).Get(imageSessionBindingReferenceKey)})
 +	})
 +
++	loginRecorder := httptest.NewRecorder()
++	router.ServeHTTP(loginRecorder, httptest.NewRequest(http.MethodGet, "/login", nil))
++	require.Equal(t, http.StatusNoContent, loginRecorder.Code)
++
 +	initialRecorder := httptest.NewRecorder()
-+	initialContext, _ := gin.CreateTestContext(initialRecorder)
-+	initialContext.Request = httptest.NewRequest(http.MethodGet, "/api/image-sso/authorize", nil)
-+	initialContext.Set(middleware.ImageUserContextKey, user)
-+	ImageSSOAuthorize(initialContext)
++	initialRequest := httptest.NewRequest(http.MethodGet, "/api/image-sso/authorize", nil)
++	initialRequest.AddCookie(imageIntegrationSessionCookie(t, loginRecorder))
++	router.ServeHTTP(initialRecorder, initialRequest)
 +	require.Equal(t, http.StatusFound, initialRecorder.Code)
 +	assert.Contains(t, initialRecorder.Header().Get("Cache-Control"), "no-store")
 +	assert.Equal(t, "no-referrer", initialRecorder.Header().Get("Referrer-Policy"))
@@ -1319,6 +1897,26 @@ index 0000000..488b0dd
 +	assert.Greater(t, ttl, 50*time.Second)
 +	assert.LessOrEqual(t, ttl, imageSSOTTL)
 +
++	bindingRecorder := httptest.NewRecorder()
++	bindingRequest := httptest.NewRequest(http.MethodGet, "/session-binding-reference", nil)
++	bindingRequest.AddCookie(imageIntegrationSessionCookie(t, initialRecorder))
++	router.ServeHTTP(bindingRecorder, bindingRequest)
++	require.Equal(t, http.StatusOK, bindingRecorder.Code)
++	var bindingResponse struct {
++		Reference string `json:"binding_reference"`
++	}
++	require.NoError(t, common.Unmarshal(bindingRecorder.Body.Bytes(), &bindingResponse))
++	require.True(t, validImageSessionBindingReference(bindingResponse.Reference))
++	bindingKey := imageSessionBindingRedisKeyFromReference(bindingResponse.Reference)
++	binding := client.HGet(context.Background(), bindingKey, "session_binding").Val()
++	require.True(t, validImageSessionBinding(binding))
++	assert.Equal(t, imageSessionBindingReference(binding), bindingResponse.Reference)
++	assert.Equal(t, strconv.Itoa(user.Id), client.HGet(context.Background(), bindingKey, "user_id").Val())
++	bindingTTL, err := client.TTL(context.Background(), bindingKey).Result()
++	require.NoError(t, err)
++	assert.Greater(t, bindingTTL, 8*time.Hour+50*time.Minute)
++	assert.LessOrEqual(t, bindingTTL, imageSessionBindingTTL)
++
 +	state := strings.Repeat("s", 43)
 +	stateDigest := sha256.Sum256([]byte(state))
 +	prepareContext, prepareRecorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/sso/prepare", imagePrepareRequest{
@@ -1329,15 +1927,23 @@ index 0000000..488b0dd
 +	assert.Contains(t, prepareRecorder.Body.String(), url.QueryEscape(state))
 +
 +	secondRecorder := httptest.NewRecorder()
-+	secondContext, _ := gin.CreateTestContext(secondRecorder)
-+	secondContext.Request = httptest.NewRequest(http.MethodGet, "/api/image-sso/authorize?request="+url.QueryEscape(requestValue)+"&state="+url.QueryEscape(state), nil)
-+	secondContext.Set(middleware.ImageUserContextKey, user)
-+	ImageSSOAuthorize(secondContext)
++	secondRequest := httptest.NewRequest(http.MethodGet, "/api/image-sso/authorize?request="+url.QueryEscape(requestValue)+"&state="+url.QueryEscape(state), nil)
++	secondRequest.AddCookie(imageIntegrationSessionCookie(t, initialRecorder))
++	router.ServeHTTP(secondRecorder, secondRequest)
 +	require.Equal(t, http.StatusFound, secondRecorder.Code)
 +	callbackURL, err := url.Parse(secondRecorder.Header().Get("Location"))
 +	require.NoError(t, err)
 +	ticket := callbackURL.Query().Get("ticket")
-+	require.True(t, imageOpaquePattern.MatchString(ticket))
++	require.True(t, validImageSessionBinding(ticket))
++	assert.NotEqual(t, binding, ticket)
++	assert.NotContains(t, secondRecorder.Header().Get("Location"), binding)
++	assert.NotContains(t, secondRecorder.Header().Get("Location"), bindingResponse.Reference)
++	ticketKey := imageRedisKey("image-sso:ticket:", ticket)
++	assert.Equal(t, binding, client.HGet(context.Background(), ticketKey, "session_binding").Val())
++	for _, key := range client.Keys(context.Background(), "*").Val() {
++		assert.NotContains(t, key, binding)
++		assert.NotContains(t, key, ticket)
++	}
 +
 +	wrongState := strings.Repeat("w", 43)
 +	wrongContext, wrongRecorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/sso/exchange", imageExchangeRequest{
@@ -1345,19 +1951,211 @@ index 0000000..488b0dd
 +	})
 +	ImageSSOExchange(wrongContext)
 +	require.Equal(t, http.StatusUnauthorized, wrongRecorder.Code)
++	assert.Equal(t, binding, client.HGet(context.Background(), ticketKey, "session_binding").Val())
 +
 +	exchangePayload := imageExchangeRequest{State: state, Ticket: ticket}
 +	exchangeContext, exchangeRecorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/sso/exchange", exchangePayload)
 +	ImageSSOExchange(exchangeContext)
 +	require.Equal(t, http.StatusOK, exchangeRecorder.Code)
 +	assert.Contains(t, exchangeRecorder.Body.String(), user.Username)
++	var exchangeResponse struct {
++		SessionBinding string `json:"session_binding"`
++	}
++	require.NoError(t, common.Unmarshal(exchangeRecorder.Body.Bytes(), &exchangeResponse))
++	assert.Equal(t, binding, exchangeResponse.SessionBinding)
++	assert.Zero(t, client.Exists(context.Background(), ticketKey).Val())
 +
 +	replayContext, replayRecorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/sso/exchange", exchangePayload)
 +	ImageSSOExchange(replayContext)
 +	require.Equal(t, http.StatusUnauthorized, replayRecorder.Code)
 +}
++
++func TestImageVerifyUserRequiresAndSlidesSessionBinding(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	user := createActiveImageUser(t, mainDB, 108)
++	client := setupImageIntegrationRedis(t)
++	binding, err := randomImageOpaque()
++	require.NoError(t, err)
++	bindingKey := imageSessionBindingRedisKey(binding)
++	registered, err := registerImageSessionBinding(context.Background(), binding, user.Id)
++	require.NoError(t, err)
++	require.Equal(t, int64(1), registered)
++	require.True(t, client.Expire(context.Background(), bindingKey, time.Hour).Val())
++
++	for name, payload := range map[string]interface{}{
++		"missing":   map[string]interface{}{"user_id": user.Id},
++		"malformed": imageVerifyUserRequest{UserID: user.Id, SessionBinding: strings.Repeat("x", 42)},
++		"mismatch":  imageVerifyUserRequest{UserID: user.Id + 1, SessionBinding: binding},
++	} {
++		t.Run(name, func(t *testing.T) {
++			ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/users/verify", payload)
++			ImageVerifyUser(ctx)
++			require.Equal(t, http.StatusForbidden, recorder.Code)
++		})
++	}
++
++	ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/users/verify", imageVerifyUserRequest{
++		UserID: user.Id, SessionBinding: binding,
++	})
++	ImageVerifyUser(ctx)
++	require.Equal(t, http.StatusOK, recorder.Code)
++	assert.JSONEq(t, fmt.Sprintf(`{"active":true,"user":{"id":%d,"role":1,"status":1,"username":%q}}`, user.Id, user.Username), recorder.Body.String())
++	ttl, err := client.TTL(context.Background(), bindingKey).Result()
++	require.NoError(t, err)
++	assert.Greater(t, ttl, 8*time.Hour+50*time.Minute)
++	assert.LessOrEqual(t, ttl, imageSessionBindingTTL)
++
++	require.NoError(t, mainDB.Model(&model.User{}).Where("id = ?", user.Id).Update("status", common.UserStatusDisabled).Error)
++	disabledContext, disabledRecorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/users/verify", imageVerifyUserRequest{
++		UserID: user.Id, SessionBinding: binding,
++	})
++	ImageVerifyUser(disabledContext)
++	require.Equal(t, http.StatusOK, disabledRecorder.Code)
++	assert.JSONEq(t, `{"active":false}`, disabledRecorder.Body.String())
++
++	missingUserID := user.Id + 1000
++	require.NoError(t, client.HSet(context.Background(), bindingKey, "user_id", strconv.Itoa(missingUserID)).Err())
++	missingUserContext, missingUserRecorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/users/verify", imageVerifyUserRequest{
++		UserID: missingUserID, SessionBinding: binding,
++	})
++	ImageVerifyUser(missingUserContext)
++	require.Equal(t, http.StatusOK, missingUserRecorder.Code)
++	assert.JSONEq(t, `{"active":false}`, missingUserRecorder.Body.String())
++}
++
++func TestImageVerifyUserReturnsUnavailableOnRedisFailure(t *testing.T) {
++	setupImageIntegrationTestDB(t)
++	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
++	require.NoError(t, client.Close())
++	previousRDB := common.RDB
++	previousRedisEnabled := common.RedisEnabled
++	common.RDB = client
++	common.RedisEnabled = true
++	t.Cleanup(func() {
++		common.RDB = previousRDB
++		common.RedisEnabled = previousRedisEnabled
++	})
++	binding, err := randomImageOpaque()
++	require.NoError(t, err)
++	ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/users/verify", imageVerifyUserRequest{
++		UserID: 1, SessionBinding: binding,
++	})
++
++	ImageVerifyUser(ctx)
++
++	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
++}
++
++func TestNewAPIAndImageLogoutRevokeBindingWithoutDependingOnRedis(t *testing.T) {
++	setupImageIntegrationTestDB(t)
++	client := setupImageIntegrationRedis(t)
++
++	for _, testCase := range []struct {
++		name       string
++		path       string
++		wantStatus int
++	}{
++		{name: "New API logout", path: "/api/user/logout", wantStatus: http.StatusOK},
++		{name: "image logout", path: "/api/image-sso/logout", wantStatus: http.StatusFound},
++		{name: "image logout with rejected query", path: "/api/image-sso/logout?return_to=https://attacker.example", wantStatus: http.StatusBadRequest},
++	} {
++		t.Run(testCase.name, func(t *testing.T) {
++			require.NoError(t, client.FlushDB(context.Background()).Err())
++			binding, err := randomImageOpaque()
++			require.NoError(t, err)
++			bindingKey := imageSessionBindingRedisKey(binding)
++			registered, err := registerImageSessionBinding(context.Background(), binding, 1)
++			require.NoError(t, err)
++			require.Equal(t, int64(1), registered)
++			bindingReference := imageSessionBindingReference(binding)
++
++			router := gin.New()
++			router.Use(sessions.Sessions("session", cookie.NewStore([]byte(strings.Repeat("s", 32)))))
++			router.GET("/login", func(c *gin.Context) {
++				session := sessions.Default(c)
++				session.Set("id", 1)
++				session.Set(imageSessionBindingReferenceKey, bindingReference)
++				require.NoError(t, session.Save())
++				c.Status(http.StatusNoContent)
++			})
++			router.GET("/api/user/logout", Logout)
++			router.GET("/api/image-sso/logout", ImageSSOLogout)
++			router.GET("/session", func(c *gin.Context) {
++				c.JSON(http.StatusOK, gin.H{"id": sessions.Default(c).Get("id")})
++			})
++
++			loginRecorder := httptest.NewRecorder()
++			router.ServeHTTP(loginRecorder, httptest.NewRequest(http.MethodGet, "/login", nil))
++			logoutRequest := httptest.NewRequest(http.MethodGet, testCase.path, nil)
++			logoutRequest.AddCookie(imageIntegrationSessionCookie(t, loginRecorder))
++			logoutRecorder := httptest.NewRecorder()
++			router.ServeHTTP(logoutRecorder, logoutRequest)
++			require.Equal(t, testCase.wantStatus, logoutRecorder.Code)
++			assert.Zero(t, client.Exists(context.Background(), bindingKey).Val())
++
++			sessionRequest := httptest.NewRequest(http.MethodGet, "/session", nil)
++			sessionRequest.AddCookie(imageIntegrationSessionCookie(t, logoutRecorder))
++			sessionRecorder := httptest.NewRecorder()
++			router.ServeHTTP(sessionRecorder, sessionRequest)
++			assert.JSONEq(t, `{"id":null}`, sessionRecorder.Body.String())
++		})
++	}
++
++	t.Run("Redis failure still clears sessions", func(t *testing.T) {
++		closedClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
++		require.NoError(t, closedClient.Close())
++		common.RDB = closedClient
++		common.RedisEnabled = true
++
++		for _, testCase := range []struct {
++			name       string
++			path       string
++			wantStatus int
++		}{
++			{name: "New API logout", path: "/api/user/logout", wantStatus: http.StatusOK},
++			{name: "image logout", path: "/api/image-sso/logout", wantStatus: http.StatusFound},
++		} {
++			t.Run(testCase.name, func(t *testing.T) {
++				binding, err := randomImageOpaque()
++				require.NoError(t, err)
++				bindingReference := imageSessionBindingReference(binding)
++				router := gin.New()
++				router.Use(sessions.Sessions("session", cookie.NewStore([]byte(strings.Repeat("s", 32)))))
++				router.GET("/login", func(c *gin.Context) {
++					session := sessions.Default(c)
++					session.Set("id", 1)
++					session.Set(imageSessionBindingReferenceKey, bindingReference)
++					require.NoError(t, session.Save())
++					c.Status(http.StatusNoContent)
++				})
++				router.GET("/api/user/logout", Logout)
++				router.GET("/api/image-sso/logout", ImageSSOLogout)
++				router.GET("/session", func(c *gin.Context) {
++					c.JSON(http.StatusOK, gin.H{"id": sessions.Default(c).Get("id")})
++				})
++
++				loginRecorder := httptest.NewRecorder()
++				router.ServeHTTP(loginRecorder, httptest.NewRequest(http.MethodGet, "/login", nil))
++				logoutRequest := httptest.NewRequest(http.MethodGet, testCase.path, nil)
++				logoutRequest.AddCookie(imageIntegrationSessionCookie(t, loginRecorder))
++				logoutRecorder := httptest.NewRecorder()
++				router.ServeHTTP(logoutRecorder, logoutRequest)
++				require.Equal(t, testCase.wantStatus, logoutRecorder.Code)
++				if testCase.path == "/api/user/logout" {
++					assert.JSONEq(t, `{"message":"","success":true}`, logoutRecorder.Body.String())
++				}
++
++				sessionRequest := httptest.NewRequest(http.MethodGet, "/session", nil)
++				sessionRequest.AddCookie(imageIntegrationSessionCookie(t, logoutRecorder))
++				sessionRecorder := httptest.NewRecorder()
++				router.ServeHTTP(sessionRecorder, sessionRequest)
++				assert.JSONEq(t, `{"id":null}`, sessionRecorder.Body.String())
++			})
++		}
++	})
++}
 diff --git a/controller/model.go b/controller/model.go
-index cc2b1ef..60c3bca 100644
+index cc2b1eff..60c3bca3 100644
 --- a/controller/model.go
 +++ b/controller/model.go
 @@ -205,7 +205,7 @@ func getModelListGroups(c *gin.Context) (modelListGroups, error) {
@@ -1456,7 +2254,7 @@ index cc2b1ef..60c3bca 100644
  	ownerByModel := map[string]string{}
  	if len(ownerGroups) > 0 {
 diff --git a/controller/option.go b/controller/option.go
-index a97f07b..d953ab3 100644
+index a97f07b8..d953ab3b 100644
 --- a/controller/option.go
 +++ b/controller/option.go
 @@ -85,7 +85,8 @@ func GetOptions(c *gin.Context) {
@@ -1496,8 +2294,43 @@ index a97f07b..d953ab3 100644
  	if err != nil {
  		common.ApiError(c, err)
  		return
+diff --git a/controller/user.go b/controller/user.go
+index 3e5293be..1d6303db 100644
+--- a/controller/user.go
++++ b/controller/user.go
+@@ -138,16 +138,19 @@ func recordLoginAudit(user *model.User, c *gin.Context) {
+ func setupLogin(user *model.User, c *gin.Context) {
+ 	model.UpdateUserLastLoginAt(user.Id)
+ 	session := sessions.Default(c)
++	previousBindingReference, _ := session.Get(imageSessionBindingReferenceKey).(string)
+ 	session.Set("id", user.Id)
+ 	session.Set("username", user.Username)
+ 	session.Set("role", user.Role)
+ 	session.Set("status", user.Status)
+ 	session.Set("group", user.Group)
++	session.Delete(imageSessionBindingReferenceKey)
+ 	err := session.Save()
+ 	if err != nil {
+ 		common.ApiErrorI18n(c, i18n.MsgUserSessionSaveFailed)
+ 		return
+ 	}
++	revokeImageSessionBindingReference(c.Request.Context(), previousBindingReference)
+ 	recordLoginAudit(user, c)
+ 	c.JSON(http.StatusOK, gin.H{
+ 		"message": "",
+@@ -165,8 +168,10 @@ func setupLogin(user *model.User, c *gin.Context) {
+ 
+ func Logout(c *gin.Context) {
+ 	session := sessions.Default(c)
++	bindingReference, _ := session.Get(imageSessionBindingReferenceKey).(string)
+ 	session.Clear()
+ 	err := session.Save()
++	revokeImageSessionBindingReference(c.Request.Context(), bindingReference)
+ 	if err != nil {
+ 		c.JSON(http.StatusOK, gin.H{
+ 			"message": err.Error(),
 diff --git a/middleware/auth.go b/middleware/auth.go
-index 86abddc..02a8b97 100644
+index 86abddc7..02a8b976 100644
 --- a/middleware/auth.go
 +++ b/middleware/auth.go
 @@ -396,7 +396,7 @@ func TokenAuth() func(c *gin.Context) {
@@ -1511,10 +2344,10 @@ index 86abddc..02a8b97 100644
  			logger.LogDebug(c, "Client IP %s passed the token IP restrictions check", clientIp)
 diff --git a/middleware/image_integration.go b/middleware/image_integration.go
 new file mode 100644
-index 0000000..0ce89b8
+index 00000000..754ea899
 --- /dev/null
 +++ b/middleware/image_integration.go
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,333 @@
 +package middleware
 +
 +import (
@@ -1765,45 +2598,73 @@ index 0000000..0ce89b8
 +}
 +
 +func readImageServiceSecret(serviceName string) ([]byte, error) {
-+	envName := "IMAGE_SSO_HMAC_FILE"
-+	if serviceName == "worker" {
-+		envName = "IMAGE_WORKER_HMAC_FILE"
-+	}
-+	path := os.Getenv(envName)
-+	if path == "" || !filepath.IsAbs(path) {
++	if serviceName != "web" && serviceName != "worker" {
 +		return nil, errors.New("service secret is unavailable")
 +	}
++
++	webPath := os.Getenv("IMAGE_SSO_HMAC_FILE")
++	workerPath := os.Getenv("IMAGE_WORKER_HMAC_FILE")
++	if webPath == "" || workerPath == "" ||
++		!filepath.IsAbs(webPath) || !filepath.IsAbs(workerPath) ||
++		filepath.Clean(webPath) == filepath.Clean(workerPath) {
++		return nil, errors.New("service secret is unavailable")
++	}
++
++	webSecret, webInfo, err := readImageSecretFile(webPath)
++	if err != nil {
++		return nil, err
++	}
++	workerSecret, workerInfo, err := readImageSecretFile(workerPath)
++	if err != nil {
++		clear(webSecret)
++		return nil, err
++	}
++	if os.SameFile(webInfo, workerInfo) || hmac.Equal(webSecret, workerSecret) {
++		clear(webSecret)
++		clear(workerSecret)
++		return nil, errors.New("service secret is unavailable")
++	}
++
++	if serviceName == "web" {
++		clear(workerSecret)
++		return webSecret, nil
++	}
++	clear(webSecret)
++	return workerSecret, nil
++}
++
++func readImageSecretFile(path string) ([]byte, os.FileInfo, error) {
 +	pathInfo, err := os.Lstat(path)
 +	if err != nil || pathInfo.Mode()&os.ModeSymlink != 0 || !pathInfo.Mode().IsRegular() {
-+		return nil, errors.New("service secret is unavailable")
++		return nil, nil, errors.New("service secret is unavailable")
 +	}
 +	if pathInfo.Size() < imageSecretMinBytes || pathInfo.Size() > imageSecretMaxBytes || pathInfo.Mode().Perm()&0o022 != 0 {
-+		return nil, errors.New("service secret is unavailable")
++		return nil, nil, errors.New("service secret is unavailable")
 +	}
 +
 +	file, err := os.Open(path)
 +	if err != nil {
-+		return nil, errors.New("service secret is unavailable")
++		return nil, nil, errors.New("service secret is unavailable")
 +	}
 +	defer file.Close()
 +	openedInfo, err := file.Stat()
 +	if err != nil || !openedInfo.Mode().IsRegular() || !os.SameFile(pathInfo, openedInfo) ||
 +		openedInfo.Size() < imageSecretMinBytes || openedInfo.Size() > imageSecretMaxBytes ||
 +		openedInfo.Mode().Perm()&0o022 != 0 {
-+		return nil, errors.New("service secret is unavailable")
++		return nil, nil, errors.New("service secret is unavailable")
 +	}
 +	if !imageSecretFileAllowed(openedInfo) {
-+		return nil, errors.New("service secret is unavailable")
++		return nil, nil, errors.New("service secret is unavailable")
 +	}
 +	if !imageSecretDirectoriesAllowed(filepath.Dir(path)) {
-+		return nil, errors.New("service secret is unavailable")
++		return nil, nil, errors.New("service secret is unavailable")
 +	}
 +	secret, err := io.ReadAll(io.LimitReader(file, imageSecretMaxBytes+1))
 +	if err != nil || len(secret) < imageSecretMinBytes || len(secret) > imageSecretMaxBytes {
 +		clear(secret)
-+		return nil, errors.New("service secret is unavailable")
++		return nil, nil, errors.New("service secret is unavailable")
 +	}
-+	return secret, nil
++	return secret, openedInfo, nil
 +}
 +
 +func imageSecretDirectoriesAllowed(path string) bool {
@@ -1822,10 +2683,10 @@ index 0000000..0ce89b8
 +}
 diff --git a/middleware/image_integration_test.go b/middleware/image_integration_test.go
 new file mode 100644
-index 0000000..b3b9e0d
+index 00000000..019e6d32
 --- /dev/null
 +++ b/middleware/image_integration_test.go
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,414 @@
 +package middleware
 +
 +import (
@@ -1939,55 +2800,147 @@ index 0000000..b3b9e0d
 +	return router
 +}
 +
-+func TestCanonicalImageRequestMatchesContract(t *testing.T) {
-+	body := []byte(`{"user_id":7}`)
-+	digest := sha256.Sum256(body)
-+	expected := "POST\n/api/image-internal/v1/users/verify\n1700000000\n" + strings.Repeat("n", 43) + "\n" + hex.EncodeToString(digest[:])
-+	assert.Equal(t, expected, CanonicalImageRequest("post", "/api/image-internal/v1/users/verify", "1700000000", strings.Repeat("n", 43), body))
++type imageHMACGolden struct {
++	Secret     string `json:"secret"`
++	Method     string `json:"method"`
++	Path       string `json:"path"`
++	Timestamp  string `json:"timestamp"`
++	Nonce      string `json:"nonce"`
++	Body       string `json:"body"`
++	BodySHA256 string `json:"body_sha256"`
++	Canonical  string `json:"canonical"`
++	Signature  string `json:"signature"`
 +}
 +
-+func TestImageSecretFileRejectsUnsafeFiles(t *testing.T) {
-+	valid := []byte(strings.Repeat("s", 32))
-+	path := imageSecretFixture(t, "valid-secret", valid)
-+	t.Setenv("IMAGE_SSO_HMAC_FILE", path)
-+	loaded, err := readImageServiceSecret("web")
++func TestCanonicalImageRequestMatchesSharedGoldenFixture(t *testing.T) {
++	data, err := os.ReadFile(filepath.Join("testdata", "image_hmac_golden.json"))
 +	require.NoError(t, err)
-+	assert.Equal(t, valid, loaded)
-+	clear(loaded)
++	var fixture imageHMACGolden
++	require.NoError(t, common.Unmarshal(data, &fixture))
 +
-+	// Parent-directory hardening is covered by the production path in deployment;
-+	// this fixture lives under the test harness temp root, whose ownership/mode is
-+	// controlled by the test runner rather than the service.
++	body := []byte(fixture.Body)
++	digest := sha256.Sum256(body)
++	assert.Equal(t, fixture.BodySHA256, hex.EncodeToString(digest[:]))
++	canonical := CanonicalImageRequest(fixture.Method, fixture.Path, fixture.Timestamp, fixture.Nonce, body)
++	assert.Equal(t, fixture.Canonical, canonical)
 +
-+	require.NoError(t, os.Chmod(path, 0o622))
-+	_, err = readImageServiceSecret("web")
-+	require.Error(t, err)
-+	require.NoError(t, os.Chmod(path, 0o600))
-+
-+	linkDir, err := os.MkdirTemp(".", ".image-secret-link-")
++	secret := []byte(fixture.Secret)
++	mac := hmac.New(sha256.New, secret)
++	_, err = mac.Write([]byte(canonical))
 +	require.NoError(t, err)
-+	require.NoError(t, os.Chmod(linkDir, 0o700))
-+	t.Cleanup(func() { _ = os.RemoveAll(linkDir) })
-+	link := filepath.Join(linkDir, "secret-link")
-+	require.NoError(t, os.Symlink(path, link))
-+	t.Setenv("IMAGE_SSO_HMAC_FILE", link)
-+	_, err = readImageServiceSecret("web")
-+	require.Error(t, err)
++	assert.Equal(t, fixture.Signature, hex.EncodeToString(mac.Sum(nil)))
++	clear(secret)
++}
 +
-+	hardLinkDir, err := os.MkdirTemp(".", ".image-secret-hardlink-")
-+	require.NoError(t, err)
-+	require.NoError(t, os.Chmod(hardLinkDir, 0o700))
-+	t.Cleanup(func() { _ = os.RemoveAll(hardLinkDir) })
-+	hardLink := filepath.Join(hardLinkDir, "hard-linked-secret")
-+	require.NoError(t, os.Link(path, hardLink))
-+	t.Setenv("IMAGE_SSO_HMAC_FILE", hardLink)
-+	_, err = readImageServiceSecret("web")
-+	require.Error(t, err)
++func TestImageServiceSecretsMustBeSecureAndDistinct(t *testing.T) {
++	webValue := []byte(strings.Repeat("w", 32))
++	workerValue := []byte(strings.Repeat("k", 32))
 +
-+	short := imageSecretFixture(t, "short-secret", []byte("too-short"))
-+	t.Setenv("IMAGE_SSO_HMAC_FILE", short)
-+	_, err = readImageServiceSecret("web")
-+	require.Error(t, err)
++	t.Run("loads both services only when both files are valid", func(t *testing.T) {
++		webPath := imageSecretFixture(t, "web-secret", webValue)
++		workerPath := imageSecretFixture(t, "worker-secret", workerValue)
++		t.Setenv("IMAGE_SSO_HMAC_FILE", webPath)
++		t.Setenv("IMAGE_WORKER_HMAC_FILE", workerPath)
++
++		loadedWeb, err := readImageServiceSecret("web")
++		require.NoError(t, err)
++		assert.Equal(t, webValue, loadedWeb)
++		clear(loadedWeb)
++		loadedWorker, err := readImageServiceSecret("worker")
++		require.NoError(t, err)
++		assert.Equal(t, workerValue, loadedWorker)
++		clear(loadedWorker)
++	})
++
++	t.Run("rejects missing counterpart", func(t *testing.T) {
++		webPath := imageSecretFixture(t, "web-secret", webValue)
++		t.Setenv("IMAGE_SSO_HMAC_FILE", webPath)
++		t.Setenv("IMAGE_WORKER_HMAC_FILE", "")
++		_, err := readImageServiceSecret("web")
++		require.Error(t, err)
++	})
++
++	t.Run("rejects same path", func(t *testing.T) {
++		path := imageSecretFixture(t, "shared-secret", webValue)
++		t.Setenv("IMAGE_SSO_HMAC_FILE", path)
++		t.Setenv("IMAGE_WORKER_HMAC_FILE", path)
++		_, err := readImageServiceSecret("web")
++		require.Error(t, err)
++	})
++
++	t.Run("rejects different files with same content", func(t *testing.T) {
++		webPath := imageSecretFixture(t, "web-secret", webValue)
++		workerPath := imageSecretFixture(t, "worker-secret", webValue)
++		t.Setenv("IMAGE_SSO_HMAC_FILE", webPath)
++		t.Setenv("IMAGE_WORKER_HMAC_FILE", workerPath)
++		_, err := readImageServiceSecret("worker")
++		require.Error(t, err)
++	})
++
++	t.Run("rejects same inode through a hard link", func(t *testing.T) {
++		webPath := imageSecretFixture(t, "web-secret", webValue)
++		hardLinkDirectory, err := os.MkdirTemp(".", ".image-secret-hardlink-")
++		require.NoError(t, err)
++		require.NoError(t, os.Chmod(hardLinkDirectory, 0o700))
++		t.Cleanup(func() { _ = os.RemoveAll(hardLinkDirectory) })
++		workerPath, err := filepath.Abs(filepath.Join(hardLinkDirectory, "worker-secret"))
++		require.NoError(t, err)
++		require.NoError(t, os.Link(webPath, workerPath))
++		t.Setenv("IMAGE_SSO_HMAC_FILE", webPath)
++		t.Setenv("IMAGE_WORKER_HMAC_FILE", workerPath)
++		_, err = readImageServiceSecret("web")
++		require.Error(t, err)
++	})
++
++	t.Run("rejects symlink", func(t *testing.T) {
++		webPath := imageSecretFixture(t, "web-secret", webValue)
++		workerPath := imageSecretFixture(t, "worker-secret", workerValue)
++		linkDirectory, err := os.MkdirTemp(".", ".image-secret-link-")
++		require.NoError(t, err)
++		require.NoError(t, os.Chmod(linkDirectory, 0o700))
++		t.Cleanup(func() { _ = os.RemoveAll(linkDirectory) })
++		linkPath, err := filepath.Abs(filepath.Join(linkDirectory, "web-secret-link"))
++		require.NoError(t, err)
++		require.NoError(t, os.Symlink(webPath, linkPath))
++		t.Setenv("IMAGE_SSO_HMAC_FILE", linkPath)
++		t.Setenv("IMAGE_WORKER_HMAC_FILE", workerPath)
++		_, err = readImageServiceSecret("web")
++		require.Error(t, err)
++	})
++
++	t.Run("rejects writable file mode", func(t *testing.T) {
++		webPath := imageSecretFixture(t, "web-secret", webValue)
++		workerPath := imageSecretFixture(t, "worker-secret", workerValue)
++		require.NoError(t, os.Chmod(webPath, 0o622))
++		t.Setenv("IMAGE_SSO_HMAC_FILE", webPath)
++		t.Setenv("IMAGE_WORKER_HMAC_FILE", workerPath)
++		_, err := readImageServiceSecret("web")
++		require.Error(t, err)
++	})
++
++	t.Run("rejects writable parent directory", func(t *testing.T) {
++		webDirectory, err := os.MkdirTemp(".", ".image-secret-parent-")
++		require.NoError(t, err)
++		t.Cleanup(func() { _ = os.RemoveAll(webDirectory) })
++		require.NoError(t, os.Chmod(webDirectory, 0o777))
++		webPath, err := filepath.Abs(filepath.Join(webDirectory, "web-secret"))
++		require.NoError(t, err)
++		require.NoError(t, os.WriteFile(webPath, webValue, 0o600))
++		workerPath := imageSecretFixture(t, "worker-secret", workerValue)
++		t.Setenv("IMAGE_SSO_HMAC_FILE", webPath)
++		t.Setenv("IMAGE_WORKER_HMAC_FILE", workerPath)
++		_, err = readImageServiceSecret("web")
++		require.Error(t, err)
++	})
++
++	t.Run("rejects short secret", func(t *testing.T) {
++		webPath := imageSecretFixture(t, "short-secret", []byte("too-short"))
++		workerPath := imageSecretFixture(t, "worker-secret", workerValue)
++		t.Setenv("IMAGE_SSO_HMAC_FILE", webPath)
++		t.Setenv("IMAGE_WORKER_HMAC_FILE", workerPath)
++		_, err := readImageServiceSecret("web")
++		require.Error(t, err)
++	})
 +}
 +
 +func TestImageHMACRejectsReplayAndWrongService(t *testing.T) {
@@ -2150,7 +3103,7 @@ index 0000000..b3b9e0d
 +}
 diff --git a/middleware/image_secret_owner_other.go b/middleware/image_secret_owner_other.go
 new file mode 100644
-index 0000000..a7f7977
+index 00000000..a7f79779
 --- /dev/null
 +++ b/middleware/image_secret_owner_other.go
 @@ -0,0 +1,13 @@
@@ -2169,7 +3122,7 @@ index 0000000..a7f7977
 +}
 diff --git a/middleware/image_secret_owner_unix.go b/middleware/image_secret_owner_unix.go
 new file mode 100644
-index 0000000..eecdfb4
+index 00000000..eecdfb4b
 --- /dev/null
 +++ b/middleware/image_secret_owner_unix.go
 @@ -0,0 +1,22 @@
@@ -2196,7 +3149,7 @@ index 0000000..eecdfb4
 +	return ok && imageSecretOwnerAllowed(info) && stat.Nlink == 1
 +}
 diff --git a/model/ability.go b/model/ability.go
-index c31fbc6..4e2b4d2 100644
+index c31fbc69..4e2b4d25 100644
 --- a/model/ability.go
 +++ b/model/ability.go
 @@ -41,12 +41,19 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
@@ -2224,10 +3177,10 @@ index c31fbc6..4e2b4d2 100644
  	// Find distinct models
 diff --git a/model/image_integration.go b/model/image_integration.go
 new file mode 100644
-index 0000000..bf43ba7
+index 00000000..d076bb76
 --- /dev/null
 +++ b/model/image_integration.go
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,389 @@
 +package model
 +
 +import (
@@ -2295,24 +3248,6 @@ index 0000000..bf43ba7
 +	return &user, err
 +}
 +
-+func ListImageIntegrationTokens(userID int, limit int) ([]Token, error) {
-+	if userID <= 0 {
-+		return nil, errors.New("invalid user id")
-+	}
-+	if limit <= 0 {
-+		return []Token{}, nil
-+	}
-+	var tokens []Token
-+	err := DB.Select(
-+		"id", "user_id", "key", "status", "name", "expired_time", "remain_quota", "unlimited_quota",
-+	).
-+		Where("user_id = ?", userID).
-+		Order("id desc").
-+		Limit(limit).
-+		Find(&tokens).Error
-+	return tokens, err
-+}
-+
 +func ListImageIntegrationTokenMetadata(userID int, limit int) ([]ImageTokenMetadataRow, error) {
 +	if userID <= 0 {
 +		return nil, errors.New("invalid user id")
@@ -2335,22 +3270,71 @@ index 0000000..bf43ba7
 +	return tokens, err
 +}
 +
-+func GetImageIntegrationToken(userID int, tokenID int, includeKey bool) (*Token, error) {
++func GetImageIntegrationTokenMetadata(userID int, tokenID int) (*Token, error) {
 +	if userID <= 0 || tokenID <= 0 {
 +		return nil, errors.New("invalid token identity")
 +	}
-+	columns := []string{
++	var token Token
++	err := DB.Select(
 +		"id", "user_id", "status", "name", "expired_time", "remain_quota", "unlimited_quota",
 +		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry",
-+	}
-+	if includeKey {
-+		columns = append(columns, "key")
-+	}
-+	var token Token
-+	err := DB.Select(columns).
++	).
 +		Where("id = ? AND user_id = ?", tokenID, userID).
 +		First(&token).Error
 +	return &token, err
++}
++
++func GetImageIntegrationTokenKey(userID int, tokenID int, now int64) (string, error) {
++	if userID <= 0 || tokenID <= 0 || now <= 0 {
++		return "", errors.New("invalid token identity")
++	}
++	type imageTokenKeyRow struct {
++		Key string `gorm:"column:image_token_key"`
++	}
++	var row imageTokenKeyRow
++	err := DB.Table("tokens").
++		Select("tokens."+commonKeyCol+" AS image_token_key").
++		Joins("JOIN users ON users.id = tokens.user_id").
++		Where("tokens.id = ? AND tokens.user_id = ?", tokenID, userID).
++		Where("tokens.deleted_at IS NULL AND users.deleted_at IS NULL").
++		Where("tokens.status = ?", common.TokenStatusEnabled).
++		Where("(tokens.expired_time = ? OR tokens.expired_time >= ?)", -1, now).
++		Where("(tokens.unlimited_quota = ? OR tokens.remain_quota > 0)", true).
++		Where("users.status = ?", common.UserStatusEnabled).
++		Where("users.role IN ?", []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser}).
++		Where("TRIM(users.username) <> ''").
++		Take(&row).Error
++	return row.Key, err
++}
++
++func RecordImageTokenKeyAccess(userID int, tokenID int, jobID string, requestID string, service string) error {
++	if userID <= 0 || tokenID <= 0 || jobID == "" || requestID == "" || service == "" {
++		return errors.New("invalid image token key audit")
++	}
++	if LOG_DB == nil {
++		return errors.New("log database is unavailable")
++	}
++	other, err := common.Marshal(map[string]interface{}{
++		"action":     "image.token_key.access",
++		"event":      "security_audit",
++		"job_id":     jobID,
++		"request_id": requestID,
++		"service":    service,
++		"token_id":   tokenID,
++		"user_id":    userID,
++	})
++	if err != nil {
++		return err
++	}
++	return createLog(&Log{
++		UserId:    userID,
++		CreatedAt: common.GetTimestamp(),
++		Type:      LogTypeSystem,
++		Content:   "Image integration token key accessed",
++		TokenId:   tokenID,
++		RequestId: requestID,
++		Other:     string(other),
++	})
 +}
 +
 +func UpdateImageIntegrationOptions(enabled bool, publicURL string) (string, error) {
@@ -2587,7 +3571,7 @@ index 0000000..bf43ba7
 +	return &value
 +}
 diff --git a/model/option.go b/model/option.go
-index 8e8587f..adb3225 100644
+index 8e8587f2..adb3225e 100644
 --- a/model/option.go
 +++ b/model/option.go
 @@ -73,6 +73,7 @@ func InitOptionMap() {
@@ -2612,10 +3596,10 @@ index 8e8587f..adb3225 100644
  	for _, option := range options {
  		err := updateOptionMap(option.Key, option.Value)
 diff --git a/router/api-router.go b/router/api-router.go
-index 83f9259..216a240 100644
+index 83f9259b..03d86bcb 100644
 --- a/router/api-router.go
 +++ b/router/api-router.go
-@@ -12,6 +12,21 @@ import (
+@@ -12,13 +12,40 @@ import (
  )
  
  func SetApiRouter(router *gin.Engine) {
@@ -2637,12 +3621,15 @@ index 83f9259..216a240 100644
  	apiRouter := router.Group("/api")
  	apiRouter.Use(middleware.RouteTag("api"))
  	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
-@@ -19,6 +34,15 @@ func SetApiRouter(router *gin.Engine) {
+ 	apiRouter.Use(middleware.BodyStorageCleanup()) // 清理请求体存储
++	// Logout must remain available when the shared Redis-backed API limiter is
++	// unavailable so both New API and Svelte sessions can still be cleared.
++	apiRouter.GET("/image-sso/logout", controller.ImageSSOLogout)
++	apiRouter.GET("/user/logout", controller.Logout)
  	apiRouter.Use(middleware.GlobalAPIRateLimit())
  	anonymousRequestBodyLimit := middleware.AnonymousRequestBodyLimit()
  	{
 +		apiRouter.GET("/image-sso/authorize", middleware.ImageSessionAuth(), controller.ImageSSOAuthorize)
-+		apiRouter.GET("/image-sso/logout", controller.ImageSSOLogout)
 +		imageIntegrationRoute := apiRouter.Group("/image-integration")
 +		imageIntegrationRoute.Use(middleware.DisableCache(), middleware.RootAuth())
 +		{
@@ -2653,31 +3640,188 @@ index 83f9259..216a240 100644
  		apiRouter.GET("/setup", controller.GetSetup)
  		apiRouter.POST("/setup", anonymousRequestBodyLimit, controller.PostSetup)
  		apiRouter.GET("/status", controller.GetStatus)
+@@ -72,7 +99,6 @@ func SetApiRouter(router *gin.Engine) {
+ 			userRoute.POST("/passkey/login/begin", middleware.CriticalRateLimit(), anonymousRequestBodyLimit, controller.PasskeyLoginBegin)
+ 			userRoute.POST("/passkey/login/finish", middleware.CriticalRateLimit(), anonymousRequestBodyLimit, controller.PasskeyLoginFinish)
+ 			//userRoute.POST("/tokenlog", middleware.CriticalRateLimit(), controller.TokenLog)
+-			userRoute.GET("/logout", controller.Logout)
+ 			userRoute.POST("/epay/notify", anonymousRequestBodyLimit, controller.EpayNotify)
+ 			userRoute.GET("/epay/notify", controller.EpayNotify)
+ 			userRoute.GET("/groups", controller.GetUserGroups)
 diff --git a/router/image_integration_test.go b/router/image_integration_test.go
 new file mode 100644
-index 0000000..b5c3b1b
+index 00000000..f8518e0c
 --- /dev/null
 +++ b/router/image_integration_test.go
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,329 @@
 +package router
 +
 +import (
++	"bytes"
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
 +	"fmt"
 +	"net/http"
 +	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
 +	"testing"
++	"time"
 +
 +	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/middleware"
 +	"github.com/QuantumNous/new-api/model"
 +
 +	"github.com/gin-contrib/sessions"
 +	"github.com/gin-contrib/sessions/cookie"
 +	"github.com/gin-gonic/gin"
 +	"github.com/glebarez/sqlite"
++	"github.com/go-redis/redis/v8"
 +	"github.com/stretchr/testify/assert"
 +	"github.com/stretchr/testify/require"
 +	"gorm.io/gorm"
 +)
++
++func setupImageRouteHMACTest(t *testing.T) (*redis.Client, []byte, []byte, string) {
++	t.Helper()
++	redisAddress := os.Getenv("IMAGE_TEST_REDIS_ADDR")
++	if redisAddress == "" {
++		t.Skip("IMAGE_TEST_REDIS_ADDR is required for the Redis route contract test")
++	}
++	client := redis.NewClient(&redis.Options{Addr: redisAddress, DB: 13})
++	require.NoError(t, client.FlushDB(context.Background()).Err())
++
++	secretDirectory := t.TempDir()
++	require.NoError(t, os.Chmod(secretDirectory, 0o700))
++	webPath, err := filepath.Abs(filepath.Join(secretDirectory, "web-secret"))
++	require.NoError(t, err)
++	workerPath, err := filepath.Abs(filepath.Join(secretDirectory, "worker-secret"))
++	require.NoError(t, err)
++	webSecret := []byte(strings.Repeat("w", 32))
++	workerSecret := []byte(strings.Repeat("k", 32))
++	require.NoError(t, os.WriteFile(webPath, webSecret, 0o600))
++	require.NoError(t, os.WriteFile(workerPath, workerSecret, 0o600))
++
++	previousRDB := common.RDB
++	previousRedisEnabled := common.RedisEnabled
++	common.RDB = client
++	common.RedisEnabled = true
++	t.Setenv("IMAGE_SSO_HMAC_FILE", webPath)
++	t.Setenv("IMAGE_WORKER_HMAC_FILE", workerPath)
++	t.Setenv("IMAGE_INTERNAL_RATE_LIMIT", "600")
++	t.Setenv("IMAGE_INTERNAL_RATE_LIMIT_DURATION", "60")
++	t.Cleanup(func() {
++		common.RDB = previousRDB
++		common.RedisEnabled = previousRedisEnabled
++		_ = client.FlushDB(context.Background()).Err()
++		_ = client.Close()
++		clear(webSecret)
++		clear(workerSecret)
++	})
++	return client, webSecret, workerSecret, workerPath
++}
++
++func signedImageRouteRequest(method string, path string, serviceName string, nonce string, body []byte, secret []byte) *http.Request {
++	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
++	mac := hmac.New(sha256.New, secret)
++	_, _ = mac.Write([]byte(middleware.CanonicalImageRequest(method, path, timestamp, nonce, body)))
++	request := httptest.NewRequest(method, path, bytes.NewReader(body))
++	request.Header.Set("Content-Type", "application/json")
++	request.Header.Set("X-Image-Service", serviceName)
++	request.Header.Set("X-Image-Timestamp", timestamp)
++	request.Header.Set("X-Image-Nonce", nonce)
++	request.Header.Set("X-Image-Signature", hex.EncodeToString(mac.Sum(nil)))
++	return request
++}
++
++func requireRejectedImageRoute(t *testing.T, recorder *httptest.ResponseRecorder, status int) {
++	t.Helper()
++	require.Equal(t, status, recorder.Code)
++	assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
++	assert.JSONEq(t, `{"error":"image integration request rejected"}`, recorder.Body.String())
++}
++
++func TestImageInternalRoutesRejectWrongServiceBeforeController(t *testing.T) {
++	client, webSecret, workerSecret, _ := setupImageRouteHMACTest(t)
++	gin.SetMode(gin.TestMode)
++	engine := gin.New()
++	SetApiRouter(engine)
++
++	tests := []struct {
++		name        string
++		path        string
++		serviceName string
++		secret      []byte
++	}{
++		{name: "worker cannot prepare SSO", path: "/api/image-internal/v1/sso/prepare", serviceName: "worker", secret: workerSecret},
++		{name: "worker cannot exchange SSO", path: "/api/image-internal/v1/sso/exchange", serviceName: "worker", secret: workerSecret},
++		{name: "worker cannot verify users", path: "/api/image-internal/v1/users/verify", serviceName: "worker", secret: workerSecret},
++		{name: "worker cannot list tokens", path: "/api/image-internal/v1/tokens/list", serviceName: "worker", secret: workerSecret},
++		{name: "worker cannot list models", path: "/api/image-internal/v1/tokens/models", serviceName: "worker", secret: workerSecret},
++		{name: "web cannot obtain keys", path: "/api/image-internal/v1/tokens/key", serviceName: "web", secret: webSecret},
++		{name: "web cannot look up logs", path: "/api/image-internal/v1/logs/lookup", serviceName: "web", secret: webSecret},
++	}
++
++	for index, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			nonce := fmt.Sprintf("%043d", index+1)
++			recorder := httptest.NewRecorder()
++			engine.ServeHTTP(recorder, signedImageRouteRequest(
++				http.MethodPost,
++				test.path,
++				test.serviceName,
++				nonce,
++				[]byte(`{}`),
++				test.secret,
++			))
++			requireRejectedImageRoute(t, recorder, http.StatusUnauthorized)
++			assert.Equal(t, int64(0), client.DBSize(context.Background()).Val(), "authorization must reject before nonce, rate-limit, or controller state")
++		})
++	}
++}
++
++func TestImageInternalRoutesFailClosedWhenServiceSecretsMatch(t *testing.T) {
++	client, webSecret, _, workerPath := setupImageRouteHMACTest(t)
++	require.NoError(t, os.WriteFile(workerPath, webSecret, 0o600))
++	gin.SetMode(gin.TestMode)
++	engine := gin.New()
++	SetApiRouter(engine)
++
++	tests := []struct {
++		name        string
++		path        string
++		serviceName string
++	}{
++		{name: "prepare SSO", path: "/api/image-internal/v1/sso/prepare", serviceName: "web"},
++		{name: "exchange SSO", path: "/api/image-internal/v1/sso/exchange", serviceName: "web"},
++		{name: "verify users", path: "/api/image-internal/v1/users/verify", serviceName: "web"},
++		{name: "list tokens", path: "/api/image-internal/v1/tokens/list", serviceName: "web"},
++		{name: "list models", path: "/api/image-internal/v1/tokens/models", serviceName: "web"},
++		{name: "obtain keys", path: "/api/image-internal/v1/tokens/key", serviceName: "worker"},
++		{name: "look up logs", path: "/api/image-internal/v1/logs/lookup", serviceName: "worker"},
++	}
++
++	for index, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			nonce := fmt.Sprintf("%043d", index+101)
++			recorder := httptest.NewRecorder()
++			engine.ServeHTTP(recorder, signedImageRouteRequest(
++				http.MethodPost,
++				test.path,
++				test.serviceName,
++				nonce,
++				[]byte(`{}`),
++				webSecret,
++			))
++			requireRejectedImageRoute(t, recorder, http.StatusServiceUnavailable)
++			assert.Equal(t, int64(0), client.DBSize(context.Background()).Val(), "secret validation must fail before nonce, rate-limit, or controller state")
++		})
++	}
++}
 +
 +func imageSettingsRequest(t *testing.T, engine *gin.Engine, role int) *httptest.ResponseRecorder {
 +	t.Helper()
@@ -2762,8 +3906,85 @@ index 0000000..b5c3b1b
 +	require.Equal(t, http.StatusForbidden, staleRootRecorder.Code)
 +	assert.NotContains(t, staleRootRecorder.Body.String(), "images.example.test")
 +}
++
++func TestImageLogoutRoutesBypassOnlyUnavailableRedisGlobalLimiter(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	closedClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
++	require.NoError(t, closedClient.Close())
++	previousRDB := common.RDB
++	previousRedisEnabled := common.RedisEnabled
++	previousGlobalLimit := common.GlobalApiRateLimitEnable
++	common.RDB = closedClient
++	common.RedisEnabled = true
++	common.GlobalApiRateLimitEnable = true
++	common.OptionMapRWMutex.Lock()
++	previousOptions := common.OptionMap
++	common.OptionMap = map[string]string{"ImageGenerationPublicUrl": "https://images.example.test"}
++	common.OptionMapRWMutex.Unlock()
++	t.Cleanup(func() {
++		common.RDB = previousRDB
++		common.RedisEnabled = previousRedisEnabled
++		common.GlobalApiRateLimitEnable = previousGlobalLimit
++		common.OptionMapRWMutex.Lock()
++		common.OptionMap = previousOptions
++		common.OptionMapRWMutex.Unlock()
++	})
++
++	engine := gin.New()
++	engine.Use(sessions.Sessions("session", cookie.NewStore([]byte("image-logout-route-test"))))
++	engine.GET("/image-test-login", func(c *gin.Context) {
++		session := sessions.Default(c)
++		session.Set("id", 77)
++		session.Set("image_session_binding_ref", strings.Repeat("a", 64))
++		require.NoError(t, session.Save())
++		c.Status(http.StatusNoContent)
++	})
++	engine.GET("/image-test-session", func(c *gin.Context) {
++		c.JSON(http.StatusOK, gin.H{"id": sessions.Default(c).Get("id")})
++	})
++	SetApiRouter(engine)
++
++	for _, testCase := range []struct {
++		name       string
++		path       string
++		wantStatus int
++	}{
++		{name: "New API logout", path: "/api/user/logout", wantStatus: http.StatusOK},
++		{name: "image logout", path: "/api/image-sso/logout", wantStatus: http.StatusFound},
++	} {
++		t.Run(testCase.name, func(t *testing.T) {
++			loginRecorder := httptest.NewRecorder()
++			engine.ServeHTTP(loginRecorder, httptest.NewRequest(http.MethodGet, "/image-test-login", nil))
++			require.Equal(t, http.StatusNoContent, loginRecorder.Code)
++			require.NotEmpty(t, loginRecorder.Result().Cookies())
++
++			logoutRequest := httptest.NewRequest(http.MethodGet, testCase.path, nil)
++			for _, sessionCookie := range loginRecorder.Result().Cookies() {
++				logoutRequest.AddCookie(sessionCookie)
++			}
++			logoutRecorder := httptest.NewRecorder()
++			engine.ServeHTTP(logoutRecorder, logoutRequest)
++			require.Equal(t, testCase.wantStatus, logoutRecorder.Code)
++			if testCase.path == "/api/user/logout" {
++				assert.JSONEq(t, `{"message":"","success":true}`, logoutRecorder.Body.String())
++			}
++
++			sessionRequest := httptest.NewRequest(http.MethodGet, "/image-test-session", nil)
++			for _, sessionCookie := range logoutRecorder.Result().Cookies() {
++				sessionRequest.AddCookie(sessionCookie)
++			}
++			sessionRecorder := httptest.NewRecorder()
++			engine.ServeHTTP(sessionRecorder, sessionRequest)
++			assert.JSONEq(t, `{"id":null}`, sessionRecorder.Body.String())
++		})
++	}
++
++	controlRecorder := httptest.NewRecorder()
++	engine.ServeHTTP(controlRecorder, httptest.NewRequest(http.MethodGet, "/api/status", nil))
++	assert.Equal(t, http.StatusInternalServerError, controlRecorder.Code, "all non-exempt API routes must remain fail closed")
++}
 diff --git a/types/error.go b/types/error.go
-index 9717401..720a0cf 100644
+index 9717401a..720a0cfd 100644
 --- a/types/error.go
 +++ b/types/error.go
 @@ -64,6 +64,7 @@ const (

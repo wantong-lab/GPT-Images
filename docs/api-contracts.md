@@ -122,6 +122,7 @@ SHA256_HEX(BODY)
 - nonce 在 60 秒内只能使用一次，并记录到 New API 自己的 Redis。
 - 使用常量时间比较签名。
 - `web` 和 `worker` 使用不同密钥和不同接口权限。
+- 两个密钥文件不能是同一路径、同一 inode 或相同内容；任一条件不满足时两种服务身份都返回 503。
 - 签名失败只返回通用 401，不说明具体失败字段。
 - New API Redis 不可用时返回 503，nonce 防重放不能降级到进程内存。
 
@@ -154,17 +155,20 @@ SHA256_HEX(BODY)
     "role": 1,
     "status": 1
   },
+  "session_binding": "server-generated-opaque-binding",
   "issued_at": "2026-07-16T10:00:00Z"
 }
 ```
 
-兑换必须使用 Redis 原子“读取并删除”，并验证票据绑定的 state 摘要。过期、已兑换、state 不符或用户已失效统一返回 401。
+兑换必须使用 Redis 原子“读取并删除”，并验证票据绑定的 state 摘要。票据是独立的随机值，不能编码 `session_binding`。`session_binding` 由 New API 生成，至少包含 256 位随机性，绑定当前 New API session，并在 New API Redis 中使用 9 小时滑动 TTL；New API 的签名 session Cookie 和 Redis Key 只保存 binding 的 SHA-256 reference，在 New API 一侧原始 binding 只保存在 Redis value 中并通过服务端接口流转。过期、已兑换、state 不符、binding 失效或用户已失效统一返回 401。
 
 ### `POST /api/image-internal/v1/users/verify`
 
 权限：`web`。
 
-请求包含 `user_id`。响应返回当前用户名、角色和状态。用户不存在、禁用或删除时返回不带隐私细节的 403，Svelte 据此撤销该用户会话。HMAC 服务认证失败仍使用通用 401；Svelte 将它视为集成服务不可用并 fail closed，但不能据此永久撤销用户会话。
+请求包含服务端保存的 `user_id` 和 `session_binding`。binding 不存在、已撤销或不属于该用户时返回不带细节的 403，Svelte 只撤销同一用户、同一 binding 的本地会话。binding 有效后，New API 必须实时读取数据库用户；用户不存在、禁用或删除时返回严格的 `200 {"active":false}`，Svelte 撤销该用户的全部本地会话。只有实时用户仍有效时才返回严格的 `200 {"active":true,"user":{...}}` 并把 binding TTL 续到 9 小时。
+
+HMAC 服务认证失败使用通用 401；Redis、数据库或响应 schema 故障返回/映射为服务不可用。Svelte 对 401、503 和 schema-invalid 200 都 fail closed，但不能据此永久撤销用户会话。复验只允许本地角色保持或降权；升权必须重新完成 SSO，避免并发旧快照覆盖较新的降权。
 
 ### `POST /api/image-internal/v1/tokens/list`
 
@@ -186,7 +190,7 @@ SHA256_HEX(BODY)
     {
       "id": 42,
       "name": "默认密钥",
-      "masked_key": "sk-...ab12",
+      "masked_key": "sk-abcd**********wxyz",
       "status": "enabled",
       "expires_at": null,
       "unlimited_quota": false,
@@ -208,7 +212,7 @@ Token 查询必须在 New API 数据层限定 `user_id`，不能接受管理员�
 
 权限：仅 `worker`。
 
-请求包含 `user_id`、`token_id` 和 `job_id`。New API 再次验证用户、Token 所有权、状态和有效期。
+请求包含 `user_id`、`token_id` 和 `job_id`。`job_id` 必须是 canonical RFC 4122 UUID v4 或 v7。New API 再次验证用户、Token 所有权、状态和有效期，并在成功读取时写入不含 Key 的结构化安全审计。
 
 成功响应：
 
@@ -235,7 +239,9 @@ Token 查询必须在 New API 数据层限定 `user_id`，不能接受管理员�
 
 ### `GET /auth/callback?ticket=...&state=...`
 
-先常量时间验证 state Cookie，再通过 bootstrap 内网地址兑换票据，建立 Svelte session，然后清除 state Cookie 并返回 `303 /`。失败时不保留 ticket，也不把内部错误显示给浏览器。
+先常量时间验证 state Cookie，再通过 bootstrap 内网地址兑换票据。兑换结果不能直接作为落库身份：Svelte 必须使用返回的 `user_id + session_binding` 再调用一次 `users/verify`，以 fresh verify 结果建立本地会话，然后清除 state Cookie 并返回 `303 /`。失败时不保留 ticket，也不把内部错误显示给浏览器。
+
+创建会话时，Svelte 先读取用户的 `auth_version` 作为 fence；fresh verify 返回后，在同一用户级事务锁下同时要求版本未变化、binding 撤销 tombstone 不存在，才更新用户镜像并插入会话。提交会推进 `auth_version`。若并发复验或撤销使 CAS 失败，只允许重新读取 fence 并完整 fresh verify 一次；再次冲突按服务不可用处理，不能提交旧身份。
 
 ### `POST /api/v1/auth/logout`
 
@@ -270,6 +276,13 @@ Token 查询必须在 New API 数据层限定 `user_id`，不能接受管理员�
 ```
 
 普通用户 API 的资源 ID 使用 Svelte 本地 UUID。`new_api_user_id` 只在当前用户资料和必要的管理员元数据中出现；内部 New API 接口继续使用 bigint ID。
+
+Svelte 对每次已登录请求执行以下会话规则：
+
+- 距离该会话上次成功复验不足 5 分钟时，只把 `expires_at` 滑动到 `now + 8h` 并推进 `last_seen_at`，随后重新读取用户镜像；因此并发降权或撤销发生在 fast path 期间，也不能返回触碰前的旧角色。
+- 达到 5 分钟边界时，必须携带 binding 做 fresh verify。每次可接受的成功复验都单调推进用户与会话验证时间，并推进 `auth_version`；角色保持或降低时同步角色，若返回更高角色则保留本地较低角色。随后必须重新读取后授权，角色提升仍要重新完成 SSO。
+- `expires_at`、`last_seen_at` 和两层 `last_verified_at` 都只能单调前进，较晚完成的旧请求不能缩短会话或覆盖更新的验证时间。
+- binding 被拒绝时撤销同一用户、同一 binding 的全部本地会话；用户无效时撤销该用户全部本地会话。临时 401/503 或响应 schema 故障对当前请求 fail closed，但不写永久撤销，也不续期本地会话。
 
 ## Svelte Token 接口只提供安全元数据
 

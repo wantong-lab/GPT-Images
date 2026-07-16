@@ -33,6 +33,16 @@ describe('server logging redaction', () => {
 		expect(serialized.stack).not.toContain('sk-abcdefgh12345678');
 	});
 
+	it('redacts raw keys embedded between underscores', () => {
+		const canary = 'sk-canary-raw-key-1234567890';
+		const serialized = JSON.stringify(
+			redactSensitiveValue({ label: `prefix_${canary}_suffix`, message: `failed:${canary}_suffix` })
+		);
+
+		expect(serialized).not.toContain(canary);
+		expect(serialized).toContain('[REDACTED]');
+	});
+
 	it('redacts sensitive fields at arbitrary nesting depths without mutating input', () => {
 		const input = {
 			context: {

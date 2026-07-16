@@ -3,12 +3,12 @@ import { clearSessionCookie, SESSION_COOKIE, setSessionCookie } from '$lib/serve
 import { getAuthRuntime } from '$lib/server/auth/runtime';
 import type { RequestAuth } from '$lib/server/auth/types';
 import { logger, serializeError } from '$lib/server/logger';
+import { safeRequestId } from '$lib/server/security/sensitive-text';
 
 const REQUEST_ID_HEADER = 'x-request-id';
-const VALID_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function requestIdFromHeader(value: string | null): string {
-	return value && VALID_REQUEST_ID.test(value) ? value : crypto.randomUUID();
+	return safeRequestId(value);
 }
 
 function applySecurityHeaders(response: Response, requestId: string): void {
@@ -65,7 +65,7 @@ export function createHandle(authLoader: AuthLoader = defaultAuthLoader): Handle
 export const handle: Handle = createHandle();
 
 export const handleError: HandleServerError = ({ error, event, status }) => {
-	const requestId = event.locals.requestId || crypto.randomUUID();
+	const requestId = safeRequestId(event.locals.requestId);
 	logger.error(
 		{
 			err: serializeError(error),

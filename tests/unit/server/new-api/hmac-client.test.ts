@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -10,6 +10,7 @@ import {
 	HmacClientError,
 	HmacHttpError,
 	NewApiHmacClient,
+	sha256Hex,
 	type PinnedRequest
 } from '$lib/server/new-api/hmac-client';
 
@@ -30,6 +31,32 @@ afterEach(async () => {
 });
 
 describe('New API HMAC client', () => {
+	it('matches the shared TypeScript/Go canonical HMAC vector', async () => {
+		const fixture = JSON.parse(
+			await readFile(
+				resolve(process.cwd(), 'integrations/new-api/fixtures/hmac-golden.json'),
+				'utf8'
+			)
+		) as Record<string, string>;
+		const body = Buffer.from(fixture.body ?? '', 'utf8');
+		const timestamp = Number(fixture.timestamp);
+		const canonical = canonicalHmacRequest(
+			fixture.method ?? '',
+			fixture.path ?? '',
+			timestamp,
+			fixture.nonce ?? '',
+			body
+		);
+
+		expect(Buffer.byteLength(fixture.secret ?? '')).toBe(32);
+		expect(Buffer.from(fixture.nonce ?? '', 'base64url').toString('base64url')).toBe(fixture.nonce);
+		expect(sha256Hex(body)).toBe(fixture.body_sha256);
+		expect(canonical).toBe(fixture.canonical);
+		expect(
+			createHmac('sha256', fixture.secret ?? '').update(canonical).digest('hex')
+		).toBe(fixture.signature);
+	});
+
 	it('builds the exact canonical request and pins the verified IP', async () => {
 		const secret = await secretFixture();
 		let captured: PinnedRequest | undefined;
@@ -131,6 +158,50 @@ describe('New API HMAC client', () => {
 			HmacClientError
 		);
 		expect(transport).not.toHaveBeenCalled();
+	});
+
+	it('preserves only the allowlisted token IP code from internal error bodies', async () => {
+		const secret = await secretFixture();
+		const worker = new NewApiHmacClient({
+			baseUrl: 'http://new-api:3000',
+			resolver,
+			secretFile: secret.path,
+			service: 'worker',
+			transport: async () => ({
+				body: Buffer.from(
+					JSON.stringify({
+						error: {
+							code: 'token_ip_not_allowed',
+							message: 'sk-canary-raw-key-1234567890'
+						}
+					})
+				),
+				status: 403
+			})
+		});
+
+		const error = await worker
+			.postJson('/api/image-internal/v1/tokens/key', {})
+			.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(HmacHttpError);
+		expect(error).toMatchObject({ code: 'token_ip_not_allowed', status: 403 });
+		expect(String(error)).not.toContain('sk-canary');
+
+		const unknownCode = new NewApiHmacClient({
+			baseUrl: 'http://new-api:3000',
+			resolver,
+			secretFile: secret.path,
+			service: 'worker',
+			transport: async () => ({
+				body: Buffer.from('{"error":{"code":"raw_upstream_error"}}'),
+				status: 403
+			})
+		});
+		const unknownError = await unknownCode
+			.postJson('/api/image-internal/v1/tokens/key', {})
+			.catch((caught: unknown) => caught);
+		expect(unknownError).toBeInstanceOf(HmacHttpError);
+		expect((unknownError as HmacHttpError).code).toBeUndefined();
 	});
 
 	it('never follows redirects and does not include the response body in errors', async () => {

@@ -1,6 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+interface TestConfig {
+	appOrigin?: string;
+	logLevel: string;
+}
+
+const configMocks = vi.hoisted(() => ({
+	getConfig: vi.fn<() => TestConfig>(() => ({
+		appOrigin: 'https://images.example.test',
+		logLevel: 'silent'
+	}))
+}));
 const runtimeMocks = vi.hoisted(() => ({ getAuthRuntime: vi.fn() }));
+vi.mock('$lib/server/config', () => configMocks);
 vi.mock('$lib/server/auth/runtime', () => runtimeMocks);
 
 import { GET as startSso } from '../../../../src/routes/auth/start/+server';
@@ -33,6 +45,8 @@ function locals(auth: RequestAuth = { clearCookie: false, kind: 'anonymous' }) {
 }
 
 beforeEach(() => {
+	configMocks.getConfig.mockReset();
+	configMocks.getConfig.mockReturnValue({ appOrigin, logLevel: 'silent' });
 	runtimeMocks.getAuthRuntime.mockReset();
 });
 
@@ -151,6 +165,7 @@ describe('logout HTTP routes', () => {
 			} as never);
 			expect(response.status).toBe(403);
 		}
+		expect(runtimeMocks.getAuthRuntime).not.toHaveBeenCalled();
 		expect(sessions.logout).not.toHaveBeenCalled();
 	});
 
@@ -171,6 +186,78 @@ describe('logout HTTP routes', () => {
 		expect(response.status).toBe(204);
 		expect(sessions.logout).toHaveBeenCalledWith(sessionToken);
 		expect(cookies.delete).toHaveBeenCalled();
+	});
+
+	it('allows unavailable authentication to log out only from the exact Origin', async () => {
+		const sessions = { logout: vi.fn().mockRejectedValue(new Error('database unavailable')) };
+		runtimeMocks.getAuthRuntime.mockReturnValue({ config: { appOrigin }, sessions });
+		const unavailable = { kind: 'unavailable' } as const;
+
+		const invalidHeaders: Array<Record<string, string>> = [{}, { Origin: 'https://attacker.example' }];
+		for (const headers of invalidHeaders) {
+			const rejectedCookies = cookieJar({ '__Host-gpt_images_session': sessionToken });
+			const rejected = await apiLogout({
+				cookies: rejectedCookies,
+				locals: locals(unavailable),
+				request: new Request(`${appOrigin}/api/v1/auth/logout`, { headers, method: 'POST' })
+			} as never);
+			expect(rejected.status).toBe(403);
+			expect(rejectedCookies.delete).not.toHaveBeenCalled();
+		}
+		expect(sessions.logout).not.toHaveBeenCalled();
+
+		const cookies = cookieJar({ '__Host-gpt_images_session': sessionToken });
+		for (let attempt = 0; attempt < 2; attempt += 1) {
+			const response = await apiLogout({
+				cookies,
+				locals: locals(unavailable),
+				request: new Request(`${appOrigin}/api/v1/auth/logout`, {
+					headers: { Origin: appOrigin },
+					method: 'POST'
+				})
+			} as never);
+			expect(response.status).toBe(204);
+		}
+		expect(sessions.logout).toHaveBeenCalledTimes(2);
+		expect(cookies.delete).toHaveBeenCalledTimes(2);
+	});
+
+	it('clears the cookie when the auth runtime factory is unavailable', async () => {
+		const cookies = cookieJar({ '__Host-gpt_images_session': sessionToken });
+		runtimeMocks.getAuthRuntime.mockImplementation(() => {
+			throw new Error('database unavailable');
+		});
+
+		const response = await apiLogout({
+			cookies,
+			locals: locals({ kind: 'unavailable' }),
+			request: new Request(`${appOrigin}/api/v1/auth/logout`, {
+				headers: { Origin: appOrigin },
+				method: 'POST'
+			})
+		} as never);
+
+		expect(response.status).toBe(204);
+		expect(runtimeMocks.getAuthRuntime).toHaveBeenCalledOnce();
+		expect(cookies.delete).toHaveBeenCalledOnce();
+	});
+
+	it('does not clear the cookie when APP_ORIGIN is unavailable', async () => {
+		const cookies = cookieJar({ '__Host-gpt_images_session': sessionToken });
+		configMocks.getConfig.mockReturnValue({ appOrigin: undefined, logLevel: 'silent' });
+
+		const response = await apiLogout({
+			cookies,
+			locals: locals({ kind: 'unavailable' }),
+			request: new Request(`${appOrigin}/api/v1/auth/logout`, {
+				headers: { Origin: appOrigin },
+				method: 'POST'
+			})
+		} as never);
+
+		expect(response.status).toBe(503);
+		expect(runtimeMocks.getAuthRuntime).not.toHaveBeenCalled();
+		expect(cookies.delete).not.toHaveBeenCalled();
 	});
 
 	it('linked logout only redirects to the persisted validated public origin', async () => {

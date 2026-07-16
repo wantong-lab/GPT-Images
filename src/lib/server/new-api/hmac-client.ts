@@ -29,6 +29,7 @@ const SERVICE_PATHS: Readonly<Record<ImageServiceIdentity, ReadonlySet<string>>>
 };
 
 export type ImageServiceIdentity = 'web' | 'worker';
+export type HmacHttpErrorCode = 'token_ip_not_allowed';
 
 export interface PinnedRequest {
 	body: Buffer;
@@ -55,12 +56,29 @@ export class HmacClientError extends Error {
 }
 
 export class HmacHttpError extends HmacClientError {
+	readonly code: HmacHttpErrorCode | undefined;
 	readonly status: number;
 
-	constructor(status: number) {
+	constructor(status: number, code?: HmacHttpErrorCode) {
 		super('New API internal request was rejected');
 		this.name = 'HmacHttpError';
+		this.code = code;
 		this.status = status;
+	}
+}
+
+function trustedInternalErrorCode(status: number, body: Buffer): HmacHttpErrorCode | undefined {
+	if (status !== 403) return undefined;
+	try {
+		const parsed = JSON.parse(body.toString('utf8')) as unknown;
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+		const error = (parsed as { error?: unknown }).error;
+		if (!error || typeof error !== 'object' || Array.isArray(error)) return undefined;
+		return (error as { code?: unknown }).code === 'token_ip_not_allowed'
+			? 'token_ip_not_allowed'
+			: undefined;
+	} catch {
+		return undefined;
 	}
 }
 
@@ -238,7 +256,12 @@ export class NewApiHmacClient {
 		);
 
 		if (response.body.byteLength > this.#options.maxResponseBytes) throw new HmacClientError();
-		if (response.status < 200 || response.status >= 300) throw new HmacHttpError(response.status);
+		if (response.status < 200 || response.status >= 300) {
+			throw new HmacHttpError(
+				response.status,
+				trustedInternalErrorCode(response.status, response.body)
+			);
+		}
 
 		try {
 			return JSON.parse(response.body.toString('utf8')) as unknown;

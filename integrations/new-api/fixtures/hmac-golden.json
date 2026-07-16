@@ -1,0 +1,11 @@
+{
+  "secret": "0123456789abcdef0123456789abcdef",
+  "method": "post",
+  "path": "/api/image-internal/v1/tokens/models",
+  "timestamp": "1760000000",
+  "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "body": "{\"token_id\":42,\"user_id\":7}",
+  "body_sha256": "ab1eb183e914bec8ad85b080ee13cf77d38fec2a36a9d7556eadb7ecd388825c",
+  "canonical": "POST\n/api/image-internal/v1/tokens/models\n1760000000\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nab1eb183e914bec8ad85b080ee13cf77d38fec2a36a9d7556eadb7ecd388825c",
+  "signature": "a070400546ce269b3ca6ca5c86156b3aba3f7a860df4c719ad0e1cf245e1c93b"
+}

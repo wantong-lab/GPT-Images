@@ -4,6 +4,8 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 upstream=${1:?usage: $0 /path/to/new-api-checkout}
 patch_dir="$root/integrations/new-api/patches"
+fixture_source="$root/integrations/new-api/fixtures/hmac-golden.json"
+fixture_target="middleware/testdata/image_hmac_golden.json"
 
 test -d "$upstream/.git"
 expected_commit=$(sed -n 's/^commit=//p' "$root/integrations/new-api/UPSTREAM")
@@ -23,6 +25,17 @@ while IFS= read -r patch_name; do
 	git -C "$upstream" apply --check --index "$patch_path"
 	git -C "$upstream" apply --index "$patch_path"
 done < "$patch_dir/series"
+
+test -f "$fixture_source"
+test ! -e "$upstream/$fixture_target"
+expected_fixture_sha=$(sed -n 's/^fixture_hmac_golden=//p' "$patch_dir/SHA256SUMS")
+actual_fixture_sha=$(shasum -a 256 "$fixture_source" | awk '{print $1}')
+test -n "$expected_fixture_sha"
+test "$actual_fixture_sha" = "$expected_fixture_sha"
+mkdir -p "$upstream/middleware/testdata"
+cp "$fixture_source" "$upstream/$fixture_target"
+git -C "$upstream" add "$fixture_target"
+
 git -C "$upstream" diff --cached --check
 
 expected_files=$(sed '/^[[:space:]]*$/d' "$patch_dir/FILES")

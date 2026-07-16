@@ -41,7 +41,7 @@ export class SsoService {
 		const ticket = requireOpaque(ticketValue);
 		const state = requireOpaque(stateValue);
 		if (!stateCookie || !constantTimeTokenEqual(state, stateCookie)) throw new SsoInputError();
-		const user = await this.newApi.exchangeSso(ticket, state);
-		return this.sessions.create(user);
+		const identity = await this.newApi.exchangeSso(ticket, state);
+		return this.sessions.create(identity);
 	}
 }

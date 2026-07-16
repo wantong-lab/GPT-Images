@@ -30,12 +30,13 @@ export interface AuthRuntime {
 class ManagedNewApiVerifier implements NewApiUserVerifier {
 	constructor(
 		private readonly repository: SessionRepository,
-		private readonly secretFile: string
+		private readonly secretFile: string,
+		private readonly bootstrapBaseUrl: string
 	) {}
 
-	async verifyUser(userId: number): Promise<NewApiUser> {
-		const configuredUrl = await this.repository.getSetting('new_api_internal_url');
-		if (!configuredUrl) throw new NewApiUnavailableError();
+	async verifyUser(userId: number, sessionBinding: string): Promise<NewApiUser> {
+		const configuredUrl =
+			(await this.repository.getSetting('new_api_internal_url')) ?? this.bootstrapBaseUrl;
 		let baseUrl: string;
 		try {
 			baseUrl = validateInternalBaseUrl(configuredUrl);
@@ -44,7 +45,7 @@ class ManagedNewApiVerifier implements NewApiUserVerifier {
 		}
 		return new NewApiWebClient(
 			new NewApiHmacClient({ baseUrl, secretFile: this.secretFile, service: 'web' })
-		).verifyUser(userId);
+		).verifyUser(userId, sessionBinding);
 	}
 }
 
@@ -62,7 +63,11 @@ export function createAuthRuntime(config: AppConfig, pool: Pool): AuthRuntime {
 	const repository = new SessionRepository(pool);
 	const sessions = new SessionService(
 		repository,
-		new ManagedNewApiVerifier(repository, config.imageSsoHmacFile)
+		new ManagedNewApiVerifier(
+			repository,
+			config.imageSsoHmacFile,
+			config.newApiBootstrapInternalUrl
+		)
 	);
 	const bootstrapClient = new NewApiWebClient(
 		new NewApiHmacClient({

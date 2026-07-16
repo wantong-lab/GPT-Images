@@ -47,6 +47,23 @@ describe('server hooks', () => {
 		expect(response.headers.get('X-Request-Id')).toBe(event.locals.requestId);
 	});
 
+	it.each([
+		'req_sk-canary-raw-key-1234567890_suffix',
+		'reqsk-canary-raw-key-1234567890suffix',
+		'req_Bearer_credential-value',
+		'req_credential:value'
+	])('replaces a credential-shaped request id without reflecting it: %s', async (requestId) => {
+		const event = eventWithRequestId(requestId);
+		const response = await handle({
+			event,
+			resolve: async () => new Response('ok')
+		} as never);
+
+		expect(event.locals.requestId).not.toBe(requestId);
+		expect(response.headers.get('X-Request-Id')).toBe(event.locals.requestId);
+		expect(JSON.stringify({ locals: event.locals, headers: [...response.headers] })).not.toContain(requestId);
+	});
+
 	it('does not swallow framework control-flow exceptions', async () => {
 		const event = eventWithRequestId();
 		const controlFlow = new Error('framework control flow');
