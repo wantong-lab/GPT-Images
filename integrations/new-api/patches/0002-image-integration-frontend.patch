@@ -1,0 +1,1572 @@
+diff --git a/web/classic/package.json b/web/classic/package.json
+index ecc6971..dfced1c 100644
+--- a/web/classic/package.json
++++ b/web/classic/package.json
+@@ -46,6 +46,7 @@
+   "scripts": {
+     "dev": "rsbuild dev",
+     "build": "rsbuild build",
++    "test": "bun test",
+     "lint": "prettier . --check",
+     "lint:fix": "prettier . --write",
+     "eslint": "bunx eslint \"**/*.{js,jsx}\" --cache",
+diff --git a/web/classic/src/components/layout/SiderBar.jsx b/web/classic/src/components/layout/SiderBar.jsx
+index a4375cf..2121f3a 100644
+--- a/web/classic/src/components/layout/SiderBar.jsx
++++ b/web/classic/src/components/layout/SiderBar.jsx
+@@ -49,6 +49,7 @@ const routerMap = {
+   deployment: '/console/deployment',
+   playground: '/console/playground',
+   personal: '/console/personal',
++  image_generation: '/api/image-sso/authorize',
+ };
+ 
+ const SiderBar = ({ onNavigate = () => {} }) => {
+@@ -212,6 +213,12 @@ const SiderBar = ({ onNavigate = () => {} }) => {
+         itemKey: 'chat',
+         items: chatItems,
+       },
++      {
++        text: t('图像生成'),
++        itemKey: 'image_generation',
++        to: '/api/image-sso/authorize',
++        external: true,
++      },
+     ];
+ 
+     // 根据配置过滤项目
+@@ -420,6 +427,18 @@ const SiderBar = ({ onNavigate = () => {} }) => {
+             // 如果没有路由，直接返回元素
+             if (!to) return itemElement;
+ 
++            if (props.itemKey === 'image_generation') {
++              return (
++                <a
++                  style={{ textDecoration: 'none' }}
++                  href={to}
++                  onClick={onNavigate}
++                >
++                  {itemElement}
++                </a>
++              );
++            }
++
+             return (
+               <Link
+                 style={{ textDecoration: 'none' }}
+diff --git a/web/classic/src/components/settings/OperationSetting.jsx b/web/classic/src/components/settings/OperationSetting.jsx
+index 8585a3e..163bc06 100644
+--- a/web/classic/src/components/settings/OperationSetting.jsx
++++ b/web/classic/src/components/settings/OperationSetting.jsx
+@@ -22,6 +22,7 @@ import { Card, Spin } from '@douyinfe/semi-ui';
+ import SettingsGeneral from '../../pages/Setting/Operation/SettingsGeneral';
+ import SettingsHeaderNavModules from '../../pages/Setting/Operation/SettingsHeaderNavModules';
+ import SettingsSidebarModulesAdmin from '../../pages/Setting/Operation/SettingsSidebarModulesAdmin';
++import SettingsImageIntegration from '../../pages/Setting/Operation/SettingsImageIntegration';
+ import SettingsSensitiveWords from '../../pages/Setting/Operation/SettingsSensitiveWords';
+ import SettingsLog from '../../pages/Setting/Operation/SettingsLog';
+ import SettingsMonitoring from '../../pages/Setting/Operation/SettingsMonitoring';
+@@ -134,6 +135,9 @@ const OperationSetting = () => {
+         <div style={{ marginTop: '10px' }}>
+           <SettingsSidebarModulesAdmin options={inputs} refresh={onRefresh} />
+         </div>
++        <div style={{ marginTop: '10px' }}>
++          <SettingsImageIntegration />
++        </div>
+         {/* 屏蔽词过滤设置 */}
+         <Card style={{ marginTop: '10px' }}>
+           <SettingsSensitiveWords options={inputs} refresh={onRefresh} />
+diff --git a/web/classic/src/components/settings/PersonalSetting.jsx b/web/classic/src/components/settings/PersonalSetting.jsx
+index e735c87..3daf819 100644
+--- a/web/classic/src/components/settings/PersonalSetting.jsx
++++ b/web/classic/src/components/settings/PersonalSetting.jsx
+@@ -18,7 +18,6 @@ For commercial licensing, please contact support@quantumnous.com
+ */
+ 
+ import React, { useContext, useEffect, useState } from 'react';
+-import { useNavigate } from 'react-router-dom';
+ import {
+   API,
+   copy,
+@@ -50,7 +49,6 @@ import { useSecureVerification } from '../../hooks/common/useSecureVerification'
+ 
+ const PersonalSetting = () => {
+   const [userState, userDispatch] = useContext(UserContext);
+-  let navigate = useNavigate();
+   const { t } = useTranslation();
+ 
+   const [inputs, setInputs] = useState({
+@@ -388,10 +386,9 @@ const PersonalSetting = () => {
+ 
+     if (success) {
+       showSuccess(t('账户已删除！'));
+-      await API.get('/api/user/logout');
+       userDispatch({ type: 'logout' });
+       localStorage.removeItem('user');
+-      navigate('/login');
++      window.location.assign('/api/image-sso/logout');
+     } else {
+       showError(message);
+     }
+diff --git a/web/classic/src/helpers/imageIntegration.js b/web/classic/src/helpers/imageIntegration.js
+new file mode 100644
+index 0000000..678c36e
+--- /dev/null
++++ b/web/classic/src/helpers/imageIntegration.js
+@@ -0,0 +1,113 @@
++/*
++Copyright (C) 2025 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++
++const USER_ROLE = 1;
++const SUPER_ADMIN_ROLE = 100;
++
++const isRecord = (value) =>
++  value !== null && typeof value === 'object' && !Array.isArray(value);
++
++export const normalizeImagePublicOrigin = (value) => {
++  const trimmed = String(value || '').trim();
++  if (!trimmed) return null;
++
++  try {
++    const parsed = new URL(trimmed);
++    if (
++      parsed.protocol !== 'https:' ||
++      !parsed.hostname ||
++      parsed.username ||
++      parsed.password ||
++      parsed.search ||
++      parsed.hash ||
++      (parsed.pathname !== '' && parsed.pathname !== '/')
++    ) {
++      return null;
++    }
++    return `https://${parsed.host}`;
++  } catch {
++    return null;
++  }
++};
++
++export const buildImageIntegrationSettingsPayload = (enabled, publicUrl) => {
++  const normalized = normalizeImagePublicOrigin(publicUrl);
++  if (!normalized) return null;
++
++  return {
++    image_generation_enabled: enabled === true,
++    image_generation_public_url: normalized,
++  };
++};
++
++export const isImageGenerationSidebarEnabled = (config) => {
++  if (!isRecord(config) || !isRecord(config.chat)) return false;
++  return config.chat.enabled === true && config.chat.image_generation === true;
++};
++
++const isUserSidebarFlagAllowed = (value) => {
++  if (value === undefined || value === null) return true;
++  if (value === true || value === 'true' || value === 1 || value === '1') {
++    return true;
++  }
++  return false;
++};
++
++export const isImageGenerationUserAllowed = (config) => {
++  if (!isRecord(config) || config.chat === undefined) return true;
++  if (!isRecord(config.chat)) return false;
++  return (
++    isUserSidebarFlagAllowed(config.chat.enabled) &&
++    isUserSidebarFlagAllowed(config.chat.image_generation)
++  );
++};
++
++export const canUseImageGeneration = (role) =>
++  role === USER_ROLE || role === 10 || role === SUPER_ADMIN_ROLE;
++
++export const canConfigureImageIntegration = (role) => role === SUPER_ADMIN_ROLE;
++
++export const readStoredUserRole = (storage = globalThis.localStorage) => {
++  try {
++    const user = JSON.parse(storage?.getItem('user') || 'null');
++    return typeof user?.role === 'number' ? user.role : null;
++  } catch {
++    return null;
++  }
++};
++
++export const serializeImageGenerationSidebarStatus = (raw, enabled) => {
++  let sidebar = {};
++  try {
++    const parsed = raw ? JSON.parse(raw) : {};
++    if (isRecord(parsed)) sidebar = parsed;
++  } catch {
++    // A corrupt cache must not prevent the dedicated settings response from
++    // replacing the local image-generation flag.
++  }
++
++  const chat = isRecord(sidebar.chat) ? sidebar.chat : {};
++  return JSON.stringify({
++    ...sidebar,
++    chat: {
++      ...chat,
++      image_generation: enabled === true,
++    },
++  });
++};
+diff --git a/web/classic/src/helpers/imageIntegration.test.js b/web/classic/src/helpers/imageIntegration.test.js
+new file mode 100644
+index 0000000..987ac55
+--- /dev/null
++++ b/web/classic/src/helpers/imageIntegration.test.js
+@@ -0,0 +1,96 @@
++/*
++Copyright (C) 2025 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++
++import { describe, expect, test } from 'bun:test';
++
++import {
++  buildImageIntegrationSettingsPayload,
++  canConfigureImageIntegration,
++  canUseImageGeneration,
++  isImageGenerationSidebarEnabled,
++  isImageGenerationUserAllowed,
++  readStoredUserRole,
++  serializeImageGenerationSidebarStatus,
++} from './imageIntegration';
++
++describe('classic image integration policy', () => {
++  test('serializes only a normalized HTTPS origin and boolean toggle', () => {
++    expect(
++      buildImageIntegrationSettingsPayload(
++        true,
++        ' https://images.example.test/ ',
++      ),
++    ).toEqual({
++      image_generation_enabled: true,
++      image_generation_public_url: 'https://images.example.test',
++    });
++    expect(
++      buildImageIntegrationSettingsPayload(true, 'https://example.test/app'),
++    ).toBeNull();
++  });
++
++  test('preserves unrelated cached sidebar settings and repairs corrupt input', () => {
++    expect(
++      JSON.parse(
++        serializeImageGenerationSidebarStatus(
++          '{"chat":{"enabled":true},"console":{"enabled":false}}',
++          true,
++        ),
++      ),
++    ).toEqual({
++      chat: { enabled: true, image_generation: true },
++      console: { enabled: false },
++    });
++    expect(
++      JSON.parse(serializeImageGenerationSidebarStatus('{broken', false)),
++    ).toEqual({ chat: { image_generation: false } });
++  });
++
++  test('fails closed for malformed flags and enforces UI roles', () => {
++    expect(
++      isImageGenerationSidebarEnabled({
++        chat: { enabled: 'false', image_generation: 'false' },
++      }),
++    ).toBe(false);
++    expect(
++      isImageGenerationSidebarEnabled({
++        chat: { enabled: true, image_generation: true },
++      }),
++    ).toBe(true);
++
++    expect(canUseImageGeneration(null)).toBe(false);
++    expect(canUseImageGeneration(1)).toBe(true);
++    expect(canUseImageGeneration(2)).toBe(false);
++    expect(canConfigureImageIntegration(10)).toBe(false);
++    expect(canConfigureImageIntegration(100)).toBe(true);
++    expect(readStoredUserRole({ getItem: () => '{"role":"100"}' })).toBeNull();
++    expect(readStoredUserRole({ getItem: () => '{"role":100}' })).toBe(100);
++    expect(
++      isImageGenerationUserAllowed({
++        chat: { enabled: 'false', image_generation: true },
++      }),
++    ).toBe(false);
++    expect(
++      isImageGenerationUserAllowed({
++        chat: { enabled: true, image_generation: '0' },
++      }),
++    ).toBe(false);
++    expect(isImageGenerationUserAllowed({})).toBe(true);
++  });
++});
+diff --git a/web/classic/src/helpers/render.jsx b/web/classic/src/helpers/render.jsx
+index fb9b2c8..f9e20e3 100644
+--- a/web/classic/src/helpers/render.jsx
++++ b/web/classic/src/helpers/render.jsx
+@@ -132,6 +132,8 @@ export function getLucideIcon(key, selected = false) {
+       return <BarChart3 {...commonProps} color={iconColor} />;
+     case 'midjourney':
+       return <ImageIcon {...commonProps} color={iconColor} />;
++    case 'image_generation':
++      return <ImageIcon {...commonProps} color={iconColor} />;
+     case 'task':
+       return <CheckSquare {...commonProps} color={iconColor} />;
+     case 'topup':
+diff --git a/web/classic/src/hooks/common/useHeaderBar.js b/web/classic/src/hooks/common/useHeaderBar.js
+index a4842ee..6790407 100644
+--- a/web/classic/src/hooks/common/useHeaderBar.js
++++ b/web/classic/src/hooks/common/useHeaderBar.js
+@@ -23,7 +23,7 @@ import { useTranslation } from 'react-i18next';
+ import { UserContext } from '../../context/User';
+ import { StatusContext } from '../../context/Status';
+ import { useSetTheme, useTheme, useActualTheme } from '../../context/Theme';
+-import { getLogo, getSystemName, API, showSuccess } from '../../helpers';
++import { getLogo, getSystemName, API } from '../../helpers';
+ import { normalizeLanguage } from '../../i18n/language';
+ import { useIsMobile } from './useIsMobile';
+ import { useSidebarCollapsed } from './useSidebarCollapsed';
+@@ -139,13 +139,14 @@ export const useHeaderBar = ({ onMobileMenuToggle, drawerOpen }) => {
+   }, [i18n]);
+ 
+   // Actions
+-  const logout = useCallback(async () => {
+-    await API.get('/api/user/logout');
+-    showSuccess(t('注销成功!'));
++  const logout = useCallback(() => {
+     userDispatch({ type: 'logout' });
+     localStorage.removeItem('user');
+-    navigate('/login');
+-  }, [navigate, t, userDispatch]);
++    // Clear New API first, then let Svelte revoke its own session through a
++    // fixed top-level navigation. The server supplies the only redirect
++    // target; the browser cannot provide a return URL.
++    window.location.assign('/api/image-sso/logout');
++  }, [userDispatch]);
+ 
+   const handleLanguageChange = useCallback(
+     async (lang) => {
+diff --git a/web/classic/src/hooks/common/useSidebar.js b/web/classic/src/hooks/common/useSidebar.js
+index cd74ada..63311de 100644
+--- a/web/classic/src/hooks/common/useSidebar.js
++++ b/web/classic/src/hooks/common/useSidebar.js
+@@ -20,6 +20,12 @@ For commercial licensing, please contact support@quantumnous.com
+ import { useState, useEffect, useMemo, useContext, useRef } from 'react';
+ import { StatusContext } from '../../context/Status';
+ import { API } from '../../helpers';
++import {
++  canUseImageGeneration,
++  isImageGenerationSidebarEnabled,
++  isImageGenerationUserAllowed,
++  readStoredUserRole,
++} from '../../helpers/imageIntegration';
+ 
+ // 创建一个全局事件系统来同步所有useSidebar实例
+ const sidebarEventTarget = new EventTarget();
+@@ -30,6 +36,8 @@ export const DEFAULT_ADMIN_CONFIG = {
+     enabled: true,
+     playground: true,
+     chat: true,
++    // Enabled only by the dedicated image integration settings endpoint.
++    image_generation: false,
+   },
+   console: {
+     enabled: true,
+@@ -73,6 +81,8 @@ export const mergeAdminConfig = (savedConfig) => {
+     merged[sectionKey] = { ...merged[sectionKey], ...sectionConfig };
+   }
+ 
++  merged.chat.image_generation = isImageGenerationSidebarEnabled(savedConfig);
++
+   return merged;
+ };
+ 
+@@ -261,6 +271,15 @@ export const useSidebar = () => {
+ 
+   // 检查特定功能是否应该显示
+   const isModuleVisible = (sectionKey, moduleKey = null) => {
++    if (sectionKey === 'chat' && moduleKey === 'image_generation') {
++      if (
++        !isImageGenerationSidebarEnabled(adminConfig) ||
++        !isImageGenerationUserAllowed(userConfig) ||
++        !canUseImageGeneration(readStoredUserRole())
++      ) {
++        return false;
++      }
++    }
+     if (moduleKey) {
+       return finalConfig[sectionKey]?.[moduleKey] === true;
+     } else {
+diff --git a/web/classic/src/pages/Setting/Operation/SettingsImageIntegration.jsx b/web/classic/src/pages/Setting/Operation/SettingsImageIntegration.jsx
+new file mode 100644
+index 0000000..b175b18
+--- /dev/null
++++ b/web/classic/src/pages/Setting/Operation/SettingsImageIntegration.jsx
+@@ -0,0 +1,137 @@
++/*
++Copyright (C) 2025 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++import React, { useContext, useEffect, useState } from 'react';
++import { Button, Card, Form, Switch, Typography } from '@douyinfe/semi-ui';
++import { useTranslation } from 'react-i18next';
++import { API, showError, showSuccess } from '../../../helpers';
++import { StatusContext } from '../../../context/Status';
++import {
++  buildImageIntegrationSettingsPayload,
++  canConfigureImageIntegration,
++  readStoredUserRole,
++  serializeImageGenerationSidebarStatus,
++} from '../../../helpers/imageIntegration';
++
++const { Text } = Typography;
++
++export default function SettingsImageIntegration() {
++  const { t } = useTranslation();
++  const [statusState, statusDispatch] = useContext(StatusContext);
++  const [loading, setLoading] = useState(false);
++  const [enabled, setEnabled] = useState(false);
++  const [publicUrl, setPublicUrl] = useState('');
++  const canConfigure = canConfigureImageIntegration(readStoredUserRole());
++
++  const loadSettings = async () => {
++    setLoading(true);
++    try {
++      const res = await API.get('/api/image-integration/settings');
++      const data = res.data || {};
++      setEnabled(data.image_generation_enabled === true);
++      setPublicUrl(data.image_generation_public_url || '');
++    } catch {
++      showError(t('加载失败'));
++    } finally {
++      setLoading(false);
++    }
++  };
++
++  useEffect(() => {
++    if (canConfigure) loadSettings();
++  }, [canConfigure]);
++
++  const onSubmit = async () => {
++    const payload = buildImageIntegrationSettingsPayload(enabled, publicUrl);
++    if (!payload) {
++      showError(t('请输入有效的HTTPS地址'));
++      return;
++    }
++    setLoading(true);
++    try {
++      const res = await API.put('/api/image-integration/settings', payload);
++      if (!res.data || res.data.success === false) {
++        showError(res.data?.message || t('保存失败'));
++        return;
++      }
++      const nextEnabled = res.data.image_generation_enabled === true;
++      const nextUrl =
++        res.data.image_generation_public_url ||
++        payload.image_generation_public_url;
++      setEnabled(nextEnabled);
++      setPublicUrl(nextUrl);
++      statusDispatch({
++        type: 'set',
++        payload: {
++          ...statusState.status,
++          SidebarModulesAdmin: serializeImageGenerationSidebarStatus(
++            statusState?.status?.SidebarModulesAdmin,
++            nextEnabled,
++          ),
++        },
++      });
++      showSuccess(t('保存成功'));
++    } catch {
++      showError(t('保存失败，请重试'));
++    } finally {
++      setLoading(false);
++    }
++  };
++
++  if (!canConfigure) return null;
++
++  return (
++    <Card style={{ marginTop: '10px' }}>
++      <Form.Section
++        text={t('图像生成')}
++        extraText={t('仅超级管理员可配置文生图入口和Svelte地址')}
++      >
++        <Switch
++          checked={enabled}
++          onChange={setEnabled}
++          disabled={loading}
++          style={{ marginBottom: '12px' }}
++        />
++        <Text>{t('启用图像生成')}</Text>
++        {enabled && (
++          <Form.Input
++            field='image_generation_public_url'
++            label={t('Svelte公网地址')}
++            value={publicUrl}
++            onChange={(value) => setPublicUrl(value)}
++            placeholder='https://images.example.com'
++            disabled={loading}
++            extraText={
++              <Text type='tertiary' size='small'>
++                {t('必须是HTTPS origin，不包含路径、查询参数或片段')}
++              </Text>
++            }
++          />
++        )}
++        <Button
++          theme='solid'
++          type='primary'
++          onClick={onSubmit}
++          loading={loading}
++        >
++          {t('保存')}
++        </Button>
++      </Form.Section>
++    </Card>
++  );
++}
+diff --git a/web/classic/src/pages/Setting/Operation/SettingsSidebarModulesAdmin.jsx b/web/classic/src/pages/Setting/Operation/SettingsSidebarModulesAdmin.jsx
+index bcfad9b..3147d90 100644
+--- a/web/classic/src/pages/Setting/Operation/SettingsSidebarModulesAdmin.jsx
++++ b/web/classic/src/pages/Setting/Operation/SettingsSidebarModulesAdmin.jsx
+@@ -44,6 +44,7 @@ export default function SettingsSidebarModulesAdmin(props) {
+       enabled: true,
+       playground: true,
+       chat: true,
++      image_generation: false,
+     },
+     console: {
+       enabled: true,
+@@ -105,6 +106,7 @@ export default function SettingsSidebarModulesAdmin(props) {
+         enabled: true,
+         playground: true,
+         chat: true,
++        image_generation: false,
+       },
+       console: {
+         enabled: true,
+@@ -136,24 +138,50 @@ export default function SettingsSidebarModulesAdmin(props) {
+ 
+   // 保存配置
+   async function onSubmit() {
++    // image_generation is owned by the dedicated image integration endpoint.
++    // Preserve the server value when this generic form is saved or reset.
++    let imageGenerationEnabled = false;
++    try {
++      const raw = statusState?.status?.SidebarModulesAdmin;
++      const current = raw ? JSON.parse(raw) : null;
++      imageGenerationEnabled = current?.chat?.image_generation === true;
++    } catch {
++      imageGenerationEnabled = false;
++    }
++    const payload = {
++      ...sidebarModulesAdmin,
++      chat: {
++        ...(sidebarModulesAdmin.chat || {}),
++        image_generation: imageGenerationEnabled,
++      },
++    };
+     setLoading(true);
+     try {
+       const res = await API.put('/api/option/', {
+         key: 'SidebarModulesAdmin',
+-        value: JSON.stringify(sidebarModulesAdmin),
++        value: JSON.stringify(payload),
+       });
+       const { success, message } = res.data;
+       if (success) {
+         showSuccess(t('保存成功'));
+ 
+-        // 立即更新StatusContext中的状态
+-        statusDispatch({
+-          type: 'set',
+-          payload: {
+-            ...statusState.status,
+-            SidebarModulesAdmin: JSON.stringify(sidebarModulesAdmin),
+-          },
+-        });
++        // The server preserves image_generation independently from this
++        // generic form. Reload canonical status instead of writing the stale
++        // submitted payload back into the client cache.
++        try {
++          const statusRes = await API.get('/api/status', {
++            disableDuplicate: true,
++          });
++          if (statusRes.data?.success && statusRes.data.data) {
++            statusDispatch({
++              type: 'set',
++              payload: statusRes.data.data,
++            });
++          }
++        } catch {
++          // The option is already saved. Keep the previous status cache rather
++          // than replacing it with a payload that may contain a stale switch.
++        }
+ 
+         // 刷新父组件状态
+         if (props.refresh) {
+@@ -162,7 +190,7 @@ export default function SettingsSidebarModulesAdmin(props) {
+       } else {
+         showError(message);
+       }
+-    } catch (error) {
++    } catch {
+       showError(t('保存失败，请重试'));
+     } finally {
+       setLoading(false);
+@@ -175,10 +203,15 @@ export default function SettingsSidebarModulesAdmin(props) {
+       try {
+         const modules = JSON.parse(props.options.SidebarModulesAdmin);
+         setSidebarModulesAdmin(modules);
+-      } catch (error) {
++      } catch {
+         // 使用默认配置
+         const defaultModules = {
+-          chat: { enabled: true, playground: true, chat: true },
++          chat: {
++            enabled: true,
++            playground: true,
++            chat: true,
++            image_generation: false,
++          },
+           console: {
+             enabled: true,
+             detail: true,
+diff --git a/web/default/package.json b/web/default/package.json
+index 67906f2..3b54149 100644
+--- a/web/default/package.json
++++ b/web/default/package.json
+@@ -8,6 +8,7 @@
+     "build": "rsbuild build",
+     "build:check": "tsgo -b && rsbuild build",
+     "typecheck": "tsgo -b",
++    "test": "bun test",
+     "lint": "oxlint -c .oxlintrc.json .",
+     "lint:fix": "oxlint -c .oxlintrc.json . --fix",
+     "preview": "rsbuild preview",
+diff --git a/web/default/src/components/command-menu.tsx b/web/default/src/components/command-menu.tsx
+index 0f4d320..3af8ee3 100644
+--- a/web/default/src/components/command-menu.tsx
++++ b/web/default/src/components/command-menu.tsx
+@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ 
+ For commercial licensing, please contact support@quantumnous.com
+ */
+-import { useLocation, useNavigate } from '@tanstack/react-router'
++import { useNavigate } from '@tanstack/react-router'
+ import { ArrowRight, ChevronRight, Laptop, Moon, Sun } from 'lucide-react'
+ import React from 'react'
+ import { useTranslation } from 'react-i18next'
+@@ -31,24 +31,23 @@ import {
+   CommandList,
+   CommandSeparator,
+ } from '@/components/ui/command'
+-import { useSearch } from '@/context/search-provider'
+ import { useTheme } from '@/context/theme-provider'
+-import { useSidebarData } from '@/hooks/use-sidebar-data'
++import { useSidebarView } from '@/hooks/use-sidebar-view'
+ 
+-import { getNavGroupsForPath } from './layout/lib/sidebar-view-registry'
+ import { ScrollArea } from './ui/scroll-area'
+ 
+-export function CommandMenu() {
++type CommandMenuProps = {
++  open: boolean
++  setOpen: (open: boolean) => void
++}
++
++export function CommandMenu({ open, setOpen }: CommandMenuProps) {
+   const { t } = useTranslation()
+   const navigate = useNavigate()
+   const { setTheme } = useTheme()
+-  const { open, setOpen } = useSearch()
+-  const { pathname } = useLocation()
+-  const sidebarData = useSidebarData()
+-
+-  // Use the active nested sidebar view's nav groups when one matches
+-  // the current URL; otherwise fall back to the root navigation.
+-  const navGroups = getNavGroupsForPath(pathname, t) ?? sidebarData.navGroups
++  // Reuse the sidebar resolver so role and SidebarModulesAdmin filtering also
++  // applies to the command palette.
++  const { navGroups } = useSidebarView()
+ 
+   const runCommand = React.useCallback(
+     (command: () => unknown) => {
+@@ -67,14 +66,20 @@ export function CommandMenu() {
+             <CommandEmpty>{t('No results found.')}</CommandEmpty>
+             {navGroups.map((group) => (
+               <CommandGroup key={group.id || group.title} heading={group.title}>
+-                {group.items.map((navItem, i) => {
+-                  if (navItem.url)
++                {group.items.map((navItem) => {
++                  if (navItem.url) {
+                     return (
+                       <CommandItem
+-                        key={`${navItem.url}-${i}`}
++                        key={navItem.url}
+                         value={navItem.title}
+                         onSelect={() => {
+-                          runCommand(() => navigate({ to: navItem.url }))
++                          runCommand(() => {
++                            if ('external' in navItem && navItem.external) {
++                              window.location.assign(String(navItem.url))
++                              return
++                            }
++                            navigate({ to: navItem.url })
++                          })
+                         }}
+                       >
+                         <div className='flex size-4 items-center justify-center'>
+@@ -83,10 +88,11 @@ export function CommandMenu() {
+                         {navItem.title}
+                       </CommandItem>
+                     )
++                  }
+ 
+-                  return navItem.items?.map((subItem, i) => (
++                  return navItem.items?.map((subItem) => (
+                     <CommandItem
+-                      key={`${navItem.title}-${subItem.url}-${i}`}
++                      key={`${navItem.title}-${subItem.url}`}
+                       value={`${navItem.title}-${subItem.url}`}
+                       onSelect={() => {
+                         runCommand(() => navigate({ to: subItem.url }))
+diff --git a/web/default/src/components/layout/components/nav-group.tsx b/web/default/src/components/layout/components/nav-group.tsx
+index be6a152..025eb1b 100644
+--- a/web/default/src/components/layout/components/nav-group.tsx
++++ b/web/default/src/components/layout/components/nav-group.tsx
+@@ -48,11 +48,11 @@ import {
+ } from '@/components/ui/sidebar'
+ 
+ import { checkIsActive } from '../lib/url-utils'
+-import {
+-  type NavCollapsible,
+-  type NavChatPresets,
+-  type NavLink,
+-  type NavGroup as NavGroupProps,
++import type {
++  NavCollapsible,
++  NavChatPresets,
++  NavLink,
++  NavGroup as NavGroupProps,
+ } from '../types'
+ import { ChatPresetsItem } from './chat-presets-item'
+ 
+@@ -122,6 +122,24 @@ function NavBadge({ children }: { children: ReactNode }) {
+  */
+ function SidebarMenuLink({ item, href }: { item: NavLink; href: string }) {
+   const { setOpenMobile } = useSidebar()
++  if (item.external) {
++    return (
++      <SidebarMenuItem>
++        <SidebarMenuButton
++          isActive={checkIsActive(href, item)}
++          tooltip={item.title}
++          render={
++            <a href={String(item.url)} onClick={() => setOpenMobile(false)} />
++          }
++        >
++          {item.icon && <item.icon className='shrink-0' />}
++          <span className='min-w-0 flex-1 truncate'>{item.title}</span>
++          {item.badge && <NavBadge>{item.badge}</NavBadge>}
++        </SidebarMenuButton>
++      </SidebarMenuItem>
++    )
++  }
++
+   return (
+     <SidebarMenuItem>
+       <SidebarMenuButton
+diff --git a/web/default/src/components/layout/types.ts b/web/default/src/components/layout/types.ts
+index 6a2830e..d1925c2 100644
+--- a/web/default/src/components/layout/types.ts
++++ b/web/default/src/components/layout/types.ts
+@@ -16,8 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ 
+ For commercial licensing, please contact support@quantumnous.com
+ */
+-import { type LinkProps } from '@tanstack/react-router'
+-import { type TFunction } from 'i18next'
++import type { LinkProps } from '@tanstack/react-router'
++import type { TFunction } from 'i18next'
+ 
+ /**
+  * Base navigation item type
+@@ -41,6 +41,8 @@ type BaseNavItem = {
+  */
+ export type NavLink = BaseNavItem & {
+   url: LinkProps['to'] | (string & {})
++  /** Render as a browser navigation instead of a client-side route. */
++  external?: boolean
+   items?: never
+   type?: never
+ }
+diff --git a/web/default/src/components/sign-out-dialog.tsx b/web/default/src/components/sign-out-dialog.tsx
+index 537002d..047a33d 100644
+--- a/web/default/src/components/sign-out-dialog.tsx
++++ b/web/default/src/components/sign-out-dialog.tsx
+@@ -17,10 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ For commercial licensing, please contact support@quantumnous.com
+ */
+ import { useTranslation } from 'react-i18next'
+-import { toast } from 'sonner'
+ 
+ import { ConfirmDialog } from '@/components/confirm-dialog'
+-import { logout } from '@/features/auth/api'
++import { removeUserId } from '@/features/auth/lib/storage'
+ import { useAuthStore } from '@/stores/auth-store'
+ 
+ interface SignOutDialogProps {
+@@ -32,24 +31,14 @@ export function SignOutDialog({ open, onOpenChange }: SignOutDialogProps) {
+   const { t } = useTranslation()
+   const { auth } = useAuthStore()
+ 
+-  const handleSignOut = async () => {
+-    try {
+-      await logout()
+-    } catch {
+-      /* empty */
+-    }
++  const handleSignOut = () => {
+     auth.reset()
+-    try {
+-      if (typeof window !== 'undefined') {
+-        window.localStorage.removeItem('uid')
+-      }
+-    } catch {
+-      /* empty */
+-    }
+-    toast.success(t('Signed out'))
+-    // Refresh the page to clear all state and update UI
++    removeUserId()
+     if (typeof window !== 'undefined') {
+-      window.location.reload()
++      // New API clears its session first, then Svelte clears its own session
++      // through a fixed top-level navigation.
++      window.location.assign('/api/image-sso/logout')
++      return
+     }
+   }
+ 
+diff --git a/web/default/src/context/search-provider.tsx b/web/default/src/context/search-provider.tsx
+index 338c1dc..ad9c4b7 100644
+--- a/web/default/src/context/search-provider.tsx
++++ b/web/default/src/context/search-provider.tsx
+@@ -48,7 +48,7 @@ export function SearchProvider({ children }: SearchProviderProps) {
+   return (
+     <SearchContext.Provider value={{ open, setOpen }}>
+       {children}
+-      <CommandMenu />
++      <CommandMenu open={open} setOpen={setOpen} />
+     </SearchContext.Provider>
+   )
+ }
+diff --git a/web/default/src/features/profile/components/dialogs/delete-account-dialog.tsx b/web/default/src/features/profile/components/dialogs/delete-account-dialog.tsx
+index b7732c1..8e89c0f 100644
+--- a/web/default/src/features/profile/components/dialogs/delete-account-dialog.tsx
++++ b/web/default/src/features/profile/components/dialogs/delete-account-dialog.tsx
+@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ 
+ For commercial licensing, please contact support@quantumnous.com
+ */
+-import { useNavigate } from '@tanstack/react-router'
+ import { AlertTriangle, Loader2 } from 'lucide-react'
+ import { useState } from 'react'
+ import { useTranslation } from 'react-i18next'
+@@ -27,7 +26,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
+ import { Button } from '@/components/ui/button'
+ import { Input } from '@/components/ui/input'
+ import { Label } from '@/components/ui/label'
+-import { api } from '@/lib/api'
++import { removeUserId } from '@/features/auth/lib/storage'
+ import { useAuthStore } from '@/stores/auth-store'
+ 
+ import { deleteUserAccount } from '../../api'
+@@ -48,7 +47,6 @@ export function DeleteAccountDialog({
+   username,
+ }: DeleteAccountDialogProps) {
+   const { t } = useTranslation()
+-  const navigate = useNavigate()
+   const { reset } = useAuthStore((state) => state.auth)
+   const [loading, setLoading] = useState(false)
+   const [confirmation, setConfirmation] = useState('')
+@@ -66,20 +64,16 @@ export function DeleteAccountDialog({
+       if (response.success) {
+         toast.success(t('Account deleted successfully'))
+ 
+-        // Logout and redirect
+-        try {
+-          await api.get('/api/user/logout')
+-        } catch {
+-          // Ignore logout errors
+-        }
+-
+         reset()
+         localStorage.removeItem('user')
+-        navigate({ to: '/sign-in' })
++        removeUserId()
++        // New API clears its session first, then Svelte clears its own session
++        // through the fixed top-level logout handoff.
++        window.location.assign('/api/image-sso/logout')
+       } else {
+         toast.error(response.message || t('Failed to delete account'))
+       }
+-    } catch (_error) {
++    } catch {
+       toast.error(t('Failed to delete account'))
+     } finally {
+       setLoading(false)
+diff --git a/web/default/src/features/system-settings/api.ts b/web/default/src/features/system-settings/api.ts
+index 9e9c9a7..c5ac028 100644
+--- a/web/default/src/features/system-settings/api.ts
++++ b/web/default/src/features/system-settings/api.ts
+@@ -21,6 +21,7 @@ import { api } from '@/lib/api'
+ import type {
+   ConfirmPaymentComplianceResponse,
+   FetchUpstreamRatiosRequest,
++  ImageIntegrationSettings,
+   LogCleanupTask,
+   SystemOptionsResponse,
+   SystemTaskListResponse,
+@@ -41,6 +42,23 @@ export async function updateSystemOption(request: UpdateOptionRequest) {
+   return res.data
+ }
+ 
++export async function getImageIntegrationSettings() {
++  const res = await api.get<ImageIntegrationSettings>(
++    '/api/image-integration/settings'
++  )
++  return res.data
++}
++
++export async function updateImageIntegrationSettings(
++  request: ImageIntegrationSettings
++) {
++  const res = await api.put<ImageIntegrationSettings>(
++    '/api/image-integration/settings',
++    request
++  )
++  return res.data
++}
++
+ export async function confirmPaymentCompliance() {
+   const res = await api.post<ConfirmPaymentComplianceResponse>(
+     '/api/option/payment_compliance',
+diff --git a/web/default/src/features/system-settings/integrations/image-integration-section.tsx b/web/default/src/features/system-settings/integrations/image-integration-section.tsx
+new file mode 100644
+index 0000000..5faa1d4
+--- /dev/null
++++ b/web/default/src/features/system-settings/integrations/image-integration-section.tsx
+@@ -0,0 +1,159 @@
++/*
++Copyright (C) 2023-2026 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
++import { Image } from 'lucide-react'
++import { useEffect, useState } from 'react'
++import { useTranslation } from 'react-i18next'
++import { toast } from 'sonner'
++
++import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
++import { Input } from '@/components/ui/input'
++import { Label } from '@/components/ui/label'
++import { Switch } from '@/components/ui/switch'
++import { useAuthStore } from '@/stores/auth-store'
++
++import {
++  getImageIntegrationSettings,
++  updateImageIntegrationSettings,
++} from '../api'
++import {
++  SettingsForm,
++  SettingsSwitchContent,
++  SettingsSwitchRow,
++} from '../components/settings-form-layout'
++import { SettingsPageFormActions } from '../components/settings-page-context'
++import { SettingsSection } from '../components/settings-section'
++import {
++  buildImageIntegrationSettingsPayload,
++  canConfigureImageIntegration,
++} from '../lib/image-integration'
++
++export function ImageIntegrationSection() {
++  const { t } = useTranslation()
++  const queryClient = useQueryClient()
++  const { auth } = useAuthStore()
++  const canConfigure = canConfigureImageIntegration(auth?.user?.role)
++  const query = useQuery({
++    queryKey: ['image-integration-settings'],
++    queryFn: getImageIntegrationSettings,
++    enabled: canConfigure,
++    staleTime: 0,
++  })
++  const [enabled, setEnabled] = useState(false)
++  const [publicURL, setPublicURL] = useState('')
++
++  useEffect(() => {
++    if (!query.data) return
++    setEnabled(query.data.image_generation_enabled)
++    setPublicURL(query.data.image_generation_public_url)
++  }, [query.data])
++
++  const mutation = useMutation({
++    mutationFn: updateImageIntegrationSettings,
++    onSuccess: (data) => {
++      setEnabled(data.image_generation_enabled)
++      setPublicURL(data.image_generation_public_url)
++      queryClient.invalidateQueries({ queryKey: ['status'] })
++      queryClient.invalidateQueries({ queryKey: ['system-options'] })
++      try {
++        window.localStorage.removeItem('status')
++      } catch {
++        /* empty */
++      }
++      toast.success(t('Setting updated successfully'))
++    },
++    onError: () => toast.error(t('Save failed')),
++  })
++
++  const handleSave = () => {
++    const payload = buildImageIntegrationSettingsPayload(enabled, publicURL)
++    if (!payload) {
++      toast.error(t('Enter a valid HTTPS origin'))
++      return
++    }
++    mutation.mutate(payload)
++  }
++
++  const isLoading = query.isLoading || query.isFetching
++
++  if (!canConfigure) return null
++
++  return (
++    <SettingsSection title={t('Image Integration')}>
++      {query.isError && (
++        <Alert variant='destructive'>
++          <AlertTitle>{t('Failed to load')}</AlertTitle>
++          <AlertDescription>
++            <button
++              type='button'
++              className='underline'
++              onClick={() => query.refetch()}
++            >
++              {t('Retry')}
++            </button>
++          </AlertDescription>
++        </Alert>
++      )}
++      <SettingsForm>
++        <SettingsSwitchRow>
++          <SettingsSwitchContent>
++            <Label>{t('Enable image generation')}</Label>
++            <p className='text-muted-foreground text-sm'>
++              {t('Show the image generation entry in the New API sidebar.')}
++            </p>
++          </SettingsSwitchContent>
++          <Switch
++            checked={enabled}
++            onCheckedChange={setEnabled}
++            disabled={isLoading || mutation.isPending}
++          />
++        </SettingsSwitchRow>
++        {enabled && (
++          <div data-settings-form-span='full' className='grid gap-2'>
++            <div className='flex items-center gap-2'>
++              <Image className='size-4' aria-hidden='true' />
++              <Label htmlFor='image-generation-public-url'>
++                {t('Svelte public URL')}
++              </Label>
++            </div>
++            <Input
++              id='image-generation-public-url'
++              type='url'
++              value={publicURL}
++              onChange={(event) => setPublicURL(event.target.value)}
++              placeholder='https://images.example.com'
++              disabled={isLoading || mutation.isPending}
++              autoComplete='url'
++            />
++            <p className='text-muted-foreground text-sm'>
++              {t('Use an HTTPS origin without a path, query, or fragment.')}
++            </p>
++          </div>
++        )}
++        <SettingsPageFormActions
++          onSave={handleSave}
++          isSaving={mutation.isPending || isLoading}
++          isSaveDisabled={isLoading}
++          saveLabel='Save Changes'
++          savingLabel='Saving...'
++        />
++      </SettingsForm>
++    </SettingsSection>
++  )
++}
+diff --git a/web/default/src/features/system-settings/lib/image-integration.test.ts b/web/default/src/features/system-settings/lib/image-integration.test.ts
+new file mode 100644
+index 0000000..910ff93
+--- /dev/null
++++ b/web/default/src/features/system-settings/lib/image-integration.test.ts
+@@ -0,0 +1,87 @@
++import assert from 'node:assert/strict'
++import { describe, test } from 'node:test'
++
++import {
++  buildImageIntegrationSettingsPayload,
++  canConfigureImageIntegration,
++  canUseImageGeneration,
++  isImageGenerationSidebarEnabled,
++  isImageGenerationUserAllowed,
++  normalizeImagePublicOrigin,
++} from './image-integration'
++
++describe('image integration public origin', () => {
++  test('normalizes an HTTPS origin', () => {
++    assert.equal(
++      normalizeImagePublicOrigin(' https://images.example.test/ '),
++      'https://images.example.test'
++    )
++  })
++
++  test('rejects non-origin URLs and credentials', () => {
++    for (const value of [
++      '',
++      'http://images.example.test',
++      'https://images.example.test/app',
++      'https://user:pass@images.example.test',
++      'https://images.example.test/?next=1',
++      'https://images.example.test/#fragment',
++    ]) {
++      assert.equal(normalizeImagePublicOrigin(value), null, value)
++    }
++  })
++
++  test('serializes a normalized settings payload', () => {
++    assert.deepEqual(
++      buildImageIntegrationSettingsPayload(
++        true,
++        ' https://images.example.test/ '
++      ),
++      {
++        image_generation_enabled: true,
++        image_generation_public_url: 'https://images.example.test',
++      }
++    )
++    assert.equal(
++      buildImageIntegrationSettingsPayload(
++        true,
++        'https://images.example.test/app'
++      ),
++      null
++    )
++  })
++
++  test('fails closed for malformed sidebar flags and enforces UI roles', () => {
++    assert.equal(
++      isImageGenerationSidebarEnabled({
++        chat: { enabled: 'false', image_generation: 'false' },
++      }),
++      false
++    )
++    assert.equal(
++      isImageGenerationSidebarEnabled({
++        chat: { enabled: true, image_generation: true },
++      }),
++      true
++    )
++
++    assert.equal(canUseImageGeneration(null), false)
++    assert.equal(canUseImageGeneration(1), true)
++    assert.equal(canUseImageGeneration(2), false)
++    assert.equal(canConfigureImageIntegration(10), false)
++    assert.equal(canConfigureImageIntegration(100), true)
++    assert.equal(
++      isImageGenerationUserAllowed({
++        chat: { enabled: 'false', image_generation: true },
++      }),
++      false
++    )
++    assert.equal(
++      isImageGenerationUserAllowed({
++        chat: { enabled: true, image_generation: '0' },
++      }),
++      false
++    )
++    assert.equal(isImageGenerationUserAllowed({}), true)
++  })
++})
+diff --git a/web/default/src/features/system-settings/lib/image-integration.ts b/web/default/src/features/system-settings/lib/image-integration.ts
+new file mode 100644
+index 0000000..a4c5dfe
+--- /dev/null
++++ b/web/default/src/features/system-settings/lib/image-integration.ts
+@@ -0,0 +1,91 @@
++/*
++Copyright (C) 2023-2026 QuantumNous
++
++This program is free software: you can redistribute it and/or modify
++it under the terms of the GNU Affero General Public License as
++published by the Free Software Foundation, either version 3 of the
++License, or (at your option) any later version.
++
++This program is distributed in the hope that it will be useful,
++but WITHOUT ANY WARRANTY; without even the implied warranty of
++MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++GNU Affero General Public License for more details.
++
++You should have received a copy of the GNU Affero General Public License
++along with this program. If not, see <https://www.gnu.org/licenses/>.
++
++For commercial licensing, please contact support@quantumnous.com
++*/
++export function normalizeImagePublicOrigin(raw: string): string | null {
++  const value = raw.trim()
++  if (!value) return null
++
++  try {
++    const parsed = new URL(value)
++    if (
++      parsed.protocol !== 'https:' ||
++      !parsed.hostname ||
++      parsed.username ||
++      parsed.password ||
++      parsed.search ||
++      parsed.hash ||
++      (parsed.pathname !== '' && parsed.pathname !== '/')
++    ) {
++      return null
++    }
++    return `https://${parsed.host}`
++  } catch {
++    return null
++  }
++}
++
++export type ImageIntegrationSettingsPayload = {
++  image_generation_enabled: boolean
++  image_generation_public_url: string
++}
++
++type UnknownRecord = Record<string, unknown>
++
++function isRecord(value: unknown): value is UnknownRecord {
++  return value !== null && typeof value === 'object' && !Array.isArray(value)
++}
++
++export function buildImageIntegrationSettingsPayload(
++  enabled: unknown,
++  publicURL: string
++): ImageIntegrationSettingsPayload | null {
++  const normalized = normalizeImagePublicOrigin(publicURL)
++  if (!normalized) return null
++
++  return {
++    image_generation_enabled: enabled === true,
++    image_generation_public_url: normalized,
++  }
++}
++
++export function isImageGenerationSidebarEnabled(config: unknown): boolean {
++  if (!isRecord(config) || !isRecord(config.chat)) return false
++  return config.chat.enabled === true && config.chat.image_generation === true
++}
++
++function isUserSidebarFlagAllowed(value: unknown): boolean {
++  if (value === undefined || value === null) return true
++  return value === true || value === 'true' || value === 1 || value === '1'
++}
++
++export function isImageGenerationUserAllowed(config: unknown): boolean {
++  if (!isRecord(config) || config.chat === undefined) return true
++  if (!isRecord(config.chat)) return false
++  return (
++    isUserSidebarFlagAllowed(config.chat.enabled) &&
++    isUserSidebarFlagAllowed(config.chat.image_generation)
++  )
++}
++
++export function canUseImageGeneration(role: unknown): boolean {
++  return role === 1 || role === 10 || role === 100
++}
++
++export function canConfigureImageIntegration(role: unknown): boolean {
++  return role === 100
++}
+diff --git a/web/default/src/features/system-settings/maintenance/config.ts b/web/default/src/features/system-settings/maintenance/config.ts
+index 0edc503..9ef7597 100644
+--- a/web/default/src/features/system-settings/maintenance/config.ts
++++ b/web/default/src/features/system-settings/maintenance/config.ts
+@@ -58,6 +58,7 @@ export const SIDEBAR_MODULES_DEFAULT: SidebarModulesAdminConfig = {
+     enabled: true,
+     playground: true,
+     chat: true,
++    image_generation: false,
+   },
+   console: {
+     enabled: true,
+diff --git a/web/default/src/features/system-settings/maintenance/sidebar-modules-section.tsx b/web/default/src/features/system-settings/maintenance/sidebar-modules-section.tsx
+index cc4c9b3..0b556a5 100644
+--- a/web/default/src/features/system-settings/maintenance/sidebar-modules-section.tsx
++++ b/web/default/src/features/system-settings/maintenance/sidebar-modules-section.tsx
+@@ -167,7 +167,16 @@ export function SidebarModulesSection({
+   }, [formDefaults, form])
+ 
+   const onSubmit = async (values: SidebarFormValues) => {
+-    const serialized = serializeSidebarModulesAdmin(values)
++    // Image integration is owned by /api/image-integration/settings. Preserve
++    // its flag here so the generic sidebar form cannot accidentally overwrite
++    // it when a root administrator saves another module.
++    const serialized = serializeSidebarModulesAdmin({
++      ...values,
++      chat: {
++        ...values.chat,
++        image_generation: config.chat?.image_generation ?? false,
++      },
++    })
+     if (serialized === initialSerialized) {
+       return
+     }
+@@ -201,7 +210,8 @@ export function SidebarModulesSection({
+               description: t('Custom sidebar section'),
+             }
+             const modules = Object.entries(sectionConfig).filter(
+-              ([moduleKey]) => moduleKey !== 'enabled'
++              ([moduleKey]) =>
++                moduleKey !== 'enabled' && moduleKey !== 'image_generation'
+             )
+ 
+             return (
+diff --git a/web/default/src/features/system-settings/site/section-registry.tsx b/web/default/src/features/system-settings/site/section-registry.tsx
+index 6cea57a..fc8b2b8 100644
+--- a/web/default/src/features/system-settings/site/section-registry.tsx
++++ b/web/default/src/features/system-settings/site/section-registry.tsx
+@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
+ For commercial licensing, please contact support@quantumnous.com
+ */
+ import { SystemInfoSection } from '../general/system-info-section'
++import { ImageIntegrationSection } from '../integrations/image-integration-section'
+ import {
+   parseHeaderNavModules,
+   parseSidebarModulesAdmin,
+@@ -90,6 +91,11 @@ const SITE_SECTIONS = [
+       )
+     },
+   },
++  {
++    id: 'image-integration',
++    titleKey: 'Image Integration',
++    build: () => <ImageIntegrationSection />,
++  },
+ ] as const
+ 
+ export type SiteSectionId = (typeof SITE_SECTIONS)[number]['id']
+diff --git a/web/default/src/features/system-settings/types.ts b/web/default/src/features/system-settings/types.ts
+index 5f6e0c6..0a597dd 100644
+--- a/web/default/src/features/system-settings/types.ts
++++ b/web/default/src/features/system-settings/types.ts
+@@ -121,6 +121,11 @@ export type SiteSettings = {
+   SidebarModulesAdmin: string
+ }
+ 
++export type ImageIntegrationSettings = {
++  image_generation_enabled: boolean
++  image_generation_public_url: string
++}
++
+ export type AuthSettings = {
+   PasswordLoginEnabled: boolean
+   PasswordRegisterEnabled: boolean
+diff --git a/web/default/src/hooks/use-sidebar-config.ts b/web/default/src/hooks/use-sidebar-config.ts
+index a026e43..36072d7 100644
+--- a/web/default/src/hooks/use-sidebar-config.ts
++++ b/web/default/src/hooks/use-sidebar-config.ts
+@@ -19,6 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
+ import { useMemo } from 'react'
+ 
+ import type { NavGroup, NavItem } from '@/components/layout/types'
++import {
++  canUseImageGeneration,
++  isImageGenerationSidebarEnabled,
++  isImageGenerationUserAllowed,
++} from '@/features/system-settings/lib/image-integration'
+ import { useStatus } from '@/hooks/use-status'
+ import { useAuthStore } from '@/stores/auth-store'
+ 
+@@ -41,6 +46,8 @@ const DEFAULT_SIDEBAR_MODULES: SidebarModulesAdminConfig = {
+     enabled: true,
+     playground: true,
+     chat: true,
++    // The integration is opt-in and is controlled by the dedicated Root API.
++    image_generation: false,
+   },
+   console: {
+     enabled: true,
+@@ -96,6 +103,7 @@ const mergeWithDefaultSidebarModules = (
+  */
+ const URL_TO_CONFIG_MAP: Record<string, { section: string; module: string }> = {
+   '/playground': { section: 'chat', module: 'playground' },
++  '/api/image-sso/authorize': { section: 'chat', module: 'image_generation' },
+   '/dashboard': { section: 'console', module: 'detail' },
+   '/dashboard/overview': { section: 'console', module: 'detail' },
+   '/dashboard/models': { section: 'console', module: 'detail' },
+@@ -118,6 +126,8 @@ const URL_TO_CONFIG_MAP: Record<string, { section: string; module: string }> = {
+   '/system-settings/site': { section: 'admin', module: 'setting' },
+ }
+ 
++const IMAGE_GENERATION_URL = '/api/image-sso/authorize'
++
+ /**
+  * Parse backend SidebarModulesAdmin configuration
+  */
+@@ -170,6 +180,13 @@ function isModuleEnabled(
+   adminConfig: SidebarModulesAdminConfig,
+   userConfig: SidebarModulesUserConfig
+ ): boolean {
++  if (url === IMAGE_GENERATION_URL) {
++    return (
++      isImageGenerationSidebarEnabled(adminConfig) &&
++      isImageGenerationUserAllowed(userConfig)
++    )
++  }
++
+   const mapping = URL_TO_CONFIG_MAP[url]
+   if (!mapping) {
+     // No mapping config, default to visible (e.g. system settings and new features)
+@@ -301,10 +318,15 @@ export function useSidebarConfig(navGroups: NavGroup[]): NavGroup[] {
+       navGroups
+         .map((group) => ({
+           ...group,
+-          items: filterNavItems(group.items, adminConfig, userConfig),
++          items: filterNavItems(group.items, adminConfig, userConfig).filter(
++            (item) =>
++              !('url' in item) ||
++              item.url !== IMAGE_GENERATION_URL ||
++              canUseImageGeneration(auth?.user?.role)
++          ),
+         }))
+         .filter((group) => group.items.length > 0), // Only show navigation groups with visible items
+-    [navGroups, adminConfig, userConfig]
++    [navGroups, adminConfig, userConfig, auth?.user?.role]
+   )
+ 
+   return filteredNavGroups
+diff --git a/web/default/src/hooks/use-sidebar-data.ts b/web/default/src/hooks/use-sidebar-data.ts
+index 40a0615..e07d496 100644
+--- a/web/default/src/hooks/use-sidebar-data.ts
++++ b/web/default/src/hooks/use-sidebar-data.ts
+@@ -22,6 +22,7 @@ import {
+   CreditCard,
+   FileText,
+   FlaskConical,
++  Image,
+   Key,
+   LayoutDashboard,
+   ListTodo,
+@@ -36,7 +37,7 @@ import {
+ } from 'lucide-react'
+ import { useTranslation } from 'react-i18next'
+ 
+-import { type SidebarData } from '@/components/layout/types'
++import type { SidebarData } from '@/components/layout/types'
+ import { ROLE } from '@/lib/roles'
+ 
+ /**
+@@ -64,6 +65,13 @@ export function useSidebarData(): SidebarData {
+             icon: MessageSquare,
+             type: 'chat-presets',
+           },
++          {
++            title: t('Image Generation'),
++            url: '/api/image-sso/authorize',
++            icon: Image,
++            requiredRole: ROLE.USER,
++            external: true,
++          },
+         ],
+       },
+       {
+@@ -155,6 +163,7 @@ export function useSidebarData(): SidebarData {
+             url: '/system-settings/site',
+             activeUrls: ['/system-settings'],
+             icon: Settings,
++            requiredRole: ROLE.SUPER_ADMIN,
+           },
+         ],
+       },
+diff --git a/web/default/src/i18n/static-keys.ts b/web/default/src/i18n/static-keys.ts
+index dcf070c..2030708 100644
+--- a/web/default/src/i18n/static-keys.ts
++++ b/web/default/src/i18n/static-keys.ts
+@@ -30,6 +30,13 @@ export const STATIC_I18N_KEYS = [
+   // Sidebar views (drill-in workspaces)
+   'System Settings',
+   'Back to Dashboard',
++  'Image Integration',
++  'Image Generation',
++  'Enable image generation',
++  'Svelte public URL',
++  'Enter a valid HTTPS origin',
++  'Use an HTTPS origin without a path, query, or fragment.',
++  'Show the image generation entry in the New API sidebar.',
+   'Auto-disable rules',
+   'Channel health checks',
+   'Request retry',
