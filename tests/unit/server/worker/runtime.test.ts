@@ -123,14 +123,79 @@ describe('ImageWorkerRuntime', () => {
 		try {
 			await mkdir(storageRoot, { mode: 0o700 });
 			await writeFile(secretFile, Buffer.alloc(32, 7), { mode: 0o600 });
+			const redis = {
+				status: 'wait',
+				connect: vi.fn(async () => undefined),
+				ping: vi.fn(async () => 'PONG')
+			};
 
 			await expect(
-				preflightWorkerResources({ imageStorageRoot: storageRoot, imageWorkerHmacFile: secretFile })
+				preflightWorkerResources(
+					{ imageStorageRoot: storageRoot, imageWorkerHmacFile: secretFile },
+					redis as never
+				)
 			).resolves.toBeUndefined();
+			expect(redis.connect).toHaveBeenCalledOnce();
+			expect(redis.ping).toHaveBeenCalledOnce();
 
 			await chmod(storageRoot, 0o755);
 			await expect(
-				preflightWorkerResources({ imageStorageRoot: storageRoot, imageWorkerHmacFile: secretFile })
+				preflightWorkerResources(
+					{ imageStorageRoot: storageRoot, imageWorkerHmacFile: secretFile },
+					redis as never
+				)
+			).rejects.toThrow('failed to start');
+		} finally {
+			await rm(directory, { force: true, recursive: true });
+		}
+	});
+
+	it('fails closed when Worker Redis cannot be reached during preflight', async () => {
+		const directory = await mkdtemp(path.join(tmpdir(), 'image-worker-redis-preflight-'));
+		const storageRoot = path.join(directory, 'images');
+		const secretFile = path.join(directory, 'worker-secret');
+		try {
+			await mkdir(storageRoot, { mode: 0o700 });
+			await writeFile(secretFile, Buffer.alloc(32, 7), { mode: 0o600 });
+			const redis = {
+				status: 'ready',
+				connect: vi.fn(async () => undefined),
+				ping: vi.fn(async () => {
+					throw new Error('getaddrinfo ENOTFOUND image-redis');
+				})
+			};
+
+			await expect(
+				preflightWorkerResources(
+					{ imageStorageRoot: storageRoot, imageWorkerHmacFile: secretFile },
+					redis as never
+				)
+			).rejects.toThrow('failed to start');
+			expect(redis.ping).toHaveBeenCalledOnce();
+		} finally {
+			await rm(directory, { force: true, recursive: true });
+		}
+	});
+
+	it('bounds a Redis preflight that never settles', async () => {
+		const directory = await mkdtemp(path.join(tmpdir(), 'image-worker-redis-timeout-'));
+		const storageRoot = path.join(directory, 'images');
+		const secretFile = path.join(directory, 'worker-secret');
+		try {
+			await mkdir(storageRoot, { mode: 0o700 });
+			await writeFile(secretFile, Buffer.alloc(32, 7), { mode: 0o600 });
+			const redis = {
+				status: 'ready',
+				connect: vi.fn(async () => undefined),
+				ping: vi.fn(() => new Promise<string>(() => undefined))
+			};
+
+			await expect(
+				preflightWorkerResources(
+					{ imageStorageRoot: storageRoot, imageWorkerHmacFile: secretFile },
+					redis as never,
+					10
+				)
 			).rejects.toThrow('failed to start');
 		} finally {
 			await rm(directory, { force: true, recursive: true });

@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import type Redis from 'ioredis';
 
 import { BillingSyncService } from '../jobs/billing-service';
 import { CleanupRepository } from '../jobs/cleanup-repository';
@@ -15,6 +16,7 @@ import {
 } from '../queue';
 import { ImageQueueCoordinator } from '../queue/coordinator';
 import { closeRedisConnection, createRedisConnection } from '../queue/connection';
+import { pingRedis } from '../queue/health';
 import {
 	closeImageGenerationQueue,
 	createImageGenerationQueue
@@ -36,6 +38,7 @@ import { getWorkerConfig, type WorkerConfig } from './config';
 
 const STARTUP_COORDINATOR_RETRY_MS = 250;
 const RECOVERY_SCAN_LIMIT = 1_000;
+const REDIS_PREFLIGHT_TIMEOUT_MS = 5_000;
 
 export interface ImageWorkerRuntimeLogger {
 	info(fields: object, message: string): void;
@@ -165,16 +168,29 @@ export async function recoverExpiredExecutionJobs(
 }
 
 export async function preflightWorkerResources(
-	config: Pick<WorkerConfig, 'imageStorageRoot' | 'imageWorkerHmacFile'>
+	config: Pick<WorkerConfig, 'imageStorageRoot' | 'imageWorkerHmacFile'>,
+	redisConnection: Redis,
+	redisTimeoutMs = REDIS_PREFLIGHT_TIMEOUT_MS
 ): Promise<void> {
 	let secret: Buffer | undefined;
+	let timeout: ReturnType<typeof setTimeout> | undefined;
 	try {
 		const storage = await checkStorage(config.imageStorageRoot);
 		if (!storage.ok) throw new ImageWorkerRuntimeStartError();
 		secret = await readSecretFile(config.imageWorkerHmacFile);
+		await Promise.race([
+			pingRedis(redisConnection),
+			new Promise<never>((_, reject) => {
+				timeout = setTimeout(
+					() => reject(new Error('Worker Redis preflight timed out')),
+					redisTimeoutMs
+				);
+			})
+		]);
 	} catch {
 		throw new ImageWorkerRuntimeStartError();
 	} finally {
+		if (timeout) clearTimeout(timeout);
 		secret?.fill(0);
 	}
 }
@@ -358,7 +374,7 @@ export function createImageWorkerRuntime(
 		coordinator,
 		execution,
 		logger: workerLogger,
-		preflight: () => preflightWorkerResources(config),
+		preflight: () => preflightWorkerResources(config, workerConnection),
 		worker
 	});
 }
