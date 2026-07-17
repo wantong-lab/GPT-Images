@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
 
 export const MAX_EXECUTION_ATTEMPTS = 3;
+export const MAX_RETENTION_DAYS = 36_500;
 export const DEFAULT_EXECUTION_LEASE_MS = 120_000;
 export const DEFAULT_BILLING_LEASE_MS = 60_000;
 
@@ -282,6 +283,12 @@ interface BillingCandidateRow {
 	token_id: string;
 }
 
+interface BillingLeaseRow {
+	lookup_lease_expires_at: Date | null;
+	lookup_lease_id: string | null;
+	status: 'found' | 'not_found' | 'pending';
+}
+
 interface RecoveryCandidateRow extends JobIdentityRow {
 	id: string;
 	lease_cursor: string;
@@ -371,7 +378,9 @@ function plusMilliseconds(value: Date, milliseconds: number): Date {
 }
 
 function plusDays(value: Date, days: number): Date {
-	if (!Number.isSafeInteger(days) || days < 0) throw invariant('retention_days is invalid');
+	if (!Number.isSafeInteger(days) || days < 0 || days > MAX_RETENTION_DAYS) {
+		throw invariant('retention_days is invalid');
+	}
 	const milliseconds = BigInt(days) * 86_400_000n;
 	if (milliseconds > BigInt(Number.MAX_SAFE_INTEGER)) throw invariant('retention_days is too large');
 	const result = new Date(value.getTime() + Number(milliseconds));
@@ -504,12 +513,14 @@ function normalizeError(error: unknown): ExecutionRepositoryError {
 
 export class ExecutionRepository {
 	readonly #now: () => Date;
+	readonly #useDatabaseLeaseClock: boolean;
 
 	constructor(
 		private readonly pool: Pool,
 		options: ExecutionRepositoryOptions = {}
 	) {
 		this.#now = options.now ?? (() => new Date());
+		this.#useDatabaseLeaseClock = options.now === undefined;
 	}
 
 	private async transaction<T>(operation: (client: PoolClient) => Promise<T>): Promise<T> {
@@ -591,6 +602,48 @@ export class ExecutionRepository {
 		return result.rows[0] ?? null;
 	}
 
+	private async lockedLeaseNow(client: PoolClient): Promise<Date> {
+		if (!this.#useDatabaseLeaseClock) return checkedNow(this.#now);
+		const result = await client.query<{ current_time: Date }>(
+			'SELECT clock_timestamp() AS current_time'
+		);
+		const value = result.rows[0]?.current_time;
+		if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+			throw invariant('database clock returned an invalid date');
+		}
+		return new Date(value.getTime());
+	}
+
+	private async ownedBillingLeaseNow(
+		client: PoolClient,
+		recordId: string,
+		leaseId: string
+	): Promise<Date | null> {
+		const result = await client.query<BillingLeaseRow>(
+			`SELECT status, lookup_lease_id, lookup_lease_expires_at
+			 FROM job_billing_records
+			 WHERE id = $1
+			 FOR UPDATE`,
+			[recordId]
+		);
+		const row = result.rows[0];
+		if (
+			!row ||
+			(row.status !== 'pending' && row.status !== 'not_found') ||
+			row.lookup_lease_id !== leaseId
+		) {
+			return null;
+		}
+		if (
+			!(row.lookup_lease_expires_at instanceof Date) ||
+			!Number.isFinite(row.lookup_lease_expires_at.getTime())
+		) {
+			throw invariant('billing lease expiry is invalid');
+		}
+		const now = await this.lockedLeaseNow(client);
+		return row.lookup_lease_expires_at.getTime() > now.getTime() ? now : null;
+	}
+
 	private isLeaseOwner(job: JobRow, leaseId: string, now: Date): boolean {
 		return (
 			job.status === 'processing' &&
@@ -604,8 +657,6 @@ export class ExecutionRepository {
 		const jobIdValue = assertUuid(input.jobId, 'jobId');
 		const leaseIdValue = assertUuid(input.leaseId, 'leaseId');
 		const duration = assertDuration(input.leaseDurationMs, DEFAULT_EXECUTION_LEASE_MS, 'leaseDurationMs');
-		const now = checkedNow(this.#now);
-		const leaseExpiresAt = plusMilliseconds(now, duration);
 
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobIdValue);
@@ -652,6 +703,8 @@ export class ExecutionRepository {
 			if (parseSafeInteger(counts.global_count, 'global processing count') >= globalLimit) {
 				return { kind: 'global_limit' };
 			}
+			const now = await this.lockedLeaseNow(client);
+			const leaseExpiresAt = plusMilliseconds(now, duration);
 
 			const update = await client.query<{ lease_expires_at: Date }>(
 				`UPDATE image_jobs
@@ -707,16 +760,16 @@ export class ExecutionRepository {
 		const jobId = assertUuid(input.jobId, 'jobId');
 		const leaseId = assertUuid(input.leaseId, 'leaseId');
 		const duration = assertDuration(input.leaseDurationMs, DEFAULT_EXECUTION_LEASE_MS, 'leaseDurationMs');
-		const now = checkedNow(this.#now);
-		const expiresAt = plusMilliseconds(now, duration);
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobId);
 			if (!userId) return false;
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
+			const now = await this.lockedLeaseNow(client);
 			if (!job || !this.isLeaseOwner(job, leaseId, now) || job.cancel_requested_at !== null) {
 				return false;
 			}
+			const expiresAt = plusMilliseconds(now, duration);
 			const result = await client.query(
 				`UPDATE image_jobs
 				 SET lease_expires_at = $3
@@ -733,25 +786,20 @@ export class ExecutionRepository {
 		const jobId = assertUuid(input.jobId, 'jobId');
 		const leaseId = assertUuid(input.leaseId, 'leaseId');
 		const requestId = assertRequestId(input.requestId);
-		const now = checkedNow(this.#now);
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobId);
 			if (!userId) return { kind: 'stale' };
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
-			if (
-				!job ||
-				!this.isLeaseOwner(job, leaseId, now) ||
-				job.cancel_requested_at !== null
-			) {
-				return { kind: 'stale' };
-			}
+			if (!job || job.cancel_requested_at !== null) return { kind: 'stale' };
 			if (job.attempt_count >= MAX_EXECUTION_ATTEMPTS) return { kind: 'attempt_limit' };
 			const active = await client.query(
 				"SELECT 1 FROM job_attempts WHERE job_id = $1 AND status = 'started' FOR UPDATE",
 				[jobId]
 			);
 			if ((active.rowCount ?? 0) !== 0) throw invariant('job already has a started attempt');
+			const now = await this.lockedLeaseNow(client);
+			if (!this.isLeaseOwner(job, leaseId, now)) return { kind: 'stale' };
 			const attemptNumber = job.attempt_count + 1;
 			await client.query(
 				`INSERT INTO job_attempts
@@ -774,12 +822,12 @@ export class ExecutionRepository {
 		const attemptId = assertUuid(input.attemptId, 'attemptId');
 		const jobId = assertUuid(input.jobId, 'jobId');
 		const leaseId = assertUuid(input.leaseId, 'leaseId');
-		const now = checkedNow(this.#now);
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobId);
 			if (!userId) return false;
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
+			const now = await this.lockedLeaseNow(client);
 			if (!job || !this.isLeaseOwner(job, leaseId, now) || job.cancel_requested_at !== null) {
 				return false;
 			}
@@ -815,15 +863,20 @@ export class ExecutionRepository {
 		const nextAttemptId = assertUuid(input.nextAttempt.attemptId, 'nextAttempt.attemptId');
 		const nextRequestId = assertRequestId(input.nextAttempt.requestId);
 		const duration = assertDuration(input.leaseDurationMs, DEFAULT_EXECUTION_LEASE_MS, 'leaseDurationMs');
-		const now = checkedNow(this.#now);
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobId);
 			if (!userId) return { kind: 'stale' };
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
-			if (!job || !this.isLeaseOwner(job, leaseId, now)) return { kind: 'stale' };
+			if (!job) return { kind: 'stale' };
 			const attempt = await this.lockAttempt(client, job, attemptId);
 			if (!attempt || attempt.status !== 'started') return { kind: 'stale' };
+			const terminalPolicy =
+				job.cancel_requested_at !== null || attempt.attempt_number >= MAX_EXECUTION_ATTEMPTS
+					? await this.accountPolicy(client, job)
+					: undefined;
+			const now = await this.lockedLeaseNow(client);
+			if (!this.isLeaseOwner(job, leaseId, now)) return { kind: 'stale' };
 			await client.query(
 				`UPDATE job_attempts
 				 SET status = 'not_forwarded', request_dispatched_at = NULL,
@@ -832,25 +885,35 @@ export class ExecutionRepository {
 				[attemptId, httpStatus, errorCode, now]
 			);
 			if (job.cancel_requested_at !== null) {
-				await this.finishJobAndAccount(client, job, {
-					errorCode: null,
-					errorMessage: null,
-					finishedAt: now,
-					lastRequestId: attempt.request_id,
-					resultBytesToAdd: 0n,
-					status: 'cancelled'
-				});
+				await this.finishJobAndAccount(
+					client,
+					job,
+					{
+						errorCode: null,
+						errorMessage: null,
+						finishedAt: now,
+						lastRequestId: attempt.request_id,
+						resultBytesToAdd: 0n,
+						status: 'cancelled'
+					},
+					terminalPolicy
+				);
 				return { kind: 'cancelled' };
 			}
 
 			if (attempt.attempt_number >= MAX_EXECUTION_ATTEMPTS) {
-				await this.finishJobAndAccount(client, job, {
-					errorCode: 'UPSTREAM_RETRY_EXHAUSTED',
-					errorMessage: 'Upstream request could not be forwarded after safe retries.',
-					finishedAt: now,
-					resultBytesToAdd: 0n,
-					status: 'failed'
-				});
+				await this.finishJobAndAccount(
+					client,
+					job,
+					{
+						errorCode: 'UPSTREAM_RETRY_EXHAUSTED',
+						errorMessage: 'Upstream request could not be forwarded after safe retries.',
+						finishedAt: now,
+						resultBytesToAdd: 0n,
+						status: 'failed'
+					},
+					terminalPolicy
+				);
 				return { kind: 'exhausted' };
 			}
 
@@ -882,7 +945,6 @@ export class ExecutionRepository {
 		const errorCode = assertErrorCode(input.errorCode);
 		if (errorCode === null) throw invalid('errorCode is invalid');
 		const httpStatus = assertHttpStatus(input.httpStatus);
-		const now = checkedNow(this.#now);
 
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobId);
@@ -893,11 +955,12 @@ export class ExecutionRepository {
 			if (['cancelled', 'failed', 'succeeded', 'uncertain'].includes(job.status)) {
 				return { kind: 'already_terminal', status: job.status as TerminalExecutionJobStatus };
 			}
-			if (!this.isLeaseOwner(job, leaseId, now)) return { kind: 'stale' };
 			const attempt = await this.lockAttempt(client, job, attemptId);
 			if (!attempt || attempt.status !== 'started') return { kind: 'stale' };
 
 			const policy = await this.accountPolicy(client, job);
+			const now = await this.lockedLeaseNow(client);
+			if (!this.isLeaseOwner(job, leaseId, now)) return { kind: 'stale' };
 			const attemptUpdate = await client.query(
 				`UPDATE job_attempts
 				 SET status = 'not_forwarded', request_dispatched_at = NULL,
@@ -957,7 +1020,11 @@ export class ExecutionRepository {
 		if (settings.size !== 2) throw invariant('storage settings are incomplete');
 		const defaultQuota = settings.get('default_quota_bytes');
 		const retentionDays = settings.get('retention_days');
-		if (!Number.isSafeInteger(retentionDays) || (retentionDays as number) < 0) {
+		if (
+			!Number.isSafeInteger(retentionDays) ||
+			(retentionDays as number) < 0 ||
+			(retentionDays as number) > MAX_RETENTION_DAYS
+		) {
 			throw invariant('retention_days is invalid');
 		}
 		const quota = quotaResult.rows[0];
@@ -1065,7 +1132,6 @@ export class ExecutionRepository {
 
 	async settle(input: SettleExecutionInput): Promise<SettlementResult> {
 		checkedSettlement(input);
-		const now = checkedNow(this.#now);
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, input.jobId);
 			if (!userId) return { kind: 'stale' };
@@ -1075,8 +1141,11 @@ export class ExecutionRepository {
 			if (['cancelled', 'failed', 'succeeded', 'uncertain'].includes(job.status)) {
 				return { kind: 'already_terminal', status: job.status as TerminalExecutionJobStatus };
 			}
+			let now = await this.lockedLeaseNow(client);
 			if (!this.isLeaseOwner(job, input.leaseId, now)) return { kind: 'stale' };
-			if (input.status === 'succeeded' && job.cancel_requested_at !== null) return { kind: 'cancel_requested' };
+			if (input.status === 'succeeded' && job.cancel_requested_at !== null) {
+				return { kind: 'cancel_requested' };
+			}
 
 			let attempt: AttemptRow | null = null;
 			if (input.attempt) {
@@ -1106,6 +1175,8 @@ export class ExecutionRepository {
 			}
 
 			const policy = await this.accountPolicy(client, job);
+			now = await this.lockedLeaseNow(client);
+			if (!this.isLeaseOwner(job, input.leaseId, now)) return { kind: 'stale' };
 			const finalStatus: TerminalExecutionJobStatus =
 				job.cancel_requested_at === null ? input.status : 'cancelled';
 
@@ -1161,18 +1232,13 @@ export class ExecutionRepository {
 		});
 	}
 
-	private async recoverOne(jobId: string, expectedUserId: string, now: Date): Promise<boolean> {
+	private async recoverOne(jobId: string, expectedUserId: string): Promise<boolean> {
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobId);
 			if (!userId || userId !== expectedUserId) return false;
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
-			if (
-				!job ||
-				job.status !== 'processing' ||
-				!job.lease_expires_at ||
-				job.lease_expires_at.getTime() > now.getTime()
-			) {
+			if (!job || job.status !== 'processing' || !job.lease_expires_at) {
 				return false;
 			}
 			const attempts = await client.query<AttemptRow>(
@@ -1184,6 +1250,9 @@ export class ExecutionRepository {
 				[jobId]
 			);
 			if (attempts.rows.length > 1) throw invariant('job has multiple started attempts');
+			const policy = await this.accountPolicy(client, job);
+			const now = await this.lockedLeaseNow(client);
+			if (job.lease_expires_at.getTime() > now.getTime()) return false;
 			for (const attempt of attempts.rows) {
 				const status = attempt.request_dispatched_at ? 'uncertain' : 'not_forwarded';
 				await client.query(
@@ -1195,14 +1264,19 @@ export class ExecutionRepository {
 				if (attempt.request_dispatched_at) await this.createPendingBilling(client, job, attempt, now);
 			}
 			const cancelled = job.cancel_requested_at !== null;
-			await this.finishJobAndAccount(client, job, {
-				errorCode: cancelled ? null : 'WORKER_LEASE_EXPIRED',
-				errorMessage: cancelled ? null : 'The Worker stopped before execution could be confirmed.',
-				finishedAt: now,
-				lastRequestId: attempts.rows[0]?.request_id ?? null,
-				resultBytesToAdd: 0n,
-				status: cancelled ? 'cancelled' : 'uncertain'
-			});
+			await this.finishJobAndAccount(
+				client,
+				job,
+				{
+					errorCode: cancelled ? null : 'WORKER_LEASE_EXPIRED',
+					errorMessage: cancelled ? null : 'The Worker stopped before execution could be confirmed.',
+					finishedAt: now,
+					lastRequestId: attempts.rows[0]?.request_id ?? null,
+					resultBytesToAdd: 0n,
+					status: cancelled ? 'cancelled' : 'uncertain'
+				},
+				policy
+			);
 			return true;
 		});
 	}
@@ -1210,7 +1284,7 @@ export class ExecutionRepository {
 	async recoverExpired(input: RecoverExpiredInput = {}): Promise<RecoveryResult> {
 		const limit = assertLimit(input.limit, 100);
 		const after = assertRecoveryCursor(input.after);
-		const now = checkedNow(this.#now);
+		const scanNow = this.#useDatabaseLeaseClock ? null : checkedNow(this.#now);
 		let candidates;
 		try {
 			candidates = await this.pool.query<RecoveryCandidateRow>(
@@ -1220,14 +1294,15 @@ export class ExecutionRepository {
 				          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
 				        ) AS lease_cursor
 				 FROM image_jobs
-				 WHERE status = 'processing' AND lease_expires_at <= $1
+				 WHERE status = 'processing'
+				   AND lease_expires_at <= COALESCE($1::timestamptz, statement_timestamp())
 				   AND (
 				     $3::timestamptz IS NULL
 				     OR (lease_expires_at, id) > ($3::timestamptz, $4::uuid)
 				   )
 				 ORDER BY lease_expires_at, id
 				 LIMIT $2`,
-				[now, limit, after?.leaseExpiresAt ?? null, after?.id ?? null]
+				[scanNow, limit, after?.leaseExpiresAt ?? null, after?.id ?? null]
 			);
 		} catch (error) {
 			throw unavailable(error);
@@ -1237,7 +1312,7 @@ export class ExecutionRepository {
 		let failed = 0;
 		for (const candidate of candidates.rows) {
 			try {
-				if (await this.recoverOne(candidate.id, candidate.user_id, now)) recovered += 1;
+				if (await this.recoverOne(candidate.id, candidate.user_id)) recovered += 1;
 				else skipped += 1;
 			} catch {
 				failed += 1;
@@ -1260,8 +1335,7 @@ export class ExecutionRepository {
 		const leaseId = assertUuid(input.leaseId, 'leaseId');
 		const duration = assertDuration(input.leaseDurationMs, DEFAULT_BILLING_LEASE_MS, 'leaseDurationMs');
 		const limit = assertLimit(input.limit, 100);
-		const now = checkedNow(this.#now);
-		const expiresAt = plusMilliseconds(now, duration);
+		const eligibilityNow = this.#useDatabaseLeaseClock ? null : checkedNow(this.#now);
 		return this.transaction(async (client) => {
 			const result = await client.query<BillingCandidateRow>(
 				`SELECT b.id, b.job_id, b.request_id, b.model, b.lookup_attempts,
@@ -1270,16 +1344,21 @@ export class ExecutionRepository {
 				 JOIN image_jobs j ON j.id = b.job_id
 				 JOIN user_profiles p ON p.id = j.user_id
 				 WHERE b.status IN ('pending', 'not_found')
-				   AND b.next_lookup_at <= $1
-				   AND (b.lookup_lease_expires_at IS NULL OR b.lookup_lease_expires_at <= $1)
+				   AND b.next_lookup_at <= COALESCE($1::timestamptz, statement_timestamp())
+				   AND (
+				     b.lookup_lease_expires_at IS NULL
+				     OR b.lookup_lease_expires_at <= COALESCE($1::timestamptz, statement_timestamp())
+				   )
 				 ORDER BY b.next_lookup_at, b.id
 				 FOR UPDATE OF b SKIP LOCKED
 				 LIMIT $2`,
-				[now, limit]
+				[eligibilityNow, limit]
 			);
 			if (result.rows.length === 0) return [];
+			const now = await this.lockedLeaseNow(client);
+			const expiresAt = plusMilliseconds(now, duration);
 			const ids = result.rows.map((row) => row.id);
-			await client.query(
+			const update = await client.query(
 				`UPDATE job_billing_records
 				 SET lookup_lease_id = $2,
 				     lookup_lease_expires_at = $3,
@@ -1287,6 +1366,7 @@ export class ExecutionRepository {
 				 WHERE id = ANY($1::uuid[])`,
 				[ids, leaseId, expiresAt]
 			);
+			if (update.rowCount !== ids.length) throw invariant('billing claims changed while locked');
 			return result.rows.map((row) => ({
 				id: row.id,
 				jobId: row.job_id,
@@ -1302,7 +1382,6 @@ export class ExecutionRepository {
 	async completeBilling(input: CompleteBillingInput): Promise<boolean> {
 		const recordId = assertUuid(input.recordId, 'recordId');
 		const leaseId = assertUuid(input.leaseId, 'leaseId');
-		const now = checkedNow(this.#now);
 		if (input.status === 'found') {
 			if (
 				!Number.isSafeInteger(input.consumeQuota) ||
@@ -1318,8 +1397,10 @@ export class ExecutionRepository {
 				throw invalid('billing result is invalid');
 			}
 			const netQuota = Math.max(0, input.consumeQuota - input.refundQuota);
-			const result = await this.transaction((client) =>
-				client.query(
+			return this.transaction(async (client) => {
+				const now = await this.ownedBillingLeaseNow(client, recordId, leaseId);
+				if (!now) return false;
+				const result = await client.query(
 					`UPDATE job_billing_records
 					 SET status = 'found', model = COALESCE($3, model),
 					     consume_quota = $4, refund_quota = $5, net_quota = $6,
@@ -1329,18 +1410,20 @@ export class ExecutionRepository {
 					   AND lookup_lease_expires_at > $7
 					   AND status IN ('pending', 'not_found')`,
 					[recordId, leaseId, input.model, input.consumeQuota, input.refundQuota, netQuota, now]
-				)
-			);
-			return result.rowCount === 1;
+				);
+				return result.rowCount === 1;
+			});
 		}
 
 		const delay = input.nextLookupDelayMs ?? 60_000;
 		if (!Number.isSafeInteger(delay) || delay < 1_000 || delay > 24 * 60 * 60 * 1_000) {
 			throw invalid('nextLookupDelayMs is invalid');
 		}
-		const nextLookupAt = plusMilliseconds(now, delay);
-		const result = await this.transaction((client) =>
-			client.query(
+		return this.transaction(async (client) => {
+			const now = await this.ownedBillingLeaseNow(client, recordId, leaseId);
+			if (!now) return false;
+			const nextLookupAt = plusMilliseconds(now, delay);
+			const result = await client.query(
 				`UPDATE job_billing_records
 				 SET status = 'not_found',
 				     consume_quota = NULL, refund_quota = NULL, net_quota = NULL, observed_at = NULL,
@@ -1350,9 +1433,9 @@ export class ExecutionRepository {
 				   AND lookup_lease_expires_at > $4
 				   AND status IN ('pending', 'not_found')`,
 				[recordId, leaseId, nextLookupAt, now]
-			)
-		);
-		return result.rowCount === 1;
+			);
+			return result.rowCount === 1;
+		});
 	}
 
 	async deferBilling(input: {
@@ -1366,10 +1449,11 @@ export class ExecutionRepository {
 		if (!Number.isSafeInteger(delay) || delay < 1_000 || delay > 24 * 60 * 60 * 1_000) {
 			throw invalid('nextLookupDelayMs is invalid');
 		}
-		const now = checkedNow(this.#now);
-		const nextLookupAt = plusMilliseconds(now, delay);
-		const result = await this.transaction((client) =>
-			client.query(
+		return this.transaction(async (client) => {
+			const now = await this.ownedBillingLeaseNow(client, recordId, leaseId);
+			if (!now) return false;
+			const nextLookupAt = plusMilliseconds(now, delay);
+			const result = await client.query(
 				`UPDATE job_billing_records
 				 SET next_lookup_at = $3,
 				     lookup_lease_id = NULL,
@@ -1378,8 +1462,8 @@ export class ExecutionRepository {
 				   AND lookup_lease_expires_at > $4
 				   AND status IN ('pending', 'not_found')`,
 				[recordId, leaseId, nextLookupAt, now]
-			)
-		);
-		return result.rowCount === 1;
+			);
+			return result.rowCount === 1;
+		});
 	}
 }

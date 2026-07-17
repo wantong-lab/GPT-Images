@@ -258,6 +258,104 @@ describe('image job execution repository', () => {
 		).toEqual({ kind: 'stale' });
 	});
 
+	it(
+		'uses the post-lock database clock for claim, heartbeat and dispatch lease fences',
+		async () => {
+			const userId = await createUser();
+			const jobId = await createJob(userId);
+			const leaseId = randomUUID();
+			const liveRepository = new ExecutionRepository(pool);
+			const guard = await pool.connect();
+			let transactionOpen = false;
+			let heartbeatPromise: Promise<boolean> | undefined;
+			let dispatchPromise: Promise<boolean> | undefined;
+
+			try {
+				await guard.query('BEGIN');
+				transactionOpen = true;
+				await guard.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+					'image-job-global-claim'
+				]);
+				const claimPromise = liveRepository.claim({ jobId, leaseDurationMs: 1_000, leaseId });
+				await new Promise((resolve) => setTimeout(resolve, 1_100));
+				await guard.query('COMMIT');
+				transactionOpen = false;
+
+				const claimResult = await claimPromise;
+				expect(claimResult.kind).toBe('claimed');
+				const job = (claimResult as Extract<typeof claimResult, { kind: 'claimed' }>).job;
+				const activeAfterClaim = await pool.query<{ active: boolean }>(
+					'SELECT lease_expires_at > clock_timestamp() AS active FROM image_jobs WHERE id = $1',
+					[jobId]
+				);
+				expect(activeAfterClaim.rows[0]?.active).toBe(true);
+
+				const attemptId = randomUUID();
+				const requestId = imageRequestId();
+				await expect(
+					liveRepository.startAttempt({ attemptId, jobId, leaseId: job.leaseId, requestId })
+				).resolves.toMatchObject({ kind: 'started', requestId });
+
+				await guard.query('BEGIN');
+				transactionOpen = true;
+				await guard.query(
+					`SELECT pg_advisory_xact_lock(
+					   hashtextextended($2 || $1::uuid::text, 0)
+					 )`,
+					[userId, 'image-job-user:']
+				);
+				heartbeatPromise = liveRepository.heartbeat({
+					jobId,
+					leaseDurationMs: 120_000,
+					leaseId: job.leaseId
+				});
+				dispatchPromise = liveRepository.markDispatched({
+					attemptId,
+					jobId,
+					leaseId: job.leaseId
+				});
+
+				let expired = false;
+				for (let observation = 0; observation < 100; observation += 1) {
+					const state = await pool.query<{ expired: boolean }>(
+						'SELECT lease_expires_at <= clock_timestamp() AS expired FROM image_jobs WHERE id = $1',
+						[jobId]
+					);
+					expired = state.rows[0]?.expired === true;
+					if (expired) break;
+					await new Promise((resolve) => setTimeout(resolve, 25));
+				}
+				expect(expired).toBe(true);
+
+				await guard.query('COMMIT');
+				transactionOpen = false;
+				await expect(heartbeatPromise).resolves.toBe(false);
+				await expect(dispatchPromise).resolves.toBe(false);
+
+				const unchanged = await pool.query<{
+					active: boolean;
+					request_dispatched_at: Date | null;
+				}>(
+					`SELECT j.lease_expires_at > clock_timestamp() AS active, a.request_dispatched_at
+					 FROM image_jobs j
+					 JOIN job_attempts a ON a.job_id = j.id
+					 WHERE j.id = $1 AND a.id = $2`,
+					[jobId, attemptId]
+				);
+				expect(unchanged.rows[0]).toEqual({ active: false, request_dispatched_at: null });
+			} finally {
+				if (transactionOpen) await guard.query('ROLLBACK');
+				guard.release();
+				await Promise.allSettled(
+					[heartbeatPromise, dispatchPromise].filter(
+						(value): value is Promise<boolean> => value !== undefined
+					)
+				);
+			}
+		},
+		15_000
+	);
+
 	it('enforces PostgreSQL global and per-user running limits across concurrent claimers', async () => {
 		await setting('worker_concurrency', 1);
 		const firstUser = await createUser();
@@ -748,6 +846,139 @@ describe('image job execution repository', () => {
 			])
 		);
 	});
+
+	it(
+		'starts billing leases after lock waits and rejects completion or deferral after blocked expiry',
+		async () => {
+			const userId = await createUser();
+			const jobId = await createJob(userId);
+			const job = await claimedJob(jobId);
+			const attempt = await start(job);
+			await repository.markDispatched({ attemptId: attempt.attemptId, jobId, leaseId: job.leaseId });
+			await repository.settle({
+				attempt: { errorCode: 'UPSTREAM_FAILURE', httpStatus: 503, id: attempt.attemptId, status: 'failed' },
+				errorCode: 'UPSTREAM_FAILURE',
+				errorMessage: 'safe failure',
+				images: [],
+				jobId,
+				leaseId: job.leaseId,
+				status: 'failed'
+			});
+			const billing = await pool.query<{ id: string }>(
+				'SELECT id FROM job_billing_records WHERE job_id = $1',
+				[jobId]
+			);
+			const recordId = billing.rows[0]!.id;
+			await pool.query(
+				"UPDATE job_billing_records SET next_lookup_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+				[recordId]
+			);
+
+			const liveRepository = new ExecutionRepository(pool);
+			const billingLease = randomUUID();
+			const guard = await pool.connect();
+			const pending: Promise<unknown>[] = [];
+			let transactionOpen = false;
+
+			try {
+				await guard.query('BEGIN');
+				transactionOpen = true;
+				await guard.query('LOCK TABLE job_billing_records IN ACCESS EXCLUSIVE MODE');
+				const claimPromise = liveRepository.claimBilling({
+					leaseDurationMs: 1_000,
+					leaseId: billingLease,
+					limit: 10
+				});
+				pending.push(claimPromise);
+
+				let claimBlocked = false;
+				for (let observation = 0; observation < 100; observation += 1) {
+					const lock = await pool.query<{ waiting: boolean }>(
+						`SELECT EXISTS (
+						   SELECT 1
+						   FROM pg_locks waiting
+						   JOIN pg_class relation ON relation.oid = waiting.relation
+						   WHERE relation.relname = 'job_billing_records'
+						     AND NOT waiting.granted
+						 ) AS waiting`
+					);
+					claimBlocked = lock.rows[0]?.waiting === true;
+					if (claimBlocked) break;
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				}
+				expect(claimBlocked).toBe(true);
+				await new Promise((resolve) => setTimeout(resolve, 1_100));
+				await guard.query('COMMIT');
+				transactionOpen = false;
+
+				await expect(claimPromise).resolves.toMatchObject([{ id: recordId, lookupAttempts: 1 }]);
+				const activeAfterClaim = await pool.query<{ active: boolean }>(
+					'SELECT lookup_lease_expires_at > clock_timestamp() AS active FROM job_billing_records WHERE id = $1',
+					[recordId]
+				);
+				expect(activeAfterClaim.rows[0]?.active).toBe(true);
+
+				await guard.query('BEGIN');
+				transactionOpen = true;
+				await guard.query('SELECT id FROM job_billing_records WHERE id = $1 FOR UPDATE', [recordId]);
+				const completePromise = liveRepository.completeBilling({
+					consumeQuota: 120,
+					leaseId: billingLease,
+					model,
+					recordId,
+					refundQuota: 20,
+					status: 'found'
+				});
+				const deferPromise = liveRepository.deferBilling({
+					leaseId: billingLease,
+					nextLookupDelayMs: 60_000,
+					recordId
+				});
+				const notFoundPromise = liveRepository.completeBilling({
+					leaseId: billingLease,
+					nextLookupDelayMs: 60_000,
+					recordId,
+					status: 'not_found'
+				});
+				pending.push(completePromise, deferPromise, notFoundPromise);
+
+				let expired = false;
+				for (let observation = 0; observation < 100; observation += 1) {
+					const state = await pool.query<{ expired: boolean }>(
+						'SELECT lookup_lease_expires_at <= clock_timestamp() AS expired FROM job_billing_records WHERE id = $1',
+						[recordId]
+					);
+					expired = state.rows[0]?.expired === true;
+					if (expired) break;
+					await new Promise((resolve) => setTimeout(resolve, 25));
+				}
+				expect(expired).toBe(true);
+				await guard.query('COMMIT');
+				transactionOpen = false;
+
+				await expect(completePromise).resolves.toBe(false);
+				await expect(deferPromise).resolves.toBe(false);
+				await expect(notFoundPromise).resolves.toBe(false);
+				const unchanged = await pool.query<{
+					expired: boolean;
+					lookup_lease_id: string;
+					status: string;
+				}>(
+					`SELECT status, lookup_lease_id,
+					        lookup_lease_expires_at <= clock_timestamp() AS expired
+					 FROM job_billing_records
+					 WHERE id = $1`,
+					[recordId]
+				);
+				expect(unchanged.rows[0]).toEqual({ expired: true, lookup_lease_id: billingLease, status: 'pending' });
+			} finally {
+				if (transactionOpen) await guard.query('ROLLBACK');
+				guard.release();
+				await Promise.allSettled(pending);
+			}
+		},
+		20_000
+	);
 
 	it('leases late billing work and applies a found consume/refund summary with lease fencing', async () => {
 		const userId = await createUser();

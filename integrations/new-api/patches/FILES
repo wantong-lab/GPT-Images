@@ -1,4 +1,5 @@
 common/constants.go
+controller/image_billing_postgres_test.go
 controller/image_integration.go
 controller/image_integration_test.go
 controller/image_worker_relay_test.go
@@ -16,6 +17,7 @@ model/ability.go
 model/image_integration.go
 model/main.go
 model/option.go
+model/subscription.go
 relay/channel/api_request.go
 relay/channel/image_worker_request_test.go
 relay/common/billing.go
@@ -26,6 +28,7 @@ router/image_integration_test.go
 router/relay-router.go
 service/billing_session.go
 service/billing_session_image_test.go
+service/funding_source.go
 service/http.go
 service/image_worker_header_test.go
 service/text_quota.go

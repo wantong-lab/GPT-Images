@@ -55,7 +55,7 @@ export async function reconcileQueuedImageJobs(
 
 		const last = rows.at(-1);
 		if (!last || rows.length < limit) break;
-		if (cursor && last.id === cursor.id && last.createdAt.getTime() === cursor.createdAt.getTime()) {
+		if (cursor && last.id === cursor.id && last.createdAtCursor === cursor.createdAtCursor) {
 			throw new Error('Queued job pagination did not advance');
 		}
 		cursor = last;

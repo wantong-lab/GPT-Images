@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import {
 	ExecutionRepository,
 	ExecutionRepositoryError,
-	MAX_EXECUTION_ATTEMPTS
+	MAX_EXECUTION_ATTEMPTS,
+	MAX_RETENTION_DAYS
 } from '$lib/server/jobs/execution-repository';
 
 const jobId = '11111111-1111-4111-8111-111111111111';
@@ -51,7 +52,7 @@ function queuedJobRow() {
 }
 
 describe('ExecutionRepository', () => {
-	it('takes the global claim lock before the user lock and conditionally claims one queued job', async () => {
+	it('takes claim locks before reading the database clock and starts a full lease from that time', async () => {
 		const database = fakeDatabase((sql, values) => {
 			if (sql === 'BEGIN' || sql === 'COMMIT') return {};
 			if (sql.includes('SELECT user_id FROM image_jobs')) return { rows: [{ user_id: userId }] };
@@ -73,13 +74,16 @@ describe('ExecutionRepository', () => {
 			if (sql.includes("count(*) FILTER (WHERE user_id")) {
 				return { rows: [{ global_count: '0', user_count: '0' }] };
 			}
+			if (sql === 'SELECT clock_timestamp() AS current_time') {
+				return { rows: [{ current_time: now }] };
+			}
 			if (sql.startsWith('UPDATE image_jobs') && sql.includes("status = 'processing'")) {
 				return { rowCount: 1, rows: [{ lease_expires_at: new Date(now.getTime() + 120_000) }] };
 			}
 			if (sql.includes('FROM job_input_files')) return { rows: [] };
 			throw new Error(`Unexpected SQL: ${sql}`);
 		});
-		const repository = new ExecutionRepository(database.pool as never, { now: () => now });
+		const repository = new ExecutionRepository(database.pool as never);
 
 		await expect(repository.claim({ jobId, leaseDurationMs: 120_000, leaseId })).resolves.toMatchObject({
 			job: {
@@ -98,10 +102,97 @@ describe('ExecutionRepository', () => {
 		const globalLock = calls.findIndex(([, values]) => values?.includes('image-job-global-claim'));
 		const userLock = calls.findIndex(([, values]) => values?.includes('image-job-user:'));
 		const rowLock = sql.findIndex((statement) => statement.includes('FOR UPDATE OF j'));
+		const databaseClock = sql.findIndex(
+			(statement) => statement === 'SELECT clock_timestamp() AS current_time'
+		);
+		const processingUpdate = sql.findIndex(
+			(statement) => statement.startsWith('UPDATE image_jobs') && statement.includes("status = 'processing'")
+		);
 		expect(globalLock).toBeGreaterThan(-1);
 		expect(globalLock).toBeLessThan(userLock);
 		expect(userLock).toBeLessThan(rowLock);
+		expect(rowLock).toBeLessThan(databaseClock);
+		expect(databaseClock).toBeLessThan(processingUpdate);
 		expect(database.release).toHaveBeenCalledWith(false);
+	});
+
+	it('starts a billing lease from the database clock after locking eligible records', async () => {
+		const recordId = '55555555-5555-4555-8555-555555555555';
+		const requestId = 'img_77777777-7777-4777-8777-777777777777';
+		const database = fakeDatabase((sql, values) => {
+			if (sql === 'BEGIN' || sql === 'COMMIT') return {};
+			if (sql.includes('FROM job_billing_records b') && sql.includes('FOR UPDATE OF b SKIP LOCKED')) {
+				expect(values?.[0]).toBeNull();
+				return {
+					rows: [
+						{
+							id: recordId,
+							job_id: jobId,
+							lookup_attempts: 0,
+							model: 'gpt-image-1',
+							new_api_user_id: '42',
+							request_id: requestId,
+							token_id: '7'
+						}
+					]
+				};
+			}
+			if (sql === 'SELECT clock_timestamp() AS current_time') {
+				return { rows: [{ current_time: now }] };
+			}
+			if (sql.startsWith('UPDATE job_billing_records') && sql.includes('lookup_attempts = lookup_attempts + 1')) {
+				expect(values?.[2]).toEqual(new Date(now.getTime() + 60_000));
+				return { rowCount: 1 };
+			}
+			throw new Error(`Unexpected SQL: ${sql}`);
+		});
+		const repository = new ExecutionRepository(database.pool as never);
+
+		await expect(repository.claimBilling({ leaseDurationMs: 60_000, leaseId, limit: 10 })).resolves.toEqual([
+			{
+				id: recordId,
+				jobId,
+				lookupAttempts: 1,
+				model: 'gpt-image-1',
+				newApiUserId: 42,
+				requestId,
+				tokenId: 7
+			}
+		]);
+
+		const sql = database.query.mock.calls.map(([statement]) => statement.replace(/\s+/g, ' ').trim());
+		const candidateLock = sql.findIndex((statement) => statement.includes('FOR UPDATE OF b SKIP LOCKED'));
+		const databaseClock = sql.findIndex(
+			(statement) => statement === 'SELECT clock_timestamp() AS current_time'
+		);
+		const leaseUpdate = sql.findIndex(
+			(statement) =>
+				statement.startsWith('UPDATE job_billing_records') &&
+				statement.includes('lookup_attempts = lookup_attempts + 1')
+		);
+		expect(candidateLock).toBeGreaterThan(-1);
+		expect(candidateLock).toBeLessThan(databaseClock);
+		expect(databaseClock).toBeLessThan(leaseUpdate);
+	});
+
+	it('uses the PostgreSQL statement clock for production recovery candidate scans', async () => {
+		const query = vi.fn(async (sql: string, values?: unknown[]) => {
+			expect(sql.replace(/\s+/g, ' ')).toContain(
+				'lease_expires_at <= COALESCE($1::timestamptz, statement_timestamp())'
+			);
+			expect(values?.[0]).toBeNull();
+			return { rowCount: 0, rows: [] };
+		});
+		const repository = new ExecutionRepository({ query } as never);
+
+		await expect(repository.recoverExpired({ limit: 10 })).resolves.toEqual({
+			examined: 0,
+			failed: 0,
+			nextCursor: null,
+			recovered: 0,
+			skipped: 0
+		});
+		expect(query).toHaveBeenCalledOnce();
 	});
 
 	it('leaves a queued job untouched when generation is paused', async () => {
@@ -205,6 +296,61 @@ describe('ExecutionRepository', () => {
 
 	it('exposes the fixed domain attempt ceiling independently of BullMQ attempts', () => {
 		expect(MAX_EXECUTION_ATTEMPTS).toBe(3);
+		expect(MAX_RETENTION_DAYS).toBe(36_500);
+	});
+
+	it('rejects retention beyond the application ceiling before terminal settlement writes', async () => {
+		let attemptedSettlementWrite = false;
+		const database = fakeDatabase((sql) => {
+			if (sql === 'BEGIN' || sql === 'ROLLBACK') return {};
+			if (sql.includes('SELECT user_id FROM image_jobs')) return { rows: [{ user_id: userId }] };
+			if (sql.includes('pg_advisory_xact_lock')) return {};
+			if (sql.includes('FROM image_jobs j') && sql.includes('FOR UPDATE OF j')) {
+				return {
+					rows: [
+						{
+							...queuedJobRow(),
+							lease_expires_at: new Date(now.getTime() + 120_000),
+							status: 'processing',
+							worker_lease_id: leaseId
+						}
+					]
+				};
+			}
+			if (sql.includes("FROM job_attempts WHERE job_id") && sql.includes("status = 'started'")) {
+				return { rows: [] };
+			}
+			if (sql.includes('FROM storage_accounts')) {
+				return { rows: [{ reserved_bytes: '100', result_bytes: '0', temporary_bytes: '0' }] };
+			}
+			if (sql.includes('FROM user_storage_quotas')) {
+				return { rows: [{ mode: 'unlimited', quota_bytes: null }] };
+			}
+			if (sql.includes('FROM app_settings')) {
+				return {
+					rows: [
+						{ key: 'default_quota_bytes', value: 5 * 1024 * 1024 * 1024 },
+						{ key: 'retention_days', value: MAX_RETENTION_DAYS + 1 }
+					]
+				};
+			}
+			if (sql.startsWith('UPDATE') || sql.startsWith('INSERT')) attemptedSettlementWrite = true;
+			throw new Error(`Unexpected SQL: ${sql}`);
+		});
+		const repository = new ExecutionRepository(database.pool as never, { now: () => now });
+
+		await expect(
+			repository.settle({
+				attempt: null,
+				errorCode: 'SAFE_FAILURE',
+				errorMessage: 'safe',
+				images: [],
+				jobId,
+				leaseId,
+				status: 'failed'
+			})
+		).rejects.toMatchObject({ code: 'INVARIANT_VIOLATION' });
+		expect(attemptedSettlementWrite).toBe(false);
 	});
 
 	it('rejects a null billing model when a completed request has a non-zero amount', async () => {

@@ -19,7 +19,10 @@ const FAILURE_BASE_DELAY_MS = 15_000;
 const FAILURE_MAX_DELAY_MS = 60 * 60 * 1_000;
 const MAX_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 
-type CleanupStorage = Pick<FileStorage, 'delete' | 'deleteTemporary' | 'listObjects'>;
+type CleanupStorage = Pick<
+	FileStorage,
+	'delete' | 'deleteEmptyDirectory' | 'deleteTemporary' | 'listObjects'
+>;
 type CleanupRepositoryContract = Pick<
 	CleanupRepository,
 		| 'abandonMaintenanceCursor'
@@ -57,6 +60,7 @@ export interface CleanupCycleResult extends DueCleanupResult {
 	claimed: number;
 	completed: number;
 	deferred: number;
+	emptyDirectoriesDeleted: number;
 	orphansDeleted: number;
 	orphansExamined: number;
 	retryLeasesPruned: number;
@@ -93,6 +97,7 @@ function emptyCycle(): CleanupCycleResult {
 		claimed: 0,
 		completed: 0,
 		deferred: 0,
+		emptyDirectoriesDeleted: 0,
 		inputs: 0,
 		orphansDeleted: 0,
 		orphansExamined: 0,
@@ -229,6 +234,7 @@ export class ImageCleanupCoordinator {
 		result.orphansDeleted = orphanResult.deleted;
 		result.orphansExamined = orphanResult.examined;
 		result.temporaryDeleted = orphanResult.temporaryDeleted;
+		result.emptyDirectoriesDeleted = orphanResult.emptyDirectoriesDeleted;
 		const accountResult = await this.#reconcileStorageAccounts();
 		result.accountDiscrepancies = accountResult.discrepancies;
 		result.accountReconcileFailures = accountResult.failures;
@@ -283,7 +289,12 @@ export class ImageCleanupCoordinator {
 		}
 	}
 
-	async #cleanupOrphans(): Promise<{ deleted: number; examined: number; temporaryDeleted: number }> {
+	async #cleanupOrphans(): Promise<{
+		deleted: number;
+		emptyDirectoriesDeleted: number;
+		examined: number;
+		temporaryDeleted: number;
+	}> {
 		const result = await this.#withMaintenanceCursor('orphan', async (cursor) => {
 			const page = await this.#storage.listObjects({
 				after: cursor ?? undefined,
@@ -295,6 +306,7 @@ export class ImageCleanupCoordinator {
 				candidates.map((object) => object.key)
 			);
 			let deleted = 0;
+			let emptyDirectoriesDeleted = 0;
 			let temporaryDeleted = 0;
 			for (const candidate of candidates) {
 				if (referenced.has(candidate.key)) continue;
@@ -320,16 +332,36 @@ export class ImageCleanupCoordinator {
 					);
 				}
 			}
+			for (const directory of page.emptyDirectories) {
+				if (directory.mtimeMs > cutoff) continue;
+				try {
+					if (await this.#storage.deleteEmptyDirectory(directory.relativePath)) {
+						emptyDirectoriesDeleted += 1;
+					}
+				} catch {
+					this.#logger.warn(
+						{ component: 'image-cleanup', event: 'cleanup.empty_directory_delete_failed' },
+						'Empty image directory cleanup was deferred'
+					);
+				}
+			}
 			return {
 				nextCursor: page.nextAfter,
 				value: {
 					deleted,
-					examined: page.objects.length + page.temporaryObjects.length,
+					emptyDirectoriesDeleted,
+					examined:
+						page.objects.length + page.temporaryObjects.length + page.emptyDirectories.length,
 					temporaryDeleted
 				}
 			};
 		});
-		return result ?? { deleted: 0, examined: 0, temporaryDeleted: 0 };
+		return result ?? {
+			deleted: 0,
+			emptyDirectoriesDeleted: 0,
+			examined: 0,
+			temporaryDeleted: 0
+		};
 	}
 
 	async #reconcileStorageAccounts(): Promise<{

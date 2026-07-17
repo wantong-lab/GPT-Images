@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { access, chmod, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdtemp, mkdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -143,7 +143,10 @@ describe('history cleanup PostgreSQL and file storage integration', () => {
 	}
 
 	function coordinator(
-		cleanupStorage: Pick<FileStorage, 'delete' | 'deleteTemporary' | 'listObjects'> = storage,
+		cleanupStorage: Pick<
+			FileStorage,
+			'delete' | 'deleteEmptyDirectory' | 'deleteTemporary' | 'listObjects'
+		> = storage,
 		logger: CleanupLogger = { warn: () => undefined }
 	): ImageCleanupCoordinator {
 		return new ImageCleanupCoordinator({
@@ -346,11 +349,15 @@ describe('history cleanup PostgreSQL and file storage integration', () => {
 			userId
 		});
 		let failPhysicalDelete = true;
-		const retryingStorage: Pick<FileStorage, 'delete' | 'deleteTemporary' | 'listObjects'> = {
+		const retryingStorage: Pick<
+			FileStorage,
+			'delete' | 'deleteEmptyDirectory' | 'deleteTemporary' | 'listObjects'
+		> = {
 			delete: async (key) => {
 				if (failPhysicalDelete) throw new Error('simulated storage failure');
 				await storage.delete(key);
 			},
+			deleteEmptyDirectory: (relativePath) => storage.deleteEmptyDirectory(relativePath),
 			deleteTemporary: (relativePath) => storage.deleteTemporary(relativePath),
 			listObjects: (options) => storage.listObjects(options)
 		};
@@ -522,5 +529,22 @@ describe('history cleanup PostgreSQL and file storage integration', () => {
 			code: 'ENOENT'
 		});
 		await access(absoluteStoragePath(temporaryFresh));
+	});
+
+	it('removes pre-existing empty canonical directories only after the orphan grace period', async () => {
+		const userId = randomUUID();
+		const jobId = randomUUID();
+		const jobDirectory = `users/${userId}/${jobId}`;
+		const userDirectory = `users/${userId}`;
+		await mkdir(absoluteStoragePath(jobDirectory), { mode: 0o700, recursive: true });
+		const old = new Date(baseNow.getTime() - ORPHAN_MINIMUM_AGE_MS - 1);
+		await utimes(absoluteStoragePath(jobDirectory), old, old);
+
+		await expect(coordinator().runOnce()).resolves.toMatchObject({
+			emptyDirectoriesDeleted: 1,
+			orphansExamined: 1
+		});
+		await expect(access(absoluteStoragePath(jobDirectory))).rejects.toMatchObject({ code: 'ENOENT' });
+		await expect(access(absoluteStoragePath(userDirectory))).rejects.toMatchObject({ code: 'ENOENT' });
 	});
 });

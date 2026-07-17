@@ -14,7 +14,7 @@ test -z "$(git -C "$upstream" status --porcelain)"
 
 while IFS= read -r file; do
 	case "$file" in
-		common/constants.go|relay/channel/api_request.go|relay/channel/image_worker_request_test.go|relay/common/billing.go|relay/image_handler.go|relay/image_worker_relay_test.go|service/billing_session.go|service/billing_session_image_test.go|service/http.go|service/image_worker_header_test.go|service/text_quota.go|service/violation_fee.go) ;;
+		common/constants.go|relay/channel/api_request.go|relay/channel/image_worker_request_test.go|relay/common/billing.go|relay/image_handler.go|relay/image_worker_relay_test.go|service/billing_session.go|service/billing_session_image_test.go|service/funding_source.go|service/http.go|service/image_worker_header_test.go|service/text_quota.go|service/violation_fee.go) ;;
 		controller/*|middleware/*|model/*|router/*|types/*|web/default/*|web/classic/*) ;;
 		*) printf '%s\n' "invalid overlay path: $file" >&2; exit 1 ;;
 	esac

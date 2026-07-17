@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, link, readdir, rm, lstat, realpath, unlink } from 'node:fs/promises';
+import { mkdir, open, link, readdir, rm, rmdir, lstat, realpath, unlink } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import path from 'node:path';
 import { syncDirectory } from './durability';
@@ -54,7 +54,13 @@ export interface StorageTemporaryObject {
 	readonly sizeBytes: number;
 }
 
+export interface StorageEmptyDirectory {
+	readonly relativePath: string;
+	readonly mtimeMs: number;
+}
+
 export interface StorageObjectPage {
+	readonly emptyDirectories: readonly StorageEmptyDirectory[];
 	readonly nextAfter: string | null;
 	readonly objects: readonly StorageStat[];
 	readonly temporaryObjects: readonly StorageTemporaryObject[];
@@ -64,6 +70,8 @@ const locks = new Map<string, Promise<void>>();
 export const MAX_STORED_FILE_BYTES = MAX_OUTPUT_IMAGE_BYTES;
 const TEMPORARY_FILE_NAME_PATTERN = /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpe?g|webp)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
 const TEMPORARY_STORAGE_KEY_PATTERN = /^users\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpe?g|webp)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
+const STORAGE_USER_DIRECTORY_PATTERN = /^users\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const STORAGE_JOB_DIRECTORY_PATTERN = /^users\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function validateTemporaryStorageKey(value: string): string {
 	if (
@@ -78,11 +86,28 @@ function validateTemporaryStorageKey(value: string): string {
 	return value;
 }
 
+function validateStorageDirectory(value: string): string {
+	if (
+		typeof value !== 'string' ||
+		value.includes('\\') ||
+		path.posix.isAbsolute(value) ||
+		path.win32.isAbsolute(value) ||
+		(!STORAGE_USER_DIRECTORY_PATTERN.test(value) && !STORAGE_JOB_DIRECTORY_PATTERN.test(value))
+	) {
+		throw new StorageError('STORAGE_INVALID_KEY', 'Invalid storage directory.');
+	}
+	return value;
+}
+
 function validateListingCursor(value: string): string {
 	try {
 		return validateStorageKey(value);
 	} catch {
-		return validateTemporaryStorageKey(value);
+		try {
+			return validateTemporaryStorageKey(value);
+		} catch {
+			return validateStorageDirectory(value);
+		}
 	}
 }
 
@@ -114,6 +139,14 @@ function isMissing(error: unknown): boolean {
 
 function isExists(error: unknown): boolean {
 	return error instanceof Error && 'code' in error && error.code === 'EEXIST';
+}
+
+function isNotEmpty(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		'code' in error &&
+		(error.code === 'ENOTEMPTY' || error.code === 'EEXIST')
+	);
 }
 
 function isPermission(error: unknown): boolean {
@@ -280,6 +313,16 @@ export class FileStorage {
 		}
 	}
 
+	private async pruneEmptyParents(key: string): Promise<void> {
+		const parts = key.split('/');
+		if (parts.length !== 4) return;
+		try {
+			await this.deleteEmptyDirectory(parts.slice(0, 3).join('/'));
+		} catch {
+			// Orphan maintenance retries old empty directories and emits a static warning.
+		}
+	}
+
 	private async fsyncFile(handle: Awaited<ReturnType<typeof open>>): Promise<void> {
 		try {
 			await handle.sync();
@@ -386,6 +429,7 @@ export class FileStorage {
 						// Preserve the original storage error.
 					}
 				}
+				await this.pruneEmptyParents(key);
 				if (error instanceof StorageError) throw error;
 				throw new StorageError('STORAGE_IO_ERROR', 'Storage write failed.', error as Error);
 			}
@@ -486,15 +530,17 @@ export class FileStorage {
 			userEntries = await readdir(usersRoot, { withFileTypes: true });
 		} catch (error) {
 			if (isMissing(error)) {
-				return { nextAfter: null, objects: [], temporaryObjects: [] };
+				return { emptyDirectories: [], nextAfter: null, objects: [], temporaryObjects: [] };
 			}
 			throw new StorageError('STORAGE_IO_ERROR', 'Storage objects could not be listed.', error as Error);
 		}
 
 		const objects: StorageStat[] = [];
 		const temporaryObjects: StorageTemporaryObject[] = [];
+		const emptyDirectories: StorageEmptyDirectory[] = [];
 		let hasMore = false;
 		let lastCandidate: string | null = null;
+		const listedCount = (): number => objects.length + temporaryObjects.length + emptyDirectories.length;
 		scan: for (const userEntry of userEntries.sort(compareNames)) {
 			if (afterUser !== undefined && userEntry.name < afterUser) continue;
 			if (userEntry.isSymbolicLink()) {
@@ -508,6 +554,35 @@ export class FileStorage {
 			} catch (error) {
 				if (isMissing(error)) continue;
 				throw new StorageError('STORAGE_IO_ERROR', 'Storage objects could not be listed.', error as Error);
+			}
+			if (jobEntries.length === 0) {
+				const candidate = `users/${userEntry.name}`;
+				try {
+					validateStorageDirectory(candidate);
+				} catch {
+					continue;
+				}
+				if (after !== undefined && candidate <= after) continue;
+				if (listedCount() >= limit) {
+					hasMore = true;
+					break scan;
+				}
+				try {
+					const info = await lstat(userDirectory);
+					if (info.isSymbolicLink()) {
+						throw new StorageError('STORAGE_SYMLINK', 'Storage tree contains a symbolic link.');
+					}
+					if (info.isDirectory()) {
+						emptyDirectories.push({ mtimeMs: info.mtimeMs, relativePath: candidate });
+						lastCandidate = candidate;
+					}
+				} catch (error) {
+					if (error instanceof StorageError) throw error;
+					if (!isMissing(error)) {
+						throw new StorageError('STORAGE_IO_ERROR', 'Storage object could not be inspected.', error as Error);
+					}
+				}
+				continue;
 			}
 			for (const jobEntry of jobEntries.sort(compareNames)) {
 				if (
@@ -529,6 +604,39 @@ export class FileStorage {
 				} catch (error) {
 					if (isMissing(error)) continue;
 					throw new StorageError('STORAGE_IO_ERROR', 'Storage objects could not be listed.', error as Error);
+				}
+				if (fileEntries.length === 0) {
+					const candidate = `users/${userEntry.name}/${jobEntry.name}`;
+					try {
+						validateStorageDirectory(candidate);
+					} catch {
+						continue;
+					}
+					if (after !== undefined && candidate <= after) continue;
+					if (listedCount() >= limit) {
+						hasMore = true;
+						break scan;
+					}
+					try {
+						const info = await lstat(jobDirectory);
+						if (info.isSymbolicLink()) {
+							throw new StorageError('STORAGE_SYMLINK', 'Storage tree contains a symbolic link.');
+						}
+						if (info.isDirectory()) {
+							emptyDirectories.push({ mtimeMs: info.mtimeMs, relativePath: candidate });
+							lastCandidate = candidate;
+						}
+					} catch (error) {
+						if (error instanceof StorageError) throw error;
+						if (!isMissing(error)) {
+							throw new StorageError(
+								'STORAGE_IO_ERROR',
+								'Storage object could not be inspected.',
+								error as Error
+							);
+						}
+					}
+					continue;
 				}
 				for (const fileEntry of fileEntries.sort(compareNames)) {
 					if (
@@ -561,7 +669,7 @@ export class FileStorage {
 						}
 					}
 					if (!key || (after !== undefined && key <= after)) continue;
-					if (objects.length + temporaryObjects.length >= limit) {
+					if (listedCount() >= limit) {
 						hasMore = true;
 						break scan;
 					}
@@ -600,6 +708,7 @@ export class FileStorage {
 			}
 		}
 		return {
+			emptyDirectories,
 			nextAfter: hasMore ? lastCandidate : null,
 			objects,
 			temporaryObjects
@@ -616,6 +725,7 @@ export class FileStorage {
 			throw new StorageError('STORAGE_PATH_ESCAPE', 'Temporary object escapes its root.');
 		}
 		const parent = path.dirname(filePath);
+		let unlinked = false;
 		try {
 			const segments = path.relative(root, parent).split(path.sep).filter(Boolean);
 			let current = root;
@@ -638,26 +748,79 @@ export class FileStorage {
 			if (info.isSymbolicLink()) throw new StorageError('STORAGE_SYMLINK', 'Temporary object is a symbolic link.');
 			if (!info.isFile()) throw new StorageError('STORAGE_NOT_REGULAR_FILE', 'Temporary object is not a file.');
 			await unlink(filePath);
+			unlinked = true;
 			await syncDirectory(parent);
 		} catch (error) {
 			if (error instanceof StorageError) throw error;
 			if (isMissing(error)) return;
 			throw new StorageError('STORAGE_IO_ERROR', 'Temporary object could not be deleted.', error as Error);
+		} finally {
+			if (unlinked) await this.pruneEmptyParents(relativePath);
 		}
+	}
+
+	/** Remove only an empty canonical user or job directory returned by listObjects(). */
+	async deleteEmptyDirectory(relativePath: string): Promise<boolean> {
+		const validated = validateStorageDirectory(relativePath);
+		const root = await this.getRootRealPath();
+		const directory = path.resolve(root, ...validated.split('/'));
+		const relative = path.relative(root, directory);
+		if (relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+			throw new StorageError('STORAGE_PATH_ESCAPE', 'Storage directory escapes its root.');
+		}
+		const parent = path.dirname(directory);
+		try {
+			const segments = path.relative(root, directory).split(path.sep).filter(Boolean);
+			let current = root;
+			for (const segment of segments) {
+				current = path.join(current, segment);
+				const info = await lstat(current);
+				if (info.isSymbolicLink()) {
+					throw new StorageError('STORAGE_SYMLINK', 'Storage directory path contains a symbolic link.');
+				}
+				if (!info.isDirectory()) {
+					throw new StorageError('STORAGE_NOT_REGULAR_FILE', 'Storage directory path is not a directory.');
+				}
+			}
+			const directoryReal = await realpath(directory);
+			const realRelative = path.relative(root, directoryReal);
+			if (realRelative.startsWith(`..${path.sep}`) || path.isAbsolute(realRelative)) {
+				throw new StorageError('STORAGE_PATH_ESCAPE', 'Storage directory escapes its root.');
+			}
+			await rmdir(directory);
+			await syncDirectory(parent);
+		} catch (error) {
+			if (error instanceof StorageError) throw error;
+			if (isMissing(error) || isNotEmpty(error)) return false;
+			throw new StorageError('STORAGE_IO_ERROR', 'Empty storage directory could not be deleted.', error as Error);
+		}
+
+		if (STORAGE_JOB_DIRECTORY_PATTERN.test(validated)) {
+			try {
+				await this.deleteEmptyDirectory(validated.split('/').slice(0, 2).join('/'));
+			} catch {
+				// Maintenance will rediscover an old empty user directory.
+			}
+		}
+		return true;
 	}
 
 	async delete(key: string): Promise<void> {
 		const target = await this.resolveKey(key);
+		let unlinked = false;
 		try {
 			const info = await lstat(target.filePath);
 			if (info.isSymbolicLink()) throw new StorageError('STORAGE_SYMLINK', 'Storage object is a symbolic link.');
 			if (!info.isFile()) throw new StorageError('STORAGE_NOT_REGULAR_FILE', 'Storage object is not a regular file.');
 			await unlink(target.filePath);
+			unlinked = true;
 			await syncDirectory(target.parent);
 		} catch (error) {
 			if (error instanceof StorageError) throw error;
 			if (isMissing(error)) return;
 			throw new StorageError('STORAGE_IO_ERROR', 'Storage object could not be deleted.', error as Error);
+		} finally {
+			if (unlinked) await this.pruneEmptyParents(target.key);
 		}
 	}
 

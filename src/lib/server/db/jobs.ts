@@ -4,7 +4,7 @@ export const DEFAULT_QUEUED_JOB_SCAN_LIMIT = 100;
 export const MAX_QUEUED_JOB_SCAN_LIMIT = 1_000;
 
 export interface QueuedImageJobCursor {
-	createdAt: Date;
+	createdAtCursor: string;
 	id: string;
 }
 
@@ -23,16 +23,28 @@ export async function listQueuedImageJobs(
 	limit = DEFAULT_QUEUED_JOB_SCAN_LIMIT,
 	after?: QueuedImageJobCursor
 ): Promise<QueuedImageJobRow[]> {
-	const result = await database.query<{ id: string; created_at: Date }>(
-		`SELECT id, created_at
+	const result = await database.query<{ created_cursor: unknown; id: string }>(
+		`SELECT id,
+		        to_char(
+		          created_at AT TIME ZONE 'UTC',
+		          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+		        ) AS created_cursor
 		 FROM image_jobs
 		 WHERE status = 'queued'
 		   AND ($2::timestamptz IS NULL OR (created_at, id) > ($2::timestamptz, $3::uuid))
 		 ORDER BY created_at ASC, id ASC
 		 LIMIT $1`,
-		[validateLimit(limit), after?.createdAt ?? null, after?.id ?? null]
+		[validateLimit(limit), after?.createdAtCursor ?? null, after?.id ?? null]
 	);
-	return result.rows.map((row) => ({ id: row.id, createdAt: row.created_at }));
+	return result.rows.map((row) => {
+		if (
+			typeof row.created_cursor !== 'string' ||
+			!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(row.created_cursor)
+		) {
+			throw new Error('PostgreSQL returned an invalid queued job cursor');
+		}
+		return { createdAtCursor: row.created_cursor, id: row.id };
+	});
 }
 
 export async function listQueuedImageJobIds(

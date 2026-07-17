@@ -8,7 +8,10 @@ const secondId = '22222222-2222-4222-8222-222222222222';
 function database(ids: string[]) {
 	return {
 		query: vi.fn().mockResolvedValue({
-			rows: ids.map((id, index) => ({ id, created_at: new Date(1_000 + index) }))
+			rows: ids.map((id, index) => ({
+				created_cursor: `2026-01-01T00:00:${String(index).padStart(2, '0')}.000000Z`,
+				id
+			}))
 		})
 	};
 }
@@ -64,12 +67,12 @@ describe('queued job reconciliation', () => {
 	});
 
 	it('paginates past an existing first batch to recover later missing jobs', async () => {
-		const firstCreatedAt = new Date('2026-01-01T00:00:00Z');
-		const secondCreatedAt = new Date('2026-01-01T00:00:01Z');
+		const firstCreatedAt = '2026-01-01T00:00:00.000001Z';
+		const secondCreatedAt = '2026-01-01T00:00:00.000002Z';
 		const query = vi
 			.fn()
-			.mockResolvedValueOnce({ rows: [{ id: firstId, created_at: firstCreatedAt }] })
-			.mockResolvedValueOnce({ rows: [{ id: secondId, created_at: secondCreatedAt }] })
+			.mockResolvedValueOnce({ rows: [{ created_cursor: firstCreatedAt, id: firstId }] })
+			.mockResolvedValueOnce({ rows: [{ created_cursor: secondCreatedAt, id: secondId }] })
 			.mockResolvedValueOnce({ rows: [] });
 		const add = vi.fn().mockResolvedValue({ id: secondId });
 		const queue = {

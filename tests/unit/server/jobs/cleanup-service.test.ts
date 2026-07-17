@@ -62,8 +62,10 @@ function fixture() {
 		delete: vi.fn(async () => {
 			calls.push('storage.delete');
 		}),
+		deleteEmptyDirectory: vi.fn<FileStorage['deleteEmptyDirectory']>(async () => true),
 		deleteTemporary: vi.fn<FileStorage['deleteTemporary']>(async () => undefined),
 		listObjects: vi.fn<FileStorage['listObjects']>(async () => ({
+			emptyDirectories: [],
 			nextAfter: null,
 			objects: [],
 			temporaryObjects: []
@@ -313,6 +315,7 @@ describe('ImageCleanupCoordinator', () => {
 		const orphanKey = `users/${userId}/${jobId}/${orphanId}.png`;
 		const freshKey = `users/${userId}/${jobId}/${freshId}.png`;
 		current.storage.listObjects.mockResolvedValueOnce({
+			emptyDirectories: [],
 			nextAfter: null,
 			objects: [
 				{ key: referencedKey, mtimeMs: now.getTime() - ORPHAN_MINIMUM_AGE_MS, sizeBytes: 1 },
@@ -345,6 +348,7 @@ describe('ImageCleanupCoordinator', () => {
 			stream: input.stream
 		}));
 		current.storage.listObjects.mockResolvedValueOnce({
+			emptyDirectories: [],
 			nextAfter: orphanNext,
 			objects: [],
 			temporaryObjects: []
@@ -378,6 +382,7 @@ describe('ImageCleanupCoordinator', () => {
 		current.repository.claim.mockResolvedValueOnce([]);
 		const orphanNext = `${key}.next`;
 		current.storage.listObjects.mockResolvedValueOnce({
+			emptyDirectories: [],
 			nextAfter: orphanNext,
 			objects: [
 				{ key, mtimeMs: now.getTime() - ORPHAN_MINIMUM_AGE_MS - 1, sizeBytes: 1 }
@@ -412,6 +417,7 @@ describe('ImageCleanupCoordinator', () => {
 		current.repository.claim.mockResolvedValueOnce([]);
 		const temporaryPath = `users/${userId}/${jobId}/.${imageId}.png.${leaseId}.tmp`;
 		current.storage.listObjects.mockResolvedValueOnce({
+			emptyDirectories: [],
 			nextAfter: null,
 			objects: [],
 			temporaryObjects: [
@@ -428,6 +434,45 @@ describe('ImageCleanupCoordinator', () => {
 			temporaryDeleted: 1
 		});
 		expect(current.storage.deleteTemporary).toHaveBeenCalledWith(temporaryPath);
+	});
+
+	it('removes old empty directories and exposes a retryable failure without touching fresh ones', async () => {
+		const current = fixture();
+		current.repository.claim.mockResolvedValueOnce([]);
+		const oldRemoved = `users/${userId}/${jobId}`;
+		const oldRaced = `users/${userId}/55555555-5555-4555-8555-555555555555`;
+		const oldFailed = `users/${userId}/66666666-6666-4666-8666-666666666666`;
+		const fresh = `users/${userId}/77777777-7777-4777-8777-777777777777`;
+		current.storage.listObjects.mockResolvedValueOnce({
+			emptyDirectories: [
+				{ mtimeMs: now.getTime() - ORPHAN_MINIMUM_AGE_MS, relativePath: oldRemoved },
+				{ mtimeMs: now.getTime() - ORPHAN_MINIMUM_AGE_MS - 1, relativePath: oldRaced },
+				{ mtimeMs: now.getTime() - ORPHAN_MINIMUM_AGE_MS - 1, relativePath: oldFailed },
+				{ mtimeMs: now.getTime() - 1, relativePath: fresh }
+			],
+			nextAfter: null,
+			objects: [],
+			temporaryObjects: []
+		});
+		current.storage.deleteEmptyDirectory
+			.mockResolvedValueOnce(true)
+			.mockResolvedValueOnce(false)
+			.mockRejectedValueOnce(new Error('directory path canary'));
+
+		await expect(current.service.runOnce()).resolves.toMatchObject({
+			emptyDirectoriesDeleted: 1,
+			orphansExamined: 4
+		});
+		expect(current.storage.deleteEmptyDirectory.mock.calls).toEqual([
+			[oldRemoved],
+			[oldRaced],
+			[oldFailed]
+		]);
+		expect(current.warn).toHaveBeenCalledWith(
+			expect.objectContaining({ event: 'cleanup.empty_directory_delete_failed' }),
+			'Empty image directory cleanup was deferred'
+		);
+		expect(JSON.stringify(current.warn.mock.calls)).not.toContain('directory path canary');
 	});
 
 	it('reports storage accounts that were transactionally reconciled', async () => {

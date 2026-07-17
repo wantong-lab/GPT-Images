@@ -1,5 +1,5 @@
 diff --git a/common/constants.go b/common/constants.go
-index 87d212f9..937a7ea4 100644
+index 87d212f..937a7ea 100644
 --- a/common/constants.go
 +++ b/common/constants.go
 @@ -197,8 +197,24 @@ var CohereSafetySetting string
@@ -27,8 +27,129 @@ index 87d212f9..937a7ea4 100644
  const (
  	RoleGuestUser  = 0
  	RoleCommonUser = 1
+diff --git a/controller/image_billing_postgres_test.go b/controller/image_billing_postgres_test.go
+new file mode 100644
+index 0000000..f614661
+--- /dev/null
++++ b/controller/image_billing_postgres_test.go
+@@ -0,0 +1,115 @@
++package controller
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"sync"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gorm.io/driver/postgres"
++	"gorm.io/gorm"
++	"gorm.io/gorm/logger"
++)
++
++func TestImageAtomicReservationPostgresSerializesUserBalance(t *testing.T) {
++	dsn := os.Getenv("IMAGE_TEST_POSTGRES_DSN")
++	if dsn == "" {
++		t.Skip("IMAGE_TEST_POSTGRES_DSN is required for the PostgreSQL billing concurrency contract")
++	}
++	database, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
++	require.NoError(t, err)
++	sqlDB, err := database.DB()
++	require.NoError(t, err)
++	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
++
++	previousDB := model.DB
++	previousMainType := common.MainDatabaseType()
++	previousLogType := common.LogDatabaseType()
++	previousRedisEnabled := common.RedisEnabled
++	model.DB = database
++	common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, previousLogType)
++	common.RedisEnabled = false
++	t.Cleanup(func() {
++		model.DB = previousDB
++		common.SetDatabaseTypes(previousMainType, previousLogType)
++		common.RedisEnabled = previousRedisEnabled
++	})
++
++	require.NoError(t, database.Exec(
++		"DROP TABLE IF EXISTS image_billing_operations, tokens, users CASCADE",
++	).Error)
++	t.Cleanup(func() {
++		require.NoError(t, database.Exec(
++			"DROP TABLE IF EXISTS image_billing_operations, tokens, users CASCADE",
++		).Error)
++	})
++	require.NoError(t, database.AutoMigrate(
++		&model.User{},
++		&model.Token{},
++		&model.ImageBillingOperation{},
++	))
++	require.NoError(t, database.Create(&model.User{
++		Id: 1, Username: "image-pg-user", Password: "unused", AffCode: "image-pg-aff",
++		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", Quota: 100,
++	}).Error)
++	for _, tokenID := range []int{1, 2} {
++		require.NoError(t, database.Create(&model.Token{
++			Id: tokenID, UserId: 1, Key: fmt.Sprintf("image-pg-token-%d", tokenID),
++			Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100,
++		}).Error)
++	}
++
++	start := make(chan struct{})
++	errorsByRequest := make(chan error, 2)
++	var wait sync.WaitGroup
++	for index, tokenID := range []int{1, 2} {
++		wait.Add(1)
++		go func(index int, tokenID int) {
++			defer wait.Done()
++			<-start
++			_, reserveErr := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++				Amount:        100,
++				FundingSource: "wallet",
++				HandlerLease:  []string{"11111111-1111-4111-8111-111111111110", "22222222-2222-4222-8222-222222222220"}[index],
++				ModelName:     "gpt-image-1",
++				RequestID:     []string{"img_0198b4cc-f390-7e10-8d4f-04ecf16f3d51", "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d52"}[index],
++				TokenID:       tokenID,
++				UserID:        1,
++			})
++			errorsByRequest <- reserveErr
++		}(index, tokenID)
++	}
++	close(start)
++	wait.Wait()
++	close(errorsByRequest)
++
++	succeeded := 0
++	insufficient := 0
++	for reserveErr := range errorsByRequest {
++		switch {
++		case reserveErr == nil:
++			succeeded++
++		case errors.Is(reserveErr, model.ErrImageBillingUserQuotaInsufficient):
++			insufficient++
++		default:
++			t.Fatalf("unexpected reservation error: %v", reserveErr)
++		}
++	}
++	assert.Equal(t, 1, succeeded)
++	assert.Equal(t, 1, insufficient)
++	var user model.User
++	require.NoError(t, database.Select("quota").First(&user, 1).Error)
++	assert.Zero(t, user.Quota)
++	var operationCount int64
++	require.NoError(t, database.Model(&model.ImageBillingOperation{}).Count(&operationCount).Error)
++	assert.Equal(t, int64(1), operationCount)
++	var usedQuota int64
++	require.NoError(t, database.Model(&model.Token{}).Select("COALESCE(SUM(used_quota), 0)").Scan(&usedQuota).Error)
++	assert.Equal(t, int64(100), usedQuota)
++}
 diff --git a/controller/image_integration.go b/controller/image_integration.go
-index a3142c96..407caf4e 100644
+index a3142c9..38ec17b 100644
 --- a/controller/image_integration.go
 +++ b/controller/image_integration.go
 @@ -28,7 +28,6 @@ import (
@@ -134,7 +255,16 @@ index a3142c96..407caf4e 100644
  }
  
  func ImageLookupLogs(c *gin.Context) {
-@@ -717,6 +746,34 @@ func ImageLookupLogs(c *gin.Context) {
+@@ -712,11 +741,43 @@ func ImageLookupLogs(c *gin.Context) {
+ 		imageControllerError(c, http.StatusServiceUnavailable)
+ 		return
+ 	}
++	if _, err := model.RecoverImageBillingOperation(request.RequestID, request.UserID, request.TokenID); err != nil {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
+ 	summary, err := model.LookupImageBilling(request.RequestID, request.UserID, request.TokenID)
+ 	if err != nil {
  		imageControllerError(c, http.StatusServiceUnavailable)
  		return
  	}
@@ -170,7 +300,7 @@ index a3142c96..407caf4e 100644
  	if summary.Found {
  		status = imageBillingSettled
 diff --git a/controller/image_integration_test.go b/controller/image_integration_test.go
-index 513530ff..11ed5a01 100644
+index 513530f..eeeb7a6 100644
 --- a/controller/image_integration_test.go
 +++ b/controller/image_integration_test.go
 @@ -4,6 +4,7 @@ import (
@@ -181,7 +311,22 @@ index 513530ff..11ed5a01 100644
  	"fmt"
  	"net/http"
  	"net/http/httptest"
-@@ -44,7 +45,19 @@ func setupImageIntegrationTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
+@@ -16,9 +17,14 @@ import (
+ 	"time"
+ 
+ 	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/dto"
+ 	"github.com/QuantumNous/new-api/middleware"
+ 	"github.com/QuantumNous/new-api/model"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/QuantumNous/new-api/service"
++	"github.com/QuantumNous/new-api/setting/model_setting"
+ 	"github.com/QuantumNous/new-api/setting/operation_setting"
++	"github.com/QuantumNous/new-api/types"
+ 
+ 	"github.com/gin-contrib/sessions"
+ 	"github.com/gin-contrib/sessions/cookie"
+@@ -44,7 +50,30 @@ func setupImageIntegrationTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
  	require.NoError(t, err)
  	model.DB = mainDB
  	model.LOG_DB = logDB
@@ -198,11 +343,22 @@ index 513530ff..11ed5a01 100644
 +	completeImageWorkerBillingOutbox = func(context.Context, string, int, int, common.ImageWorkerBillingSummary) (bool, error) {
 +		return true, nil
 +	}
-+	require.NoError(t, mainDB.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}, &model.Option{}, &model.ImageBillingCompletion{}))
++	require.NoError(t, mainDB.AutoMigrate(
++		&model.Channel{},
++		&model.User{},
++		&model.Token{},
++		&model.Ability{},
++		&model.Option{},
++		&model.ImageBillingCompletion{},
++		&model.ImageBillingOperation{},
++		&model.SubscriptionPlan{},
++		&model.UserSubscription{},
++		&model.SubscriptionPreConsumeRecord{},
++	))
  	require.NoError(t, logDB.AutoMigrate(&model.Log{}))
  	require.NoError(t, mainDB.Create(&model.User{
  		Id: 1, Username: "image-root", Password: "unused", AffCode: "aff-image-root",
-@@ -60,6 +73,9 @@ func setupImageIntegrationTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
+@@ -60,6 +89,9 @@ func setupImageIntegrationTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
  	}
  	common.OptionMapRWMutex.Unlock()
  	t.Cleanup(func() {
@@ -212,7 +368,7 @@ index 513530ff..11ed5a01 100644
  		common.OptionMapRWMutex.Lock()
  		common.OptionMap = previousOptions
  		common.OptionMapRWMutex.Unlock()
-@@ -87,6 +103,12 @@ func imageJSONRequest(t *testing.T, method string, path string, payload interfac
+@@ -87,6 +119,12 @@ func imageJSONRequest(t *testing.T, method string, path string, payload interfac
  
  func imageWorkerKeyRequest(t *testing.T, payload imageTokenKeyRequest) (*gin.Context, *httptest.ResponseRecorder) {
  	t.Helper()
@@ -225,7 +381,7 @@ index 513530ff..11ed5a01 100644
  	ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/tokens/key", payload)
  	ctx.Set(middleware.ImageServiceContextKey, "worker")
  	return ctx, recorder
-@@ -453,6 +475,14 @@ func TestImageWorkerKeyIsOwnerScopedAndNoStore(t *testing.T) {
+@@ -453,6 +491,14 @@ func TestImageWorkerKeyIsOwnerScopedAndNoStore(t *testing.T) {
  	require.Equal(t, http.StatusOK, recorder.Code)
  	assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
  	assert.Contains(t, recorder.Body.String(), `"key":"sk-`+rawKey+`"`)
@@ -240,7 +396,7 @@ index 513530ff..11ed5a01 100644
  	var audit model.Log
  	require.NoError(t, model.LOG_DB.Where("request_id = ?", "image-key-request-12345678").First(&audit).Error)
  	assert.Equal(t, owner.Id, audit.UserId)
-@@ -465,6 +495,8 @@ func TestImageWorkerKeyIsOwnerScopedAndNoStore(t *testing.T) {
+@@ -465,6 +511,8 @@ func TestImageWorkerKeyIsOwnerScopedAndNoStore(t *testing.T) {
  		"user_id":103,
  		"token_id":20,
  		"job_id":"0198b4cc-f390-7e10-8d4f-04ecf16f3d17",
@@ -249,7 +405,7 @@ index 513530ff..11ed5a01 100644
  		"request_id":"image-key-request-12345678"
  	}`, audit.Other)
  
-@@ -479,6 +511,40 @@ func TestImageWorkerKeyIsOwnerScopedAndNoStore(t *testing.T) {
+@@ -479,6 +527,40 @@ func TestImageWorkerKeyIsOwnerScopedAndNoStore(t *testing.T) {
  	assert.Equal(t, int64(1), auditCount)
  }
  
@@ -290,7 +446,7 @@ index 513530ff..11ed5a01 100644
  func TestImageWorkerKeyRequiresWorkerContextBeforeReadingKey(t *testing.T) {
  	mainDB, _ := setupImageIntegrationTestDB(t)
  	owner := createActiveImageUser(t, mainDB, 109)
-@@ -628,6 +694,56 @@ func TestImageWorkerKeyAcceptsOnlyCanonicalRFC4122V4OrV7JobIDs(t *testing.T) {
+@@ -628,6 +710,56 @@ func TestImageWorkerKeyAcceptsOnlyCanonicalRFC4122V4OrV7JobIDs(t *testing.T) {
  	assert.Equal(t, int64(len(valid)), auditCount)
  }
  
@@ -347,7 +503,7 @@ index 513530ff..11ed5a01 100644
  func TestImageWorkerKeyEnforcesDirectIPAllowlist(t *testing.T) {
  	mainDB, _ := setupImageIntegrationTestDB(t)
  	owner := createActiveImageUser(t, mainDB, 106)
-@@ -679,6 +795,29 @@ func TestImageBillingLookupUsesIndependentLogDatabase(t *testing.T) {
+@@ -679,6 +811,29 @@ func TestImageBillingLookupUsesIndependentLogDatabase(t *testing.T) {
  
  	ImageLookupLogs(ctx)
  
@@ -377,7 +533,7 @@ index 513530ff..11ed5a01 100644
  	require.Equal(t, http.StatusOK, recorder.Code)
  	var response struct {
  		ConsumeQuota int64  `json:"consume_quota"`
-@@ -696,6 +835,90 @@ func TestImageBillingLookupUsesIndependentLogDatabase(t *testing.T) {
+@@ -696,6 +851,705 @@ func TestImageBillingLookupUsesIndependentLogDatabase(t *testing.T) {
  	assert.NotContains(t, recorder.Body.String(), "decoy")
  }
  
@@ -416,7 +572,7 @@ index 513530ff..11ed5a01 100644
 +	assert.Equal(t, int64(1), markerCount)
 +}
 +
-+func TestImageBillingLookupUsesCompletionSnapshotWhenLogPersistenceFailed(t *testing.T) {
++func TestImageBillingLookupDoesNotInventRowsWhenLogPersistenceFailed(t *testing.T) {
 +	setupImageIntegrationTestDB(t)
 +	requestID := "req_snapshot_12345678"
 +	require.NoError(t, model.RecordImageBillingCompletion(requestID, 202, 302, common.ImageWorkerBillingSummary{
@@ -430,9 +586,9 @@ index 513530ff..11ed5a01 100644
 +
 +	require.Equal(t, http.StatusOK, recorder.Code)
 +	assert.JSONEq(t, `{
-+		"consume_quota":77,
-+		"model":"gpt-image-1",
-+		"net_quota":77,
++		"consume_quota":0,
++		"model":null,
++		"net_quota":0,
 +		"refund_quota":0,
 +		"request_id":"req_snapshot_12345678",
 +		"requested_at":"1970-01-01T00:35:00Z",
@@ -458,11 +614,626 @@ index 513530ff..11ed5a01 100644
 +	ImageLookupLogs(ctx)
 +
 +	require.Equal(t, http.StatusOK, recorder.Code)
-+	assert.Contains(t, recorder.Body.String(), `"net_quota":88`)
++	assert.Contains(t, recorder.Body.String(), `"net_quota":0`)
 +	assert.Contains(t, recorder.Body.String(), `"status":"settled"`)
 +	var marker model.ImageBillingCompletion
 +	require.NoError(t, model.DB.Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, 203, 303).First(&marker).Error)
 +	assert.Equal(t, int64(88), marker.NetQuota)
++}
++
++func TestImageBillingRefundRecoversMarkerFailureWithoutDoubleRefund(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	requestID := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d30"
++	require.NoError(t, mainDB.Model(&model.User{}).Where("id = ?", 1).Update("quota", 1000).Error)
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 901, UserId: 1, Key: "durable-refund-token-key", Status: common.TokenStatusEnabled,
++		ExpiredTime: -1, RemainQuota: 500,
++	}).Error)
++	_, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++		Amount: 100, FundingSource: "wallet", HandlerLease: "88888888-8888-4888-8888-888888888888",
++		ModelName: "gpt-image-1", RequestID: requestID, TokenID: 901, UserID: 1,
++	})
++	require.NoError(t, err)
++	require.NoError(t, model.ScheduleImageBillingRefund(requestID, 1, 901))
++	require.NoError(t, model.ApplyImageBillingOperation(requestID, 1, 901))
++
++	require.NoError(t, mainDB.Migrator().DropTable(&model.ImageBillingCompletion{}))
++	require.Error(t, model.FinalizeImageBillingOperation(requestID, 1, 901, common.ImageWorkerBillingSummary{
++		CompletedAt: 2300,
++	}))
++	var operation model.ImageBillingOperation
++	require.NoError(t, mainDB.Where("request_id = ?", requestID).First(&operation).Error)
++	assert.Equal(t, "finalizing", operation.Status)
++
++	require.NoError(t, mainDB.AutoMigrate(&model.ImageBillingCompletion{}))
++	recovered, err := model.RecoverImageBillingOperation(requestID, 1, 901)
++	require.NoError(t, err)
++	assert.True(t, recovered)
++	recovered, err = model.RecoverImageBillingOperation(requestID, 1, 901)
++	require.NoError(t, err)
++	assert.True(t, recovered)
++
++	var user model.User
++	require.NoError(t, mainDB.Select("quota").First(&user, 1).Error)
++	assert.Equal(t, 1000, user.Quota)
++	var token model.Token
++	require.NoError(t, mainDB.Select("remain_quota", "used_quota").First(&token, 901).Error)
++	assert.Equal(t, 500, token.RemainQuota)
++	assert.Zero(t, token.UsedQuota)
++	var markerCount int64
++	require.NoError(t, mainDB.Model(&model.ImageBillingCompletion{}).
++		Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, 1, 901).
++		Count(&markerCount).Error)
++	assert.Equal(t, int64(1), markerCount)
++}
++
++func TestImageBillingSettlementRecoversMarkerFailureWithoutDoubleCharge(t *testing.T) {
++	mainDB, logDB := setupImageIntegrationTestDB(t)
++	requestID := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d34"
++	require.NoError(t, mainDB.Model(&model.User{}).Where("id = ?", 1).Update("quota", 1000).Error)
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 904, UserId: 1, Key: "durable-settlement-token-key", Status: common.TokenStatusEnabled,
++		ExpiredTime: -1, RemainQuota: 500,
++	}).Error)
++	_, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++		Amount: 100, FundingSource: "wallet", HandlerLease: "99999999-9999-4999-8999-999999999998",
++		ModelName: "gpt-image-1", RequestID: requestID, TokenID: 904, UserID: 1,
++	})
++	require.NoError(t, err)
++	require.NoError(t, model.ScheduleImageBillingSettlement(requestID, 1, 904, 150, "gpt-image-1"))
++	require.NoError(t, model.ApplyImageBillingOperation(requestID, 1, 904))
++	require.NoError(t, logDB.Create(&model.Log{
++		RequestId: requestID, UserId: 1, TokenId: 904, Type: model.LogTypeConsume,
++		Quota: 150, ModelName: "gpt-image-1", CreatedAt: 2399,
++	}).Error)
++
++	require.NoError(t, mainDB.Migrator().DropTable(&model.ImageBillingCompletion{}))
++	require.Error(t, model.FinalizeImageBillingOperation(requestID, 1, 904, common.ImageWorkerBillingSummary{
++		CompletedAt: 2400,
++		ModelName:   "gpt-image-1",
++		NetQuota:    150,
++	}))
++	require.NoError(t, mainDB.AutoMigrate(&model.ImageBillingCompletion{}))
++	for range 2 {
++		recovered, err := model.RecoverImageBillingOperation(requestID, 1, 904)
++		require.NoError(t, err)
++		assert.True(t, recovered)
++	}
++
++	var user model.User
++	require.NoError(t, mainDB.Select("quota").First(&user, 1).Error)
++	assert.Equal(t, 850, user.Quota)
++	var token model.Token
++	require.NoError(t, mainDB.Select("remain_quota", "used_quota").First(&token, 904).Error)
++	assert.Equal(t, 350, token.RemainQuota)
++	assert.Equal(t, 150, token.UsedQuota)
++	summary, err := model.LookupImageBilling(requestID, 1, 904)
++	require.NoError(t, err)
++	assert.True(t, summary.Found)
++	assert.Equal(t, int64(150), summary.ConsumeQuota)
++	assert.Equal(t, int64(150), summary.NetQuota)
++}
++
++func TestImageBillingSubscriptionRefundIsAtomicAndIdempotent(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	requestID := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d32"
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 902, UserId: 1, Key: "durable-subscription-token-key", Status: common.TokenStatusEnabled,
++		ExpiredTime: -1, RemainQuota: 500,
++	}).Error)
++	require.NoError(t, mainDB.Create(&model.SubscriptionPlan{
++		Id: 1, Title: "Durable", Enabled: true, TotalAmount: 1000, QuotaResetPeriod: "never",
++	}).Error)
++	require.NoError(t, mainDB.Create(&model.UserSubscription{
++		Id: 702, UserId: 1, PlanId: 1, AmountTotal: 1000, AmountUsed: 0,
++		StartTime: 1, EndTime: 9999999999, Status: "active",
++	}).Error)
++	_, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++		Amount: 100, FundingSource: "subscription", HandlerLease: "99999999-9999-4999-8999-999999999997",
++		ModelName: "gpt-image-1", RequestID: requestID, TokenID: 902, UserID: 1,
++	})
++	require.NoError(t, err)
++	require.NoError(t, model.ScheduleImageBillingRefund(requestID, 1, 902))
++	require.NoError(t, model.ApplyImageBillingOperation(requestID, 1, 902))
++	require.NoError(t, model.ApplyImageBillingOperation(requestID, 1, 902))
++
++	var subscription model.UserSubscription
++	require.NoError(t, mainDB.First(&subscription, 702).Error)
++	assert.Zero(t, subscription.AmountUsed)
++	var reservation model.SubscriptionPreConsumeRecord
++	require.NoError(t, mainDB.Where("request_id = ?", requestID).First(&reservation).Error)
++	assert.Equal(t, "refunded", reservation.Status)
++	var token model.Token
++	require.NoError(t, mainDB.Select("remain_quota", "used_quota").First(&token, 902).Error)
++	assert.Equal(t, 500, token.RemainQuota)
++	assert.Zero(t, token.UsedQuota)
++}
++
++func TestImageWorkerBillingSessionPersistsReservationBeforeDispatch(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	previousRedisEnabled := common.RedisEnabled
++	common.RedisEnabled = false
++	t.Cleanup(func() { common.RedisEnabled = previousRedisEnabled })
++	requestID := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d33"
++	rawKey := "durable-session-token-key"
++	require.NoError(t, mainDB.Model(&model.User{}).Where("id = ?", 1).Update("quota", 1000).Error)
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 903, UserId: 1, Key: rawKey, Status: common.TokenStatusEnabled,
++		ExpiredTime: -1, RemainQuota: 500,
++	}).Error)
++	ctx, _ := gin.CreateTestContext(nil)
++	ctx.Set(common.ImageWorkerRelayContextKey, true)
++	info := &relaycommon.RelayInfo{
++		OriginModelName: "gpt-image-1",
++		RequestId:       requestID,
++		StartTime:       time.Now(),
++		TokenId:         903,
++		TokenKey:        rawKey,
++		UserId:          1,
++		UserSetting:     dto.UserSetting{BillingPreference: "wallet_only"},
++	}
++	session, apiErr := service.NewBillingSession(ctx, info, 100)
++	require.Nil(t, apiErr)
++	require.NotNil(t, session)
++	var operation model.ImageBillingOperation
++	require.NoError(t, mainDB.Where("request_id = ?", requestID).First(&operation).Error)
++	assert.Equal(t, "reserved", operation.Status)
++	assert.Equal(t, int64(100), operation.FundingReserved)
++	assert.Equal(t, int64(100), operation.TokenReserved)
++	assert.Equal(t, "gpt-image-1", operation.ModelName)
++	assert.NotEmpty(t, operation.HandlerLeaseID)
++	var reservedUser model.User
++	require.NoError(t, mainDB.Select("quota").First(&reservedUser, 1).Error)
++	assert.Equal(t, 900, reservedUser.Quota)
++	var reservedToken model.Token
++	require.NoError(t, mainDB.Select("remain_quota", "used_quota").First(&reservedToken, 903).Error)
++	assert.Equal(t, 400, reservedToken.RemainQuota)
++	assert.Equal(t, 100, reservedToken.UsedQuota)
++
++	reserved, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++		Amount:        100,
++		FundingSource: "wallet",
++		HandlerLease:  operation.HandlerLeaseID,
++		ModelName:     "gpt-image-1",
++		RequestID:     requestID,
++		TokenID:       903,
++		UserID:        1,
++	})
++	require.NoError(t, err)
++	assert.Equal(t, operation.HandlerLeaseID, reserved.HandlerLease)
++	replayed, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++		Amount:        100,
++		FundingSource: "wallet",
++		HandlerLease:  "99999999-9999-4999-8999-999999999999",
++		ModelName:     "gpt-image-1",
++		RequestID:     requestID,
++		TokenID:       903,
++		UserID:        1,
++	})
++	require.NoError(t, err)
++	assert.Equal(t, operation.HandlerLeaseID, replayed.HandlerLease)
++	assert.Equal(t, int64(100), replayed.FundingReserved)
++	_, err = model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++		Amount:        101,
++		FundingSource: "wallet",
++		HandlerLease:  "99999999-9999-4999-8999-999999999999",
++		ModelName:     "gpt-image-1",
++		RequestID:     requestID,
++		TokenID:       903,
++		UserID:        1,
++	})
++	require.ErrorIs(t, err, model.ErrImageBillingReservationExists)
++
++	replaySession, replayErr := service.NewBillingSession(ctx, info, 100)
++	require.Nil(t, replayErr)
++	require.NotNil(t, replaySession)
++	require.NoError(t, replaySession.MarkDispatched())
++	require.NoError(t, session.MarkDispatched())
++
++	ctx.Set(common.ImageWorkerDispatchedKey, true)
++	require.NoError(t, session.Refund(ctx))
++	var user model.User
++	require.NoError(t, mainDB.Select("quota").First(&user, 1).Error)
++	assert.Equal(t, 1000, user.Quota)
++	var token model.Token
++	require.NoError(t, mainDB.Select("remain_quota", "used_quota").First(&token, 903).Error)
++	assert.Equal(t, 500, token.RemainQuota)
++	assert.Zero(t, token.UsedQuota)
++}
++
++func TestImageBillingRecoveryWaitsBeforePublishingAppliedOperation(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	requestID := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d40"
++	require.NoError(t, mainDB.Model(&model.User{}).Where("id = ?", 1).Update("quota", 1000).Error)
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 910, UserId: 1, Key: "delayed-recovery-token-key", Status: common.TokenStatusEnabled,
++		ExpiredTime: -1, RemainQuota: 500,
++	}).Error)
++	_, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++		Amount:        100,
++		FundingSource: "wallet",
++		HandlerLease:  "11111111-1111-4111-8111-111111111111",
++		ModelName:     "gpt-image-1",
++		RequestID:     requestID,
++		TokenID:       910,
++		UserID:        1,
++	})
++	require.NoError(t, err)
++	require.NoError(t, model.ScheduleImageBillingSettlement(requestID, 1, 910, 125, "gpt-image-1"))
++	require.NoError(t, model.ApplyImageBillingOperation(requestID, 1, 910))
++
++	recovered, err := model.RecoverImageBillingOperation(requestID, 1, 910)
++	require.NoError(t, err)
++	assert.False(t, recovered)
++	var markerCount int64
++	require.NoError(t, mainDB.Model(&model.ImageBillingCompletion{}).
++		Where("request_id = ?", requestID).
++		Count(&markerCount).Error)
++	assert.Zero(t, markerCount)
++
++	require.NoError(t, mainDB.Model(&model.ImageBillingOperation{}).
++		Where("request_id = ?", requestID).
++		Update("updated_at", model.GetDBTimestamp()-61).Error)
++	recovered, err = model.RecoverImageBillingOperation(requestID, 1, 910)
++	require.NoError(t, err)
++	assert.True(t, recovered)
++	require.NoError(t, mainDB.Model(&model.ImageBillingCompletion{}).
++		Where("request_id = ?", requestID).
++		Count(&markerCount).Error)
++	assert.Equal(t, int64(1), markerCount)
++}
++
++func TestImageAtomicReservationRollsBackEveryFundingLegOnDatabaseFailure(t *testing.T) {
++	t.Run("wallet and token", func(t *testing.T) {
++		mainDB, _ := setupImageIntegrationTestDB(t)
++		require.NoError(t, mainDB.Model(&model.User{}).Where("id = ?", 1).Update("quota", 1000).Error)
++		require.NoError(t, mainDB.Create(&model.Token{
++			Id: 916, UserId: 1, Key: "atomic-wallet-failure-key", Status: common.TokenStatusEnabled,
++			ExpiredTime: -1, RemainQuota: 500,
++		}).Error)
++		const callback = "image-test:fail-after-token-reservation"
++		require.NoError(t, mainDB.Callback().Update().After("gorm:update").Register(callback, func(tx *gorm.DB) {
++			if tx.Statement != nil && tx.Statement.Table == "tokens" {
++				tx.AddError(errors.New("forced token reservation failure"))
++			}
++		}))
++		t.Cleanup(func() { require.NoError(t, mainDB.Callback().Update().Remove(callback)) })
++
++		_, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++			Amount:        100,
++			FundingSource: "wallet",
++			HandlerLease:  "66666666-6666-4666-8666-666666666666",
++			ModelName:     "gpt-image-1",
++			RequestID:     "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d46",
++			TokenID:       916,
++			UserID:        1,
++		})
++		require.ErrorContains(t, err, "forced token reservation failure")
++		var user model.User
++		require.NoError(t, mainDB.Select("quota").First(&user, 1).Error)
++		assert.Equal(t, 1000, user.Quota)
++		var token model.Token
++		require.NoError(t, mainDB.Select("remain_quota", "used_quota").First(&token, 916).Error)
++		assert.Equal(t, 500, token.RemainQuota)
++		assert.Zero(t, token.UsedQuota)
++		var operations int64
++		require.NoError(t, mainDB.Model(&model.ImageBillingOperation{}).Count(&operations).Error)
++		assert.Zero(t, operations)
++	})
++
++	t.Run("subscription record and amount", func(t *testing.T) {
++		mainDB, _ := setupImageIntegrationTestDB(t)
++		require.NoError(t, mainDB.Create(&model.SubscriptionPlan{
++			Id: 22, Title: "Atomic", Enabled: true, TotalAmount: 1000, QuotaResetPeriod: "never",
++		}).Error)
++		require.NoError(t, mainDB.Create(&model.UserSubscription{
++			Id: 722, UserId: 1, PlanId: 22, AmountTotal: 1000, AmountUsed: 0,
++			StartTime: 1, EndTime: 9999999999, Status: "active",
++		}).Error)
++		require.NoError(t, mainDB.Create(&model.Token{
++			Id: 917, UserId: 1, Key: "atomic-subscription-failure-key", Status: common.TokenStatusEnabled,
++			ExpiredTime: -1, RemainQuota: 500,
++		}).Error)
++		const callback = "image-test:fail-operation-reservation"
++		require.NoError(t, mainDB.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
++			if tx.Statement != nil && tx.Statement.Table == "image_billing_operations" {
++				tx.AddError(errors.New("forced operation reservation failure"))
++			}
++		}))
++		t.Cleanup(func() { require.NoError(t, mainDB.Callback().Create().Remove(callback)) })
++
++		requestID := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d47"
++		_, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++			Amount:        100,
++			FundingSource: "subscription",
++			HandlerLease:  "77777777-7777-4777-8777-777777777777",
++			ModelName:     "gpt-image-1",
++			RequestID:     requestID,
++			TokenID:       917,
++			UserID:        1,
++		})
++		require.ErrorContains(t, err, "forced operation reservation failure")
++		var subscription model.UserSubscription
++		require.NoError(t, mainDB.First(&subscription, 722).Error)
++		assert.Zero(t, subscription.AmountUsed)
++		var records int64
++		require.NoError(t, mainDB.Model(&model.SubscriptionPreConsumeRecord{}).
++			Where("request_id = ?", requestID).
++			Count(&records).Error)
++		assert.Zero(t, records)
++		var token model.Token
++		require.NoError(t, mainDB.Select("remain_quota", "used_quota").First(&token, 917).Error)
++		assert.Equal(t, 500, token.RemainQuota)
++		assert.Zero(t, token.UsedQuota)
++	})
++}
++
++func TestImageBillingRecoveryRefundsOnlyExpiredUndispatchedReservation(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	require.NoError(t, mainDB.Model(&model.User{}).Where("id = ?", 1).Update("quota", 1000).Error)
++	for _, tokenID := range []int{911, 912} {
++		require.NoError(t, mainDB.Create(&model.Token{
++			Id: tokenID, UserId: 1, Key: fmt.Sprintf("stale-reservation-token-%d", tokenID),
++			Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 500,
++		}).Error)
++	}
++	undispatchedRequest := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d41"
++	_, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++		Amount:        100,
++		FundingSource: "wallet",
++		HandlerLease:  "22222222-2222-4222-8222-222222222222",
++		ModelName:     "gpt-image-1",
++		RequestID:     undispatchedRequest,
++		TokenID:       911,
++		UserID:        1,
++	})
++	require.NoError(t, err)
++	require.NoError(t, mainDB.Model(&model.ImageBillingOperation{}).
++		Where("request_id = ?", undispatchedRequest).
++		Update("handler_lease_end", model.GetDBTimestamp()-1).Error)
++
++	recovered, err := model.RecoverImageBillingOperation(undispatchedRequest, 1, 911)
++	require.NoError(t, err)
++	assert.False(t, recovered)
++	var user model.User
++	require.NoError(t, mainDB.Select("quota").First(&user, 1).Error)
++	assert.Equal(t, 1000, user.Quota)
++	var token model.Token
++	require.NoError(t, mainDB.Select("remain_quota", "used_quota").First(&token, 911).Error)
++	assert.Equal(t, 500, token.RemainQuota)
++	assert.Zero(t, token.UsedQuota)
++
++	dispatchedRequest := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d42"
++	lease := "33333333-3333-4333-8333-333333333333"
++	_, err = model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++		Amount:        100,
++		FundingSource: "wallet",
++		HandlerLease:  lease,
++		ModelName:     "gpt-image-1",
++		RequestID:     dispatchedRequest,
++		TokenID:       912,
++		UserID:        1,
++	})
++	require.NoError(t, err)
++	require.NoError(t, model.MarkImageBillingDispatched(dispatchedRequest, 1, 912, lease))
++	require.NoError(t, mainDB.Model(&model.ImageBillingOperation{}).
++		Where("request_id = ?", dispatchedRequest).
++		Update("handler_lease_end", model.GetDBTimestamp()-1).Error)
++	recovered, err = model.RecoverImageBillingOperation(dispatchedRequest, 1, 912)
++	require.NoError(t, err)
++	assert.False(t, recovered)
++	require.NoError(t, mainDB.Select("quota").First(&user, 1).Error)
++	assert.Equal(t, 900, user.Quota)
++	require.NoError(t, mainDB.Select("remain_quota", "used_quota").First(&token, 912).Error)
++	assert.Equal(t, 400, token.RemainQuota)
++	assert.Equal(t, 100, token.UsedQuota)
++	var operation model.ImageBillingOperation
++	require.NoError(t, mainDB.Where("request_id = ?", dispatchedRequest).First(&operation).Error)
++	assert.Equal(t, "reserved", operation.Status)
++	assert.NotZero(t, operation.DispatchedAt)
++}
++
++func TestImageBillingRefundSurvivesTokenAndUserSoftDeletion(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	requestID := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d43"
++	require.NoError(t, mainDB.Model(&model.User{}).Where("id = ?", 1).Update("quota", 1000).Error)
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 913, UserId: 1, Key: "deleted-token-refund-key", Status: common.TokenStatusEnabled,
++		ExpiredTime: -1, RemainQuota: 500,
++	}).Error)
++	_, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++		Amount:        100,
++		FundingSource: "wallet",
++		HandlerLease:  "44444444-4444-4444-8444-444444444444",
++		ModelName:     "gpt-image-1",
++		RequestID:     requestID,
++		TokenID:       913,
++		UserID:        1,
++	})
++	require.NoError(t, err)
++	require.NoError(t, model.ScheduleImageBillingRefund(requestID, 1, 913))
++	require.NoError(t, mainDB.Delete(&model.Token{}, 913).Error)
++	require.NoError(t, mainDB.Delete(&model.User{}, 1).Error)
++	require.NoError(t, model.ApplyImageBillingOperation(requestID, 1, 913))
++
++	var user model.User
++	require.NoError(t, mainDB.Unscoped().Select("quota").First(&user, 1).Error)
++	assert.Equal(t, 1000, user.Quota)
++	var token model.Token
++	require.NoError(t, mainDB.Unscoped().Select("remain_quota", "used_quota").First(&token, 913).Error)
++	assert.Equal(t, 500, token.RemainQuota)
++	assert.Zero(t, token.UsedQuota)
++}
++
++func TestImageSubscriptionReservationAndCleanupRemainRecoverable(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	requestID := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d44"
++	require.NoError(t, mainDB.Create(&model.SubscriptionPlan{
++		Id: 21, Title: "Images", Enabled: true, TotalAmount: 1000, QuotaResetPeriod: "never",
++	}).Error)
++	require.NoError(t, mainDB.Create(&model.UserSubscription{
++		Id: 721, UserId: 1, PlanId: 21, AmountTotal: 1000, AmountUsed: 0,
++		StartTime: 1, EndTime: 9999999999, Status: "active",
++	}).Error)
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 914, UserId: 1, Key: "atomic-subscription-token-key", Status: common.TokenStatusEnabled,
++		ExpiredTime: -1, RemainQuota: 500,
++	}).Error)
++	reserved, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++		Amount:        100,
++		FundingSource: "subscription",
++		HandlerLease:  "55555555-5555-4555-8555-555555555555",
++		ModelName:     "gpt-image-1",
++		RequestID:     requestID,
++		TokenID:       914,
++		UserID:        1,
++	})
++	require.NoError(t, err)
++	assert.Equal(t, 721, reserved.SubscriptionID)
++	assert.Equal(t, int64(100), reserved.AmountUsedAfter)
++	require.NoError(t, mainDB.Model(&model.SubscriptionPreConsumeRecord{}).
++		Where("request_id = ?", requestID).
++		Update("updated_at", model.GetDBTimestamp()-1000).Error)
++	deleted, err := model.CleanupSubscriptionPreConsumeRecords(1)
++	require.NoError(t, err)
++	assert.Zero(t, deleted)
++
++	require.NoError(t, model.ScheduleImageBillingRefund(requestID, 1, 914))
++	require.NoError(t, model.ApplyImageBillingOperation(requestID, 1, 914))
++	require.NoError(t, model.FinalizeImageBillingOperation(requestID, 1, 914, common.ImageWorkerBillingSummary{
++		CompletedAt: model.GetDBTimestamp(),
++	}))
++	require.NoError(t, mainDB.Model(&model.SubscriptionPreConsumeRecord{}).
++		Where("request_id = ?", requestID).
++		Update("updated_at", model.GetDBTimestamp()-1000).Error)
++	deleted, err = model.CleanupSubscriptionPreConsumeRecords(1)
++	require.NoError(t, err)
++	assert.Equal(t, int64(1), deleted)
++	var subscription model.UserSubscription
++	require.NoError(t, mainDB.First(&subscription, 721).Error)
++	assert.Zero(t, subscription.AmountUsed)
++}
++
++func TestFreeImageModelCreatesZeroSubscriptionReservationForDurableOutcome(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	requestID := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d48"
++	require.NoError(t, mainDB.Create(&model.SubscriptionPlan{
++		Id: 23, Title: "Free Images", Enabled: true, TotalAmount: 1000, QuotaResetPeriod: "never",
++	}).Error)
++	require.NoError(t, mainDB.Create(&model.UserSubscription{
++		Id: 723, UserId: 1, PlanId: 23, AmountTotal: 1000, AmountUsed: 0,
++		StartTime: 1, EndTime: 9999999999, Status: "active",
++	}).Error)
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 918, UserId: 1, Key: "free-subscription-token-key", Status: common.TokenStatusEnabled,
++		ExpiredTime: -1, RemainQuota: 0, UnlimitedQuota: true,
++	}).Error)
++	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
++	ctx.Set(common.ImageWorkerRelayContextKey, true)
++	info := &relaycommon.RelayInfo{
++		OriginModelName: "gpt-image-free",
++		RequestId:       requestID,
++		TokenId:         918,
++		TokenKey:        "free-subscription-token-key",
++		TokenUnlimited:  true,
++		UserId:          1,
++		UserSetting:     dto.UserSetting{BillingPreference: "subscription_only"},
++	}
++	session, apiErr := service.NewBillingSession(ctx, info, 0)
++	require.Nil(t, apiErr)
++	require.NotNil(t, session)
++	info.Billing = session
++	require.NoError(t, session.MarkDispatched())
++	require.NoError(t, session.Settle(0))
++
++	var operation model.ImageBillingOperation
++	require.NoError(t, mainDB.Where("request_id = ?", requestID).First(&operation).Error)
++	assert.Equal(t, "subscription", operation.FundingSource)
++	assert.Equal(t, 723, operation.SubscriptionID)
++	assert.Zero(t, operation.FundingReserved)
++	assert.Zero(t, operation.TokenReserved)
++	assert.Equal(t, "settlement", operation.Action)
++	assert.Equal(t, "applied", operation.Status)
++	var records int64
++	require.NoError(t, mainDB.Model(&model.SubscriptionPreConsumeRecord{}).
++		Where("request_id = ?", requestID).
++		Count(&records).Error)
++	assert.Zero(t, records)
++}
++
++func TestImageViolationFeeSettlesDurableReservationInsteadOfRefundingFirst(t *testing.T) {
++	mainDB, logDB := setupImageIntegrationTestDB(t)
++	requestID := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d45"
++	require.NoError(t, mainDB.Model(&model.User{}).Where("id = ?", 1).Update("quota", 1000).Error)
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 915, UserId: 1, Key: "violation-fee-token-key", Status: common.TokenStatusEnabled,
++		ExpiredTime: -1, RemainQuota: 500,
++	}).Error)
++	require.NoError(t, mainDB.Create(&model.Channel{Id: 1, Key: "unused", Name: "image-test"}).Error)
++	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
++	ctx.Set(common.ImageWorkerRelayContextKey, true)
++	ctx.Set(common.ImageWorkerDispatchedKey, true)
++	ctx.Set(common.RequestIdKey, requestID)
++	info := &relaycommon.RelayInfo{
++		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 1},
++		OriginModelName: "gpt-image-1",
++		RequestId:       requestID,
++		StartTime:       time.Now(),
++		TokenId:         915,
++		TokenKey:        "violation-fee-token-key",
++		UserId:          1,
++		UserSetting:     dto.UserSetting{BillingPreference: "wallet_only"},
++		PriceData: types.PriceData{
++			GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1},
++		},
++	}
++	session, apiErr := service.NewBillingSession(ctx, info, 100)
++	require.Nil(t, apiErr)
++	info.Billing = session
++	require.NoError(t, session.MarkDispatched())
++	settings := model_setting.GetGrokSettings()
++	previousEnabled := settings.ViolationDeductionEnabled
++	previousAmount := settings.ViolationDeductionAmount
++	settings.ViolationDeductionEnabled = true
++	settings.ViolationDeductionAmount = 50 / float64(common.QuotaPerUnit)
++	previousLogConsume := common.LogConsumeEnabled
++	previousBatchUpdate := common.BatchUpdateEnabled
++	previousRedisEnabled := common.RedisEnabled
++	common.LogConsumeEnabled = true
++	common.BatchUpdateEnabled = false
++	common.RedisEnabled = false
++	t.Cleanup(func() {
++		settings.ViolationDeductionEnabled = previousEnabled
++		settings.ViolationDeductionAmount = previousAmount
++		common.LogConsumeEnabled = previousLogConsume
++		common.BatchUpdateEnabled = previousBatchUpdate
++		common.RedisEnabled = previousRedisEnabled
++	})
++
++	handled, charged := service.ChargeViolationFeeIfNeeded(
++		ctx,
++		info,
++		types.NewError(errors.New(service.CSAMViolationMarker), types.ErrorCodeBadResponse),
++	)
++	assert.True(t, handled)
++	assert.True(t, charged)
++	var operation model.ImageBillingOperation
++	require.NoError(t, mainDB.Where("request_id = ?", requestID).First(&operation).Error)
++	assert.Equal(t, "settlement", operation.Action)
++	assert.Equal(t, "applied", operation.Status)
++	assert.Equal(t, int64(50), operation.TargetQuota)
++	var user model.User
++	require.NoError(t, mainDB.Select("quota").First(&user, 1).Error)
++	assert.Equal(t, 950, user.Quota)
++	var token model.Token
++	require.NoError(t, mainDB.Select("remain_quota", "used_quota").First(&token, 915).Error)
++	assert.Equal(t, 450, token.RemainQuota)
++	assert.Equal(t, 50, token.UsedQuota)
++	var logCount int64
++	require.NoError(t, logDB.Model(&model.Log{}).
++		Where("request_id = ? AND type = ? AND quota = ?", requestID, model.LogTypeConsume, 50).
++		Count(&logCount).Error)
++	assert.Equal(t, int64(1), logCount)
 +}
 +
  func TestImageSSOTwoStageTicketIsSingleUse(t *testing.T) {
@@ -470,7 +1241,7 @@ index 513530ff..11ed5a01 100644
  	user := createActiveImageUser(t, mainDB, 105)
 diff --git a/controller/image_worker_relay_test.go b/controller/image_worker_relay_test.go
 new file mode 100644
-index 00000000..b06104bf
+index 0000000..b06104b
 --- /dev/null
 +++ b/controller/image_worker_relay_test.go
 @@ -0,0 +1,62 @@
@@ -537,7 +1308,7 @@ index 00000000..b06104bf
 +	assert.Equal(t, int64(1), count)
 +}
 diff --git a/controller/relay.go b/controller/relay.go
-index 6e91ccb6..84fc6b83 100644
+index 6e91ccb..22cfa2d 100644
 --- a/controller/relay.go
 +++ b/controller/relay.go
 @@ -1,6 +1,7 @@
@@ -568,31 +1339,54 @@ index 6e91ccb6..84fc6b83 100644
  
  	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
  	needCountToken := constant.CountToken
-@@ -171,10 +178,22 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+@@ -160,6 +167,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+ 
+ 	if priceData.FreeModel {
+ 		logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", relayInfo.OriginModelName))
++		if c.GetBool(common.ImageWorkerRelayContextKey) {
++			newAPIError = service.PreConsumeBilling(c, 0, relayInfo)
++			if newAPIError != nil {
++				return
++			}
++		}
+ 	} else {
+ 		newAPIError = service.PreConsumeBilling(c, priceData.QuotaToPreConsume, relayInfo)
+ 		if newAPIError != nil {
+@@ -171,10 +184,30 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
  		// Only return quota if downstream failed and quota was actually pre-consumed
  		if newAPIError != nil {
  			newAPIError = service.NormalizeViolationFeeError(newAPIError)
-+			refundSucceeded := true
- 			if relayInfo.Billing != nil {
+-			if relayInfo.Billing != nil {
 -				relayInfo.Billing.Refund(c)
++			imageWorker := c.GetBool(common.ImageWorkerRelayContextKey)
++			violationHandled := false
++			violationCharged := false
++			if imageWorker {
++				violationHandled, violationCharged = service.ChargeViolationFeeIfNeeded(c, relayInfo, newAPIError)
++			}
++			refundSucceeded := true
++			if !violationHandled && relayInfo.Billing != nil {
 +				if err := relayInfo.Billing.Refund(c); err != nil {
 +					refundSucceeded = false
 +					logger.LogError(c, "failed to finish image billing refund: "+err.Error())
 +				}
- 			}
- 			service.ChargeViolationFeeIfNeeded(c, relayInfo, newAPIError)
-+			if c.GetBool(common.ImageWorkerRelayContextKey) && c.GetBool(common.ImageWorkerDispatchedKey) {
-+				if !refundSucceeded {
++			}
++			if !imageWorker {
++				_, _ = service.ChargeViolationFeeIfNeeded(c, relayInfo, newAPIError)
++			}
++			if imageWorker && c.GetBool(common.ImageWorkerDispatchedKey) {
++				if !refundSucceeded || (violationHandled && !violationCharged) {
 +					c.Set(common.ImageWorkerBillingFinalizedKey, false)
 +				} else if !c.GetBool(common.ImageWorkerBillingFinalizedKey) {
 +					c.Set(common.ImageWorkerBillingSummaryKey, common.ImageWorkerBillingSummary{})
 +					c.Set(common.ImageWorkerBillingFinalizedKey, true)
 +				}
-+			}
+ 			}
+-			service.ChargeViolationFeeIfNeeded(c, relayInfo, newAPIError)
  		}
  	}()
  
-@@ -187,8 +206,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+@@ -187,8 +220,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
  	}
  	relayInfo.RetryIndex = 0
  	relayInfo.LastError = nil
@@ -603,7 +1397,7 @@ index 6e91ccb6..84fc6b83 100644
  		relayInfo.RetryIndex = retryParam.GetRetry()
  		channel, channelErr := getChannel(c, relayInfo, retryParam)
  		if channelErr != nil {
-@@ -231,7 +251,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+@@ -231,7 +265,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
  
  		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
  
@@ -612,7 +1406,7 @@ index 6e91ccb6..84fc6b83 100644
  			break
  		}
  	}
-@@ -248,6 +268,48 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+@@ -248,6 +282,48 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
  	}
  }
  
@@ -641,7 +1435,7 @@ index 6e91ccb6..84fc6b83 100644
 +	if outboxErr != nil || !outboxed {
 +		logger.LogError(c, "failed to persist image billing completion outbox")
 +	}
-+	if err := model.RecordImageBillingCompletion(
++	if err := model.FinalizeImageBillingOperation(
 +		relayInfo.RequestId,
 +		relayInfo.UserId,
 +		relayInfo.TokenId,
@@ -662,10 +1456,18 @@ index 6e91ccb6..84fc6b83 100644
  	Subprotocols: []string{"realtime"}, // WS 握手支持的协议，如果有使用 Sec-WebSocket-Protocol，则必须在此声明对应的 Protocol TODO add other protocol
  	CheckOrigin: func(r *http.Request) bool {
 diff --git a/middleware/image_integration.go b/middleware/image_integration.go
-index 754ea899..c78c308b 100644
+index 754ea89..c8e1ecd 100644
 --- a/middleware/image_integration.go
 +++ b/middleware/image_integration.go
-@@ -22,6 +22,7 @@ import (
+@@ -9,6 +9,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"math"
+ 	"net/http"
+ 	"os"
+ 	"path/filepath"
+@@ -22,6 +23,7 @@ import (
  
  	"github.com/gin-contrib/sessions"
  	"github.com/gin-gonic/gin"
@@ -673,7 +1475,7 @@ index 754ea899..c78c308b 100644
  	"gorm.io/gorm"
  )
  
-@@ -32,12 +33,109 @@ const (
+@@ -32,12 +34,109 @@ const (
  	imageInternalNonceTTL        = 60 * time.Second
  	imageInternalRequestTimeout  = 2 * time.Second
  	imageInternalTimestampWindow = 30 * time.Second
@@ -783,7 +1585,7 @@ index 754ea899..c78c308b 100644
  var imageServicePaths = map[string]map[string]struct{}{
  	"web": {
  		"/api/image-internal/v1/sso/prepare":   {},
-@@ -192,6 +290,206 @@ func imageServiceAllowsPath(serviceName string, path string) bool {
+@@ -192,6 +291,206 @@ func imageServiceAllowsPath(serviceName string, path string) bool {
  	return ok
  }
  
@@ -839,7 +1641,7 @@ index 754ea899..c78c308b 100644
 +}
 +
 +func validImageWorkerBillingSummary(summary common.ImageWorkerBillingSummary) bool {
-+	return summary.CompletedAt > 0 && summary.NetQuota >= 0 && len(summary.ModelName) <= 255
++	return summary.CompletedAt > 0 && summary.NetQuota >= 0 && summary.NetQuota <= math.MaxInt32 && len(summary.ModelName) <= 255
 +}
 +
 +func CompleteImageWorkerBilling(
@@ -991,7 +1793,7 @@ index 754ea899..c78c308b 100644
  	return func(c *gin.Context) {
  		if !common.RedisEnabled || common.RDB == nil {
 diff --git a/middleware/image_integration_test.go b/middleware/image_integration_test.go
-index 019e6d32..a7438075 100644
+index 019e6d3..a743807 100644
 --- a/middleware/image_integration_test.go
 +++ b/middleware/image_integration_test.go
 @@ -412,3 +412,220 @@ func TestImageSessionAuthUsesLiveDatabaseWithoutUserHeader(t *testing.T) {
@@ -1216,10 +2018,41 @@ index 019e6d32..a7438075 100644
 +	}
 +}
 diff --git a/model/image_integration.go b/model/image_integration.go
-index d076bb76..f38b25a1 100644
+index d076bb7..0037d2c 100644
 --- a/model/image_integration.go
 +++ b/model/image_integration.go
-@@ -26,6 +26,18 @@ type ImageBillingSummary struct {
+@@ -15,8 +15,30 @@ import (
+ 
+ const imageBillingRowLimit = 256
+ 
++const (
++	imageBillingHandlerLeaseSeconds  = int64(5 * 60)
++	imageBillingRecoveryDelaySeconds = int64(60)
++)
++
++const (
++	imageBillingActionRefund     = "refund"
++	imageBillingActionSettlement = "settlement"
++	imageBillingStatusApplied    = "applied"
++	imageBillingStatusCompleted  = "completed"
++	imageBillingStatusFinalizing = "finalizing"
++	imageBillingStatusPending    = "pending"
++	imageBillingStatusReserved   = "reserved"
++)
++
+ var imageIntegrationOptionMutex sync.Mutex
+ 
++var (
++	ErrImageBillingReservationExists       = errors.New("image billing reservation already exists")
++	ErrImageBillingSubscriptionUnavailable = errors.New("image billing subscription is unavailable")
++	ErrImageBillingTokenQuotaInsufficient  = errors.New("image billing token quota is insufficient")
++	ErrImageBillingUserQuotaInsufficient   = errors.New("image billing user quota is insufficient")
++)
++
+ type ImageBillingSummary struct {
+ 	ConsumeQuota int64
+ 	CreatedAt    int64
+@@ -26,6 +48,63 @@ type ImageBillingSummary struct {
  	RefundQuota  int64
  }
  
@@ -1235,10 +2068,55 @@ index d076bb76..f38b25a1 100644
 +	NetQuota    int64  `gorm:"column:net_quota;bigint;not null"`
 +}
 +
++// ImageBillingOperation is the durable recovery source for a dispatched image
++// request. Quota changes and state transitions are committed in one main-DB
++// transaction, so retrying after a lost response cannot apply a delta twice.
++type ImageBillingOperation struct {
++	RequestID       string `gorm:"column:request_id;type:varchar(64);primaryKey"`
++	UserID          int    `gorm:"column:user_id;primaryKey;autoIncrement:false"`
++	TokenID         int    `gorm:"column:token_id;primaryKey;autoIncrement:false"`
++	FundingSource   string `gorm:"column:funding_source;type:varchar(32);not null"`
++	SubscriptionID  int    `gorm:"column:subscription_id;not null;default:0"`
++	FundingReserved int64  `gorm:"column:funding_reserved;bigint;not null;default:0"`
++	TokenReserved   int64  `gorm:"column:token_reserved;bigint;not null;default:0"`
++	Action          string `gorm:"column:action;type:varchar(32);not null;default:''"`
++	Status          string `gorm:"column:status;type:varchar(32);not null;index"`
++	TargetQuota     int64  `gorm:"column:target_quota;bigint;not null;default:0"`
++	ModelName       string `gorm:"column:model_name;type:varchar(255);not null;default:''"`
++	CompletedAt     int64  `gorm:"column:completed_at;bigint;not null;default:0"`
++	DispatchedAt    int64  `gorm:"column:dispatched_at;bigint;not null;default:0;index"`
++	HandlerLeaseID  string `gorm:"column:handler_lease_id;type:varchar(64);not null;default:''"`
++	HandlerLeaseEnd int64  `gorm:"column:handler_lease_end;bigint;not null;default:0;index"`
++	CreatedAt       int64  `gorm:"column:created_at;bigint;not null"`
++	UpdatedAt       int64  `gorm:"column:updated_at;bigint;not null;index"`
++}
++
++type AtomicImageBillingReservation struct {
++	Amount        int64
++	FundingSource string
++	HandlerLease  string
++	ModelName     string
++	RequestID     string
++	TokenID       int
++	UserID        int
++}
++
++type AtomicImageBillingReservationResult struct {
++	AmountUsedAfter   int64
++	FundingReserved   int64
++	FundingSource     string
++	HandlerLease      string
++	PlanID            int
++	PlanTitle         string
++	SubscriptionID    int
++	SubscriptionTotal int64
++	TokenReserved     int64
++}
++
  type ImageTokenMetadataRow struct {
  	ID             int    `json:"id"`
  	Name           string `json:"name"`
-@@ -124,21 +136,23 @@ func GetImageIntegrationTokenKey(userID int, tokenID int, now int64) (string, er
+@@ -124,21 +203,23 @@ func GetImageIntegrationTokenKey(userID int, tokenID int, now int64) (string, er
  	return row.Key, err
  }
  
@@ -1271,23 +2149,578 @@ index d076bb76..f38b25a1 100644
  	})
  	if err != nil {
  		return err
-@@ -316,10 +330,60 @@ func ImageTokenEffectiveStatus(token *Token, now int64) string {
+@@ -316,10 +397,827 @@ func ImageTokenEffectiveStatus(token *Token, now int64) string {
  	}
  }
  
-+func RecordImageBillingCompletion(
++func validImageBillingIdentity(requestID string, userID int, tokenID int) bool {
++	return strings.TrimSpace(requestID) != "" && len(requestID) <= 64 && userID > 0 && tokenID > 0
++}
++
++func validImageBillingQuota(value int64) bool {
++	return value >= 0 && value <= math.MaxInt32
++}
++
++func invalidateImageBillingQuotaCaches(userID int, tokenID int) {
++	if !common.RedisEnabled || common.RDB == nil || DB == nil {
++		return
++	}
++	_ = invalidateUserCache(userID)
++	if tokenID <= 0 {
++		return
++	}
++	var token Token
++	if err := DB.Unscoped().Select(commonKeyCol).Where("id = ? AND user_id = ?", tokenID, userID).Take(&token).Error; err == nil && token.Key != "" {
++		_ = cacheDeleteToken(token.Key)
++	}
++}
++
++// AdjustImageBillingUserQuota bypasses delayed batch accounting for the
++// durable image path, then invalidates any stale read cache.
++func AdjustImageBillingUserQuota(userID int, delta int64) error {
++	if userID <= 0 || delta < -math.MaxInt32 || delta > math.MaxInt32 || DB == nil {
++		return errors.New("invalid image user quota adjustment")
++	}
++	result := DB.Model(&User{}).Where("id = ?", userID).
++		Update("quota", gorm.Expr("quota + ?", delta))
++	if result.Error != nil {
++		return result.Error
++	}
++	if result.RowsAffected != 1 {
++		return errors.New("image billing user is unavailable")
++	}
++	invalidateImageBillingQuotaCaches(userID, 0)
++	return nil
++}
++
++// AdjustImageBillingTokenQuota bypasses delayed batch accounting for the
++// durable image path. A positive delta refunds quota; a negative delta charges.
++func AdjustImageBillingTokenQuota(userID int, tokenID int, delta int64) error {
++	if userID <= 0 || tokenID <= 0 || delta < -math.MaxInt32 || delta > math.MaxInt32 || DB == nil {
++		return errors.New("invalid image token quota adjustment")
++	}
++	result := DB.Model(&Token{}).
++		Where("id = ? AND user_id = ?", tokenID, userID).
++		Updates(map[string]interface{}{
++			"remain_quota": gorm.Expr("remain_quota + ?", delta),
++			"used_quota":   gorm.Expr("used_quota - ?", delta),
++		})
++	if result.Error != nil {
++		return result.Error
++	}
++	if result.RowsAffected != 1 {
++		return errors.New("image billing token is unavailable")
++	}
++	invalidateImageBillingQuotaCaches(userID, tokenID)
++	return nil
++}
++
++func imageBillingTimestampTx(tx *gorm.DB) (int64, error) {
++	if tx == nil {
++		return 0, errors.New("image billing transaction is unavailable")
++	}
++	var timestamp int64
++	var err error
++	switch {
++	case common.UsingMainDatabase(common.DatabaseTypePostgreSQL):
++		err = tx.Raw("SELECT EXTRACT(EPOCH FROM clock_timestamp())::bigint").Scan(&timestamp).Error
++	case common.UsingMainDatabase(common.DatabaseTypeSQLite):
++		err = tx.Raw("SELECT strftime('%s','now')").Scan(&timestamp).Error
++	default:
++		err = tx.Raw("SELECT UNIX_TIMESTAMP()").Scan(&timestamp).Error
++	}
++	if err != nil {
++		return 0, err
++	}
++	if timestamp <= 0 {
++		return 0, errors.New("database clock returned an invalid image billing timestamp")
++	}
++	return timestamp, nil
++}
++
++func validateAtomicImageBillingReservation(input AtomicImageBillingReservation) error {
++	if !validImageBillingIdentity(input.RequestID, input.UserID, input.TokenID) ||
++		!validImageBillingQuota(input.Amount) ||
++		(input.FundingSource != "wallet" && input.FundingSource != "subscription") ||
++		strings.TrimSpace(input.HandlerLease) == "" || len(input.HandlerLease) > 64 ||
++		strings.TrimSpace(input.ModelName) == "" || len(input.ModelName) > 255 || DB == nil {
++		return errors.New("invalid atomic image billing reservation")
++	}
++	return nil
++}
++
++func loadAtomicImageBillingReservationResult(
++	tx *gorm.DB,
++	operation *ImageBillingOperation,
++) (AtomicImageBillingReservationResult, error) {
++	if tx == nil || operation == nil {
++		return AtomicImageBillingReservationResult{}, errors.New("image billing reservation is unavailable")
++	}
++	result := AtomicImageBillingReservationResult{
++		FundingReserved: operation.FundingReserved,
++		FundingSource:   operation.FundingSource,
++		HandlerLease:    operation.HandlerLeaseID,
++		SubscriptionID:  operation.SubscriptionID,
++		TokenReserved:   operation.TokenReserved,
++	}
++	if operation.FundingSource != "subscription" {
++		return result, nil
++	}
++	var subscription UserSubscription
++	if err := tx.Where("id = ? AND user_id = ?", operation.SubscriptionID, operation.UserID).
++		First(&subscription).Error; err != nil {
++		return AtomicImageBillingReservationResult{}, err
++	}
++	result.AmountUsedAfter = subscription.AmountUsed
++	result.SubscriptionTotal = subscription.AmountTotal
++	result.PlanID = subscription.PlanId
++	plan, err := getSubscriptionPlanByIdTx(tx, subscription.PlanId)
++	if err != nil {
++		return AtomicImageBillingReservationResult{}, err
++	}
++	result.PlanTitle = plan.Title
++	return result, nil
++}
++
++func existingAtomicImageBillingReservation(
++	tx *gorm.DB,
++	input AtomicImageBillingReservation,
++) (*AtomicImageBillingReservationResult, error) {
++	var operation ImageBillingOperation
++	query := lockForUpdate(tx).
++		Where("request_id = ? AND user_id = ? AND token_id = ?", input.RequestID, input.UserID, input.TokenID).
++		Limit(1).
++		Find(&operation)
++	if query.Error != nil {
++		return nil, query.Error
++	}
++	if query.RowsAffected == 0 {
++		return nil, nil
++	}
++	if operation.Status != imageBillingStatusReserved || operation.Action != "" || operation.DispatchedAt != 0 ||
++		operation.FundingSource != input.FundingSource ||
++		operation.FundingReserved != input.Amount || operation.TokenReserved != input.Amount ||
++		operation.ModelName != input.ModelName {
++		return nil, ErrImageBillingReservationExists
++	}
++	result, err := loadAtomicImageBillingReservationResult(tx, &operation)
++	return &result, err
++}
++
++func reserveAtomicImageBillingSubscription(
++	tx *gorm.DB,
++	input AtomicImageBillingReservation,
++	now int64,
++) (*UserSubscription, *SubscriptionPlan, error) {
++	var subscriptions []UserSubscription
++	if err := lockForUpdate(tx).
++		Where("user_id = ? AND status = ? AND end_time > ?", input.UserID, "active", now).
++		Order("end_time asc, id asc").
++		Find(&subscriptions).Error; err != nil {
++		return nil, nil, err
++	}
++	for _, candidate := range subscriptions {
++		subscription := candidate
++		plan, err := getSubscriptionPlanByIdTx(tx, subscription.PlanId)
++		if err != nil {
++			return nil, nil, err
++		}
++		if err := maybeResetUserSubscriptionWithPlanTx(tx, &subscription, plan, now); err != nil {
++			return nil, nil, err
++		}
++		if subscription.AmountTotal > 0 && subscription.AmountTotal-subscription.AmountUsed < input.Amount {
++			continue
++		}
++		if input.Amount > 0 {
++			record := SubscriptionPreConsumeRecord{
++				RequestId:          input.RequestID,
++				UserId:             input.UserID,
++				UserSubscriptionId: subscription.Id,
++				PreConsumed:        input.Amount,
++				Status:             "consumed",
++			}
++			if err := tx.Create(&record).Error; err != nil {
++				return nil, nil, err
++			}
++			subscription.AmountUsed += input.Amount
++			if err := tx.Save(&subscription).Error; err != nil {
++				return nil, nil, err
++			}
++		}
++		return &subscription, plan, nil
++	}
++	return nil, nil, ErrImageBillingSubscriptionUnavailable
++}
++
++// CreateAtomicImageBillingReservation commits Token, funding and recovery state
++// together. The handler lease identifies the dispatch fence. A replay may
++// adopt an existing undispatched reservation, but it always receives the
++// durable lease that was committed with that reservation.
++func CreateAtomicImageBillingReservation(
++	input AtomicImageBillingReservation,
++) (AtomicImageBillingReservationResult, error) {
++	if err := validateAtomicImageBillingReservation(input); err != nil {
++		return AtomicImageBillingReservationResult{}, err
++	}
++	var result AtomicImageBillingReservationResult
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		existing, err := existingAtomicImageBillingReservation(tx, input)
++		if err != nil {
++			return err
++		}
++		if existing != nil {
++			result = *existing
++			return nil
++		}
++
++		now, err := imageBillingTimestampTx(tx)
++		if err != nil {
++			return err
++		}
++		var token Token
++		if err := lockForUpdate(tx).
++			Where("id = ? AND user_id = ?", input.TokenID, input.UserID).
++			First(&token).Error; err != nil {
++			return err
++		}
++		if token.Status != common.TokenStatusEnabled ||
++			(token.ExpiredTime != -1 && token.ExpiredTime < now) {
++			return errors.New("image billing token is unavailable")
++		}
++		if !token.UnlimitedQuota && int64(token.RemainQuota) < input.Amount {
++			return ErrImageBillingTokenQuotaInsufficient
++		}
++		var user User
++		if err := lockForUpdate(tx).Where("id = ?", input.UserID).First(&user).Error; err != nil {
++			return err
++		}
++		if user.Status != common.UserStatusEnabled {
++			return errors.New("image billing user is unavailable")
++		}
++
++		var subscription *UserSubscription
++		var plan *SubscriptionPlan
++		if input.FundingSource == "wallet" {
++			if int64(user.Quota) < input.Amount {
++				return ErrImageBillingUserQuotaInsufficient
++			}
++			if input.Amount > 0 {
++				if err := tx.Model(&user).Update("quota", gorm.Expr("quota - ?", input.Amount)).Error; err != nil {
++					return err
++				}
++			}
++		} else {
++			subscription, plan, err = reserveAtomicImageBillingSubscription(tx, input, now)
++			if err != nil {
++				return err
++			}
++		}
++
++		operation := ImageBillingOperation{
++			RequestID:       input.RequestID,
++			UserID:          input.UserID,
++			TokenID:         input.TokenID,
++			FundingSource:   input.FundingSource,
++			FundingReserved: input.Amount,
++			TokenReserved:   input.Amount,
++			ModelName:       input.ModelName,
++			HandlerLeaseID:  input.HandlerLease,
++			HandlerLeaseEnd: now + imageBillingHandlerLeaseSeconds,
++			Status:          imageBillingStatusReserved,
++			CreatedAt:       now,
++			UpdatedAt:       now,
++		}
++		if subscription != nil {
++			operation.SubscriptionID = subscription.Id
++		}
++		if err := tx.Create(&operation).Error; err != nil {
++			return err
++		}
++		if input.Amount > 0 {
++			if err := tx.Model(&token).Updates(map[string]interface{}{
++				"accessed_time": common.GetTimestamp(),
++				"remain_quota":  gorm.Expr("remain_quota - ?", input.Amount),
++				"used_quota":    gorm.Expr("used_quota + ?", input.Amount),
++			}).Error; err != nil {
++				return err
++			}
++		}
++		result = AtomicImageBillingReservationResult{
++			FundingReserved: input.Amount,
++			FundingSource:   input.FundingSource,
++			HandlerLease:    input.HandlerLease,
++			TokenReserved:   input.Amount,
++		}
++		if subscription != nil && plan != nil {
++			result.AmountUsedAfter = subscription.AmountUsed
++			result.PlanID = subscription.PlanId
++			result.PlanTitle = plan.Title
++			result.SubscriptionID = subscription.Id
++			result.SubscriptionTotal = subscription.AmountTotal
++		}
++		return nil
++	})
++	if err != nil {
++		// A failed COMMIT reply may still mean the transaction committed. Only the
++		// invocation-specific lease may adopt that exact durable reservation.
++		var operation ImageBillingOperation
++		lookup := DB.Where(
++			"request_id = ? AND user_id = ? AND token_id = ? AND handler_lease_id = ?",
++			input.RequestID,
++			input.UserID,
++			input.TokenID,
++			input.HandlerLease,
++		).Limit(1).Find(&operation)
++		if lookup.Error != nil || lookup.RowsAffected == 0 || operation.Status != imageBillingStatusReserved ||
++			operation.Action != "" || operation.DispatchedAt != 0 ||
++			operation.FundingSource != input.FundingSource || operation.FundingReserved != input.Amount ||
++			operation.TokenReserved != input.Amount || operation.ModelName != input.ModelName {
++			return AtomicImageBillingReservationResult{}, err
++		}
++		loaded, loadErr := loadAtomicImageBillingReservationResult(DB, &operation)
++		if loadErr != nil {
++			return AtomicImageBillingReservationResult{}, err
++		}
++		result = loaded
++	}
++	invalidateImageBillingQuotaCaches(input.UserID, input.TokenID)
++	return result, nil
++}
++
++func MarkImageBillingDispatched(requestID string, userID int, tokenID int, handlerLease string) error {
++	if !validImageBillingIdentity(requestID, userID, tokenID) || strings.TrimSpace(handlerLease) == "" || DB == nil {
++		return errors.New("invalid image billing dispatch identity")
++	}
++	return DB.Transaction(func(tx *gorm.DB) error {
++		var operation ImageBillingOperation
++		if err := lockForUpdate(tx).
++			Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
++			First(&operation).Error; err != nil {
++			return err
++		}
++		if operation.Status != imageBillingStatusReserved || operation.Action != "" ||
++			operation.HandlerLeaseID != handlerLease {
++			return errors.New("image billing reservation is not dispatchable")
++		}
++		if operation.DispatchedAt > 0 {
++			return nil
++		}
++		now, err := imageBillingTimestampTx(tx)
++		if err != nil {
++			return err
++		}
++		if operation.HandlerLeaseEnd < now {
++			return errors.New("image billing handler lease expired")
++		}
++		return tx.Model(&operation).Updates(map[string]interface{}{
++			"dispatched_at": now,
++			"updated_at":    now,
++		}).Error
++	})
++}
++
++func scheduleImageBillingOperation(
++	requestID string,
++	userID int,
++	tokenID int,
++	action string,
++	targetQuota int64,
++	modelName string,
++) error {
++	if !validImageBillingIdentity(requestID, userID, tokenID) ||
++		(action != imageBillingActionRefund && action != imageBillingActionSettlement) ||
++		!validImageBillingQuota(targetQuota) || len(modelName) > 255 ||
++		(action == imageBillingActionRefund && (targetQuota != 0 || modelName != "")) || DB == nil {
++		return errors.New("invalid image billing operation")
++	}
++	return DB.Transaction(func(tx *gorm.DB) error {
++		var operation ImageBillingOperation
++		if err := lockForUpdate(tx).
++			Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
++			First(&operation).Error; err != nil {
++			return err
++		}
++		if operation.Action != "" {
++			if operation.Action != action || operation.TargetQuota != targetQuota || operation.ModelName != modelName {
++				return errors.New("image billing operation already has a different outcome")
++			}
++			return nil
++		}
++		if operation.Status != imageBillingStatusReserved {
++			return errors.New("image billing reservation is not schedulable")
++		}
++		now, err := imageBillingTimestampTx(tx)
++		if err != nil {
++			return err
++		}
++		return tx.Model(&operation).Updates(map[string]interface{}{
++			"action":            action,
++			"handler_lease_end": 0,
++			"handler_lease_id":  "",
++			"model_name":        modelName,
++			"status":            imageBillingStatusPending,
++			"target_quota":      targetQuota,
++			"updated_at":        now,
++		}).Error
++	})
++}
++
++func ScheduleImageBillingRefund(requestID string, userID int, tokenID int) error {
++	return scheduleImageBillingOperation(requestID, userID, tokenID, imageBillingActionRefund, 0, "")
++}
++
++func ScheduleImageBillingSettlement(
++	requestID string,
++	userID int,
++	tokenID int,
++	targetQuota int64,
++	modelName string,
++) error {
++	return scheduleImageBillingOperation(
++		requestID,
++		userID,
++		tokenID,
++		imageBillingActionSettlement,
++		targetQuota,
++		modelName,
++	)
++}
++
++func applyImageFundingDelta(tx *gorm.DB, operation *ImageBillingOperation, delta int64) error {
++	switch operation.FundingSource {
++	case "wallet":
++		result := tx.Unscoped().Model(&User{}).Where("id = ?", operation.UserID).
++			Update("quota", gorm.Expr("quota - ?", delta))
++		if result.Error != nil {
++			return result.Error
++		}
++		if result.RowsAffected != 1 {
++			return errors.New("image billing user is unavailable")
++		}
++	case "subscription":
++		var subscription UserSubscription
++		if err := lockForUpdate(tx).Where("id = ? AND user_id = ?", operation.SubscriptionID, operation.UserID).
++			First(&subscription).Error; err != nil {
++			return err
++		}
++		nextUsed := subscription.AmountUsed + delta
++		if nextUsed < 0 {
++			nextUsed = 0
++		}
++		if subscription.AmountTotal > 0 && nextUsed > subscription.AmountTotal {
++			return errors.New("image billing subscription quota is insufficient")
++		}
++		if err := tx.Model(&subscription).Updates(map[string]interface{}{
++			"amount_used": nextUsed,
++			"updated_at":  common.GetTimestamp(),
++		}).Error; err != nil {
++			return err
++		}
++		if operation.Action == imageBillingActionRefund && operation.FundingReserved > 0 {
++			result := tx.Model(&SubscriptionPreConsumeRecord{}).
++				Where("request_id = ? AND user_id = ? AND user_subscription_id = ?", operation.RequestID, operation.UserID, operation.SubscriptionID).
++				Updates(map[string]interface{}{"status": "refunded", "updated_at": common.GetTimestamp()})
++			if result.Error != nil {
++				return result.Error
++			}
++			if result.RowsAffected != 1 {
++				return errors.New("image billing subscription reservation is unavailable")
++			}
++		}
++	default:
++		return errors.New("image billing funding source is invalid")
++	}
++	return nil
++}
++
++// ApplyImageBillingOperation applies the scheduled quota delta and advances
++// the durable row in the same transaction. It is safe after a lost COMMIT reply.
++func ApplyImageBillingOperation(requestID string, userID int, tokenID int) error {
++	if !validImageBillingIdentity(requestID, userID, tokenID) || DB == nil {
++		return errors.New("invalid image billing identity")
++	}
++	applied := false
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		var operation ImageBillingOperation
++		if err := lockForUpdate(tx).
++			Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
++			First(&operation).Error; err != nil {
++			return err
++		}
++		if operation.Status == imageBillingStatusApplied || operation.Status == imageBillingStatusFinalizing ||
++			operation.Status == imageBillingStatusCompleted {
++			applied = true
++			return nil
++		}
++		if operation.Status != imageBillingStatusPending ||
++			(operation.Action != imageBillingActionRefund && operation.Action != imageBillingActionSettlement) {
++			return errors.New("image billing operation is not pending")
++		}
++		fundingTarget := operation.TargetQuota
++		if operation.Action == imageBillingActionRefund {
++			fundingTarget = 0
++		}
++		if err := applyImageFundingDelta(tx, &operation, fundingTarget-operation.FundingReserved); err != nil {
++			return err
++		}
++		tokenTarget := operation.TargetQuota
++		if operation.Action == imageBillingActionRefund {
++			tokenTarget = 0
++		}
++		tokenDelta := tokenTarget - operation.TokenReserved
++		if tokenDelta != 0 {
++			result := tx.Unscoped().Model(&Token{}).
++				Where("id = ? AND user_id = ?", operation.TokenID, operation.UserID).
++				Updates(map[string]interface{}{
++					"remain_quota": gorm.Expr("remain_quota - ?", tokenDelta),
++					"used_quota":   gorm.Expr("used_quota + ?", tokenDelta),
++				})
++			if result.Error != nil {
++				return result.Error
++			}
++			if result.RowsAffected != 1 {
++				return errors.New("image billing token is unavailable")
++			}
++		}
++		now, err := imageBillingTimestampTx(tx)
++		if err != nil {
++			return err
++		}
++		if err := tx.Model(&operation).Updates(map[string]interface{}{
++			"status":     imageBillingStatusApplied,
++			"updated_at": now,
++		}).Error; err != nil {
++			return err
++		}
++		applied = true
++		return nil
++	})
++	if err != nil {
++		var operation ImageBillingOperation
++		probe := DB.Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
++			Limit(1).
++			Find(&operation)
++		if probe.Error != nil || probe.RowsAffected == 0 ||
++			(operation.Status != imageBillingStatusApplied &&
++				operation.Status != imageBillingStatusFinalizing &&
++				operation.Status != imageBillingStatusCompleted) {
++			return err
++		}
++		applied = true
++	}
++	if applied {
++		invalidateImageBillingQuotaCaches(userID, tokenID)
++	}
++	return nil
++}
++
++func recordImageBillingCompletionTx(
++	tx *gorm.DB,
 +	requestID string,
 +	userID int,
 +	tokenID int,
 +	summary common.ImageWorkerBillingSummary,
 +) error {
-+	if requestID == "" || userID <= 0 || tokenID <= 0 || summary.CompletedAt <= 0 ||
-+		summary.NetQuota < 0 || len(summary.ModelName) > 255 {
-+		return errors.New("invalid billing completion identity")
-+	}
-+	if DB == nil {
-+		return errors.New("database is unavailable")
-+	}
 +	completion := ImageBillingCompletion{
 +		RequestID:   requestID,
 +		UserID:      userID,
@@ -1296,19 +2729,231 @@ index d076bb76..f38b25a1 100644
 +		ModelName:   summary.ModelName,
 +		NetQuota:    summary.NetQuota,
 +	}
-+	if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&completion).Error; err != nil {
++	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&completion).Error; err != nil {
 +		return err
 +	}
 +	var stored ImageBillingCompletion
-+	if err := DB.Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
++	if err := tx.Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
 +		First(&stored).Error; err != nil {
 +		return err
 +	}
-+	if stored.CompletedAt != completion.CompletedAt || stored.ModelName != completion.ModelName ||
-+		stored.NetQuota != completion.NetQuota {
++	if stored.ModelName != completion.ModelName || stored.NetQuota != completion.NetQuota {
 +		return errors.New("billing completion already has different values")
 +	}
 +	return nil
++}
++
++func completeImageBillingFinalization(requestID string, userID int, tokenID int) error {
++	return DB.Transaction(func(tx *gorm.DB) error {
++		var operation ImageBillingOperation
++		if err := lockForUpdate(tx).
++			Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
++			First(&operation).Error; err != nil {
++			return err
++		}
++		if operation.Status != imageBillingStatusFinalizing && operation.Status != imageBillingStatusCompleted {
++			return errors.New("image billing operation is not finalizing")
++		}
++		summary := common.ImageWorkerBillingSummary{
++			CompletedAt: operation.CompletedAt,
++			ModelName:   operation.ModelName,
++			NetQuota:    operation.TargetQuota,
++		}
++		if err := recordImageBillingCompletionTx(tx, requestID, userID, tokenID, summary); err != nil {
++			return err
++		}
++		if operation.Status == imageBillingStatusCompleted {
++			return nil
++		}
++		now, err := imageBillingTimestampTx(tx)
++		if err != nil {
++			return err
++		}
++		return tx.Model(&operation).Updates(map[string]interface{}{
++			"status":     imageBillingStatusCompleted,
++			"updated_at": now,
++		}).Error
++	})
++}
++
++// FinalizeImageBillingOperation durably records finalization intent before it
++// writes the completion marker. If the second transaction fails, lookup can
++// retry it without touching quota a second time.
++func FinalizeImageBillingOperation(
++	requestID string,
++	userID int,
++	tokenID int,
++	summary common.ImageWorkerBillingSummary,
++) error {
++	if !validImageBillingIdentity(requestID, userID, tokenID) || summary.CompletedAt <= 0 ||
++		!validImageBillingQuota(summary.NetQuota) || len(summary.ModelName) > 255 || DB == nil {
++		return errors.New("invalid image billing finalization")
++	}
++	fallback := false
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		var operation ImageBillingOperation
++		query := lockForUpdate(tx).
++			Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
++			Limit(1).Find(&operation)
++		if query.Error != nil {
++			return query.Error
++		}
++		if query.RowsAffected == 0 {
++			fallback = true
++			return nil
++		}
++		if operation.Status != imageBillingStatusApplied && operation.Status != imageBillingStatusFinalizing &&
++			operation.Status != imageBillingStatusCompleted {
++			return errors.New("image billing operation is not applied")
++		}
++		if operation.TargetQuota != summary.NetQuota ||
++			(operation.Action == imageBillingActionRefund && summary.ModelName != "") ||
++			(operation.Action == imageBillingActionSettlement && operation.ModelName != "" &&
++				operation.ModelName != summary.ModelName) {
++			return errors.New("image billing finalization does not match the operation")
++		}
++		if operation.Status == imageBillingStatusFinalizing || operation.Status == imageBillingStatusCompleted {
++			return nil
++		}
++		now, err := imageBillingTimestampTx(tx)
++		if err != nil {
++			return err
++		}
++		return tx.Model(&operation).Updates(map[string]interface{}{
++			"completed_at": summary.CompletedAt,
++			"model_name":   summary.ModelName,
++			"status":       imageBillingStatusFinalizing,
++			"updated_at":   now,
++		}).Error
++	})
++	if err != nil {
++		return err
++	}
++	if fallback {
++		return RecordImageBillingCompletion(requestID, userID, tokenID, summary)
++	}
++	return completeImageBillingFinalization(requestID, userID, tokenID)
++}
++
++func prepareImageBillingRecovery(
++	requestID string,
++	userID int,
++	tokenID int,
++) (ImageBillingOperation, bool, error) {
++	var selected ImageBillingOperation
++	ready := false
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		var operation ImageBillingOperation
++		query := lockForUpdate(tx).
++			Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
++			Limit(1).
++			Find(&operation)
++		if query.Error != nil {
++			return query.Error
++		}
++		if query.RowsAffected == 0 {
++			return nil
++		}
++		now, err := imageBillingTimestampTx(tx)
++		if err != nil {
++			return err
++		}
++		if operation.Status == imageBillingStatusReserved {
++			if operation.DispatchedAt > 0 || operation.HandlerLeaseEnd >= now {
++				selected = operation
++				return nil
++			}
++			if err := tx.Model(&operation).Updates(map[string]interface{}{
++				"action":            imageBillingActionRefund,
++				"handler_lease_end": 0,
++				"handler_lease_id":  "",
++				"model_name":        "",
++				"status":            imageBillingStatusPending,
++				"target_quota":      0,
++				"updated_at":        now,
++			}).Error; err != nil {
++				return err
++			}
++			operation.Action = imageBillingActionRefund
++			operation.HandlerLeaseEnd = 0
++			operation.HandlerLeaseID = ""
++			operation.ModelName = ""
++			operation.Status = imageBillingStatusPending
++			operation.TargetQuota = 0
++			operation.UpdatedAt = now
++		}
++		selected = operation
++		switch operation.Status {
++		case imageBillingStatusPending, imageBillingStatusFinalizing, imageBillingStatusCompleted:
++			ready = true
++		case imageBillingStatusApplied:
++			ready = now-operation.UpdatedAt >= imageBillingRecoveryDelaySeconds
++		default:
++			return errors.New("image billing operation has an invalid status")
++		}
++		return nil
++	})
++	return selected, ready, err
++}
++
++// RecoverImageBillingOperation is called by the authenticated lookup endpoint.
++// It may apply a scheduled delta immediately, but only a stale applied state may
++// publish a completion marker. An undispatched reservation is refundable only
++// after its handler lease expires; a dispatched reservation stays uncertain.
++func RecoverImageBillingOperation(requestID string, userID int, tokenID int) (bool, error) {
++	if !validImageBillingIdentity(requestID, userID, tokenID) || DB == nil {
++		return false, errors.New("invalid image billing recovery identity")
++	}
++	operation, ready, err := prepareImageBillingRecovery(requestID, userID, tokenID)
++	if err != nil {
++		return false, err
++	}
++	if operation.RequestID == "" || !ready {
++		return false, nil
++	}
++	if operation.Status == imageBillingStatusPending {
++		if err := ApplyImageBillingOperation(requestID, userID, tokenID); err != nil {
++			return false, err
++		}
++		return false, nil
++	}
++	if operation.Status == imageBillingStatusApplied {
++		modelName := operation.ModelName
++		if operation.Action == imageBillingActionRefund {
++			modelName = ""
++		}
++		if err := FinalizeImageBillingOperation(requestID, userID, tokenID, common.ImageWorkerBillingSummary{
++			CompletedAt: common.GetTimestamp(),
++			ModelName:   modelName,
++			NetQuota:    operation.TargetQuota,
++		}); err != nil {
++			return false, err
++		}
++		return true, nil
++	}
++	if operation.Status == imageBillingStatusFinalizing || operation.Status == imageBillingStatusCompleted {
++		if err := completeImageBillingFinalization(requestID, userID, tokenID); err != nil {
++			return false, err
++		}
++		return true, nil
++	}
++	return false, errors.New("image billing operation has an invalid status")
++}
++
++func RecordImageBillingCompletion(
++	requestID string,
++	userID int,
++	tokenID int,
++	summary common.ImageWorkerBillingSummary,
++) error {
++	if requestID == "" || userID <= 0 || tokenID <= 0 || summary.CompletedAt <= 0 ||
++		!validImageBillingQuota(summary.NetQuota) || len(summary.ModelName) > 255 {
++		return errors.New("invalid billing completion identity")
++	}
++	if DB == nil {
++		return errors.New("database is unavailable")
++	}
++	return recordImageBillingCompletionTx(DB, requestID, userID, tokenID, summary)
 +}
 +
  func LookupImageBilling(requestID string, userID int, tokenID int) (ImageBillingSummary, error) {
@@ -1332,7 +2977,7 @@ index d076bb76..f38b25a1 100644
  	if LOG_DB == nil {
  		return ImageBillingSummary{}, errors.New("log database is unavailable")
  	}
-@@ -331,7 +395,7 @@ func LookupImageBilling(requestID string, userID int, tokenID int) (ImageBilling
+@@ -331,7 +1229,7 @@ func LookupImageBilling(requestID string, userID int, tokenID int) (ImageBilling
  		Type      int
  	}
  	var rows []billingRow
@@ -1341,19 +2986,13 @@ index d076bb76..f38b25a1 100644
  		Select("type", "quota", "model_name", "created_at").
  		Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
  		Where("type IN ?", []int{LogTypeConsume, LogTypeRefund}).
-@@ -345,39 +409,52 @@ func LookupImageBilling(requestID string, userID int, tokenID int) (ImageBilling
+@@ -345,39 +1243,46 @@ func LookupImageBilling(requestID string, userID int, tokenID int) (ImageBilling
  		return ImageBillingSummary{}, errors.New("too many billing rows for request")
  	}
  
 -	summary := ImageBillingSummary{}
 +	completion := completions[0]
-+	summary := ImageBillingSummary{
-+		ConsumeQuota: completion.NetQuota,
-+		CreatedAt:    completion.CompletedAt,
-+		Found:        true,
-+		ModelName:    completion.ModelName,
-+		NetQuota:     completion.NetQuota,
-+	}
++	summary := ImageBillingSummary{CreatedAt: completion.CompletedAt, Found: true}
 +	if len(rows) == 0 {
 +		return summary, nil
 +	}
@@ -1408,27 +3047,52 @@ index d076bb76..f38b25a1 100644
  
  func ImageBillingTime(createdAt int64) *time.Time {
 diff --git a/model/main.go b/model/main.go
-index 76f98a59..fd5908c1 100644
+index 76f98a5..2a67a73 100644
 --- a/model/main.go
 +++ b/model/main.go
-@@ -297,6 +297,7 @@ func migrateDB() error {
+@@ -297,6 +297,8 @@ func migrateDB() error {
  		&SystemInstance{},
  		&SystemTask{},
  		&SystemTaskLock{},
 +		&ImageBillingCompletion{},
++		&ImageBillingOperation{},
  		&CasbinRule{},
  		&AuthzRole{},
  	)
-@@ -351,6 +352,7 @@ func migrateDBFast() error {
+@@ -351,6 +353,8 @@ func migrateDBFast() error {
  		{&SystemInstance{}, "SystemInstance"},
  		{&SystemTask{}, "SystemTask"},
  		{&SystemTaskLock{}, "SystemTaskLock"},
 +		{&ImageBillingCompletion{}, "ImageBillingCompletion"},
++		{&ImageBillingOperation{}, "ImageBillingOperation"},
  	}
  	// 动态计算migration数量，确保errChan缓冲区足够大
  	errChan := make(chan error, len(migrations))
+diff --git a/model/subscription.go b/model/subscription.go
+index b8ae977..bc41a10 100644
+--- a/model/subscription.go
++++ b/model/subscription.go
+@@ -1448,7 +1448,17 @@ func CleanupSubscriptionPreConsumeRecords(olderThanSeconds int64) (int64, error)
+ 		olderThanSeconds = 7 * 24 * 3600
+ 	}
+ 	cutoff := GetDBTimestamp() - olderThanSeconds
+-	res := DB.Where("updated_at < ?", cutoff).Delete(&SubscriptionPreConsumeRecord{})
++	res := DB.Where(
++		`updated_at < ? AND NOT EXISTS (
++			SELECT 1 FROM image_billing_operations AS image_operation
++			WHERE image_operation.request_id = subscription_pre_consume_records.request_id
++			  AND image_operation.user_id = subscription_pre_consume_records.user_id
++			  AND image_operation.subscription_id = subscription_pre_consume_records.user_subscription_id
++			  AND image_operation.status <> ?
++		)`,
++		cutoff,
++		imageBillingStatusCompleted,
++	).Delete(&SubscriptionPreConsumeRecord{})
+ 	return res.RowsAffected, res.Error
+ }
+ 
 diff --git a/relay/channel/api_request.go b/relay/channel/api_request.go
-index f2601600..3d36f593 100644
+index f260160..3d36f59 100644
 --- a/relay/channel/api_request.go
 +++ b/relay/channel/api_request.go
 @@ -474,7 +474,16 @@ func sendPingData(c *gin.Context, mutex *sync.Mutex) error {
@@ -1450,7 +3114,7 @@ index f2601600..3d36f593 100644
  	if info.ChannelSetting.Proxy != "" {
 diff --git a/relay/channel/image_worker_request_test.go b/relay/channel/image_worker_request_test.go
 new file mode 100644
-index 00000000..ea3f72f4
+index 0000000..ea3f72f
 --- /dev/null
 +++ b/relay/channel/image_worker_request_test.go
 @@ -0,0 +1,43 @@
@@ -1498,7 +3162,7 @@ index 00000000..ea3f72f4
 +	assert.NoError(t, request.Context().Err())
 +}
 diff --git a/relay/common/billing.go b/relay/common/billing.go
-index 3971426b..c7eacdd4 100644
+index 3971426..6c6a574 100644
 --- a/relay/common/billing.go
 +++ b/relay/common/billing.go
 @@ -10,8 +10,9 @@ type BillingSettler interface {
@@ -1507,14 +3171,25 @@ index 3971426b..c7eacdd4 100644
  	// Refund 退还所有预扣费额度（资金来源 + 令牌），幂等安全。
 -	// 通过 gopool 异步执行。如果已经结算或退款则不做任何操作。
 -	Refund(c *gin.Context)
-+	// 普通请求通过 gopool 异步执行；受控图片请求在分发后同步执行，确保
-+	// completion marker 不会先于退款落库。如果已经结算或退款则不做任何操作。
++	// 普通请求通过 gopool 异步执行；受控图片请求同步执行并持久化恢复状态，
++	// 确保失败响应和 completion marker 不会先于退款落库。
 +	Refund(c *gin.Context) error
  
  	// NeedsRefund 返回会话是否存在需要退还的预扣状态（未结算且未退款）。
  	NeedsRefund() bool
+@@ -19,6 +20,10 @@ type BillingSettler interface {
+ 	// GetPreConsumedQuota 返回实际预扣的额度值（信任用户可能为 0）。
+ 	GetPreConsumedQuota() int
+ 
++	// MarkDispatched persists the controlled image dispatch fence before the
++	// upstream transport is opened. A failure must prevent the network call.
++	MarkDispatched() error
++
+ 	// Reserve 将预扣额度补到目标值；若目标值不高于当前预扣额度则不做任何事。
+ 	Reserve(targetQuota int) error
+ }
 diff --git a/relay/image_handler.go b/relay/image_handler.go
-index 52aa3e78..fada97df 100644
+index 52aa3e7..61b7e5a 100644
 --- a/relay/image_handler.go
 +++ b/relay/image_handler.go
 @@ -2,6 +2,7 @@ package relay
@@ -1586,15 +3261,33 @@ index 52aa3e78..fada97df 100644
  func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
  	info.InitChannelMeta(c)
  
-@@ -90,6 +145,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
+@@ -90,6 +145,25 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
  
  	statusCodeMappingStr := c.GetString("status_code_mapping")
  
++	if c.GetBool(common.ImageWorkerRelayContextKey) {
++		if info.Billing == nil {
++			return types.NewErrorWithStatusCode(
++				errors.New("image billing reservation is unavailable"),
++				types.ErrorCodeUpdateDataError,
++				http.StatusServiceUnavailable,
++				types.ErrOptionWithSkipRetry(),
++			)
++		}
++		if err := info.Billing.MarkDispatched(); err != nil {
++			return types.NewErrorWithStatusCode(
++				err,
++				types.ErrorCodeUpdateDataError,
++				http.StatusServiceUnavailable,
++				types.ErrOptionWithSkipRetry(),
++			)
++		}
++	}
 +	markImageWorkerRelayDispatched(c)
  	resp, err := adaptor.DoRequest(c, info, requestBody)
  	if err != nil {
  		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
-@@ -98,6 +154,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
+@@ -98,6 +172,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
  	if resp != nil {
  		httpResp = resp.(*http.Response)
  		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
@@ -1605,7 +3298,7 @@ index 52aa3e78..fada97df 100644
  		if httpResp.StatusCode != http.StatusOK {
  			if httpResp.StatusCode == http.StatusCreated && info.ApiType == constant.APITypeReplicate {
  				// replicate channel returns 201 Created when using Prefer: wait, treat it as success.
-@@ -160,3 +220,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
+@@ -160,3 +238,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
  	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
  	return nil
  }
@@ -1618,7 +3311,7 @@ index 52aa3e78..fada97df 100644
 +}
 diff --git a/relay/image_worker_relay_test.go b/relay/image_worker_relay_test.go
 new file mode 100644
-index 00000000..e58bd0dd
+index 0000000..e58bd0d
 --- /dev/null
 +++ b/relay/image_worker_relay_test.go
 @@ -0,0 +1,69 @@
@@ -1692,7 +3385,7 @@ index 00000000..e58bd0dd
 +	assert.Equal(t, imageWorkerMaxResponseBytes, maximumError.Limit)
 +}
 diff --git a/router/relay-router.go b/router/relay-router.go
-index 17a13cad..45c866b5 100644
+index 17a13ca..45c866b 100644
 --- a/router/relay-router.go
 +++ b/router/relay-router.go
 @@ -70,6 +70,7 @@ func SetRelayRouter(router *gin.Engine) {
@@ -1704,7 +3397,7 @@ index 17a13cad..45c866b5 100644
  	{
  		// WebSocket 路由（统一到 Relay）
 diff --git a/service/billing_session.go b/service/billing_session.go
-index 32344eaf..6d7f8c92 100644
+index 32344ea..8ffb19d 100644
 --- a/service/billing_session.go
 +++ b/service/billing_session.go
 @@ -1,6 +1,7 @@
@@ -1715,29 +3408,130 @@ index 32344eaf..6d7f8c92 100644
  	"fmt"
  	"net/http"
  	"strings"
-@@ -78,12 +79,13 @@ func (s *BillingSession) Settle(actualQuota int) error {
+@@ -14,6 +15,7 @@ import (
+ 
+ 	"github.com/bytedance/gopkg/util/gopool"
+ 	"github.com/gin-gonic/gin"
++	"github.com/google/uuid"
+ )
+ 
+ // ---------------------------------------------------------------------------
+@@ -23,16 +25,20 @@ import (
+ // BillingSession 封装单次请求的预扣费/结算/退款生命周期。
+ // 实现 relaycommon.BillingSettler 接口。
+ type BillingSession struct {
+-	relayInfo        *relaycommon.RelayInfo
+-	funding          FundingSource
+-	preConsumedQuota int  // 实际预扣额度（信任用户可能为 0）
+-	tokenConsumed    int  // 令牌额度实际扣减量
+-	extraReserved    int  // 发送前补充预扣的额度（订阅退款时需要单独回滚）
+-	trusted          bool // 是否命中信任额度旁路
+-	fundingSettled   bool // funding.Settle 已成功，资金来源已提交
+-	settled          bool // Settle 全部完成（资金 + 令牌）
+-	refunded         bool // Refund 已调用
+-	mu               sync.Mutex
++	relayInfo          *relaycommon.RelayInfo
++	funding            FundingSource
++	preConsumedQuota   int  // 实际预扣额度（信任用户可能为 0）
++	tokenConsumed      int  // 令牌额度实际扣减量
++	extraReserved      int  // 发送前补充预扣的额度（订阅退款时需要单独回滚）
++	trusted            bool // 是否命中信任额度旁路
++	fundingSettled     bool // funding.Settle 已成功，资金来源已提交
++	settled            bool // Settle 全部完成（资金 + 令牌）
++	refunded           bool // Refund 全部完成
++	refunding          bool // Refund 正在执行，防止并发重复加回额度
++	directImageWorker  bool // 图片 Worker 绕过延迟批量额度写入
++	durableImageWorker bool // reservation 已持久化，可由 lookup 恢复
++	handlerLease       string
++	mu                 sync.Mutex
+ }
+ 
+ // Settle 根据实际消耗额度进行结算。
+@@ -44,6 +50,26 @@ func (s *BillingSession) Settle(actualQuota int) error {
+ 	if s.settled {
+ 		return nil
+ 	}
++	if s.durableImageWorker {
++		if err := model.ScheduleImageBillingSettlement(
++			s.relayInfo.RequestId,
++			s.relayInfo.UserId,
++			s.relayInfo.TokenId,
++			int64(actualQuota),
++			s.relayInfo.OriginModelName,
++		); err != nil {
++			return err
++		}
++		if err := model.ApplyImageBillingOperation(
++			s.relayInfo.RequestId,
++			s.relayInfo.UserId,
++			s.relayInfo.TokenId,
++		); err != nil {
++			return err
++		}
++		s.settled = true
++		return nil
++	}
+ 	delta := actualQuota - s.preConsumedQuota
+ 	if delta == 0 {
+ 		s.settled = true
+@@ -78,14 +104,23 @@ func (s *BillingSession) Settle(actualQuota int) error {
  	return tokenErr
  }
  
 -// Refund 退还所有预扣费，幂等安全，异步执行。
 -func (s *BillingSession) Refund(c *gin.Context) {
-+// Refund 退还所有预扣费，幂等安全。普通请求异步执行；已经进入上游
-+// DoRequest 的受控图片请求同步执行，以便请求完成标记晚于退款落库。
++// Refund 退还所有预扣费，幂等安全。普通请求异步执行；受控图片请求
++// 同步执行并使用持久状态机，以便失败响应不会先于退款落库。
 +func (s *BillingSession) Refund(c *gin.Context) error {
  	s.mu.Lock()
- 	if s.settled || s.refunded || !s.needsRefundLocked() {
+-	if s.settled || s.refunded || !s.needsRefundLocked() {
++	if s.settled || s.refunded {
  		s.mu.Unlock()
 -		return
 +		return nil
++	}
++	if s.refunding {
++		s.mu.Unlock()
++		return errors.New("billing refund is already in progress")
  	}
- 	s.refunded = true
+-	s.refunded = true
++	if !s.needsRefundLocked() {
++		s.mu.Unlock()
++		return nil
++	}
++	s.refunding = true
  	s.mu.Unlock()
-@@ -103,23 +105,33 @@ func (s *BillingSession) Refund(c *gin.Context) {
+ 
+ 	logger.LogInfo(c, fmt.Sprintf("用户 %d 请求失败, 返还预扣费（token_quota=%s, funding=%s）",
+@@ -103,23 +138,63 @@ func (s *BillingSession) Refund(c *gin.Context) {
  	subscriptionId := s.relayInfo.SubscriptionId
  	funding := s.funding
  
 -	gopool.Go(func() {
++	finish := func(err error) error {
++		s.mu.Lock()
++		s.refunding = false
++		if err == nil {
++			s.refunded = true
++		}
++		s.mu.Unlock()
++		return err
++	}
 +	refund := func() error {
++		if s.durableImageWorker && c != nil && c.GetBool(common.ImageWorkerRelayContextKey) {
++			if err := model.ScheduleImageBillingRefund(
++				s.relayInfo.RequestId,
++				s.relayInfo.UserId,
++				s.relayInfo.TokenId,
++			); err != nil {
++				return finish(err)
++			}
++			return finish(model.ApplyImageBillingOperation(
++				s.relayInfo.RequestId,
++				s.relayInfo.UserId,
++				s.relayInfo.TokenId,
++			))
++		}
 +		var refundErrors []error
  		// 1) 退还资金来源
  		if err := funding.Refund(); err != nil {
@@ -1752,15 +3546,23 @@ index 32344eaf..6d7f8c92 100644
  		}
  		// 2) 退还令牌额度
  		if tokenConsumed > 0 && !isPlayground {
- 			if err := model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed); err != nil {
+-			if err := model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed); err != nil {
++			var err error
++			if s.directImageWorker {
++				err = model.AdjustImageBillingTokenQuota(s.relayInfo.UserId, tokenId, int64(tokenConsumed))
++			} else {
++				err = model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed)
++			}
++			if err != nil {
  				common.SysLog("error refunding token quota: " + err.Error())
 +				refundErrors = append(refundErrors, err)
  			}
  		}
 -	})
-+		return errors.Join(refundErrors...)
++		return finish(errors.Join(refundErrors...))
 +	}
-+	if c != nil && c.GetBool(common.ImageWorkerRelayContextKey) && c.GetBool(common.ImageWorkerDispatchedKey) {
++	if c != nil && c.GetBool(common.ImageWorkerRelayContextKey) &&
++		(s.durableImageWorker || c.GetBool(common.ImageWorkerDispatchedKey)) {
 +		return refund()
 +	}
 +	gopool.Go(func() { _ = refund() })
@@ -1768,9 +3570,365 @@ index 32344eaf..6d7f8c92 100644
  }
  
  // NeedsRefund 返回是否存在需要退还的预扣状态。
+@@ -130,7 +205,7 @@ func (s *BillingSession) NeedsRefund() bool {
+ }
+ 
+ func (s *BillingSession) needsRefundLocked() bool {
+-	if s.settled || s.refunded || s.fundingSettled {
++	if s.settled || s.refunded || s.refunding || s.fundingSettled {
+ 		// fundingSettled 时资金来源已提交结算，不能再退预扣费
+ 		return false
+ 	}
+@@ -144,11 +219,63 @@ func (s *BillingSession) needsRefundLocked() bool {
+ 	return false
+ }
+ 
++func (s *BillingSession) preConsumeToken(quota int) error {
++	if quota < 0 {
++		return errors.New("token quota cannot be negative")
++	}
++	if s.relayInfo.IsPlayground {
++		return nil
++	}
++	if !s.directImageWorker {
++		return PreConsumeTokenQuota(s.relayInfo, quota)
++	}
++	token, err := model.GetTokenByKey(s.relayInfo.TokenKey, false)
++	if err != nil {
++		return err
++	}
++	if !s.relayInfo.TokenUnlimited && token.RemainQuota < quota {
++		return fmt.Errorf("token quota is insufficient")
++	}
++	return model.AdjustImageBillingTokenQuota(
++		s.relayInfo.UserId,
++		s.relayInfo.TokenId,
++		-int64(quota),
++	)
++}
++
++func (s *BillingSession) refundToken(quota int) error {
++	if quota <= 0 || s.relayInfo.IsPlayground {
++		return nil
++	}
++	if s.directImageWorker {
++		return model.AdjustImageBillingTokenQuota(
++			s.relayInfo.UserId,
++			s.relayInfo.TokenId,
++			int64(quota),
++		)
++	}
++	return model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, quota)
++}
++
+ // GetPreConsumedQuota 返回实际预扣的额度。
+ func (s *BillingSession) GetPreConsumedQuota() int {
+ 	return s.preConsumedQuota
+ }
+ 
++func (s *BillingSession) MarkDispatched() error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if !s.durableImageWorker || s.handlerLease == "" {
++		return errors.New("durable image billing reservation is unavailable")
++	}
++	return model.MarkImageBillingDispatched(
++		s.relayInfo.RequestId,
++		s.relayInfo.UserId,
++		s.relayInfo.TokenId,
++		s.handlerLease,
++	)
++}
++
+ func (s *BillingSession) Reserve(targetQuota int) error {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+@@ -156,6 +283,9 @@ func (s *BillingSession) Reserve(targetQuota int) error {
+ 	if s.settled || s.refunded || s.trusted || targetQuota <= s.preConsumedQuota {
+ 		return nil
+ 	}
++	if s.durableImageWorker {
++		return errors.New("durable image billing reservation cannot be extended")
++	}
+ 
+ 	delta := targetQuota - s.preConsumedQuota
+ 	if delta <= 0 {
+@@ -166,7 +296,7 @@ func (s *BillingSession) Reserve(targetQuota int) error {
+ 		return err
+ 	}
+ 	if err := s.reserveToken(delta); err != nil {
+-		s.rollbackFundingReserve(delta)
++		_ = s.rollbackFundingReserve(delta)
+ 		return err
+ 	}
+ 
+@@ -197,7 +327,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
+ 
+ 	// ---- 1) 预扣令牌额度 ----
+ 	if effectiveQuota > 0 {
+-		if err := PreConsumeTokenQuota(s.relayInfo, effectiveQuota); err != nil {
++		if err := s.preConsumeToken(effectiveQuota); err != nil {
+ 			return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+ 		}
+ 		s.tokenConsumed = effectiveQuota
+@@ -207,7 +337,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
+ 	if err := s.funding.PreConsume(effectiveQuota); err != nil {
+ 		// 预扣费失败，回滚令牌额度
+ 		if s.tokenConsumed > 0 && !s.relayInfo.IsPlayground {
+-			if rollbackErr := model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed); rollbackErr != nil {
++			if rollbackErr := s.refundToken(s.tokenConsumed); rollbackErr != nil {
+ 				common.SysLog(fmt.Sprintf("error rolling back token quota (userId=%d, tokenId=%d, amount=%d, fundingErr=%s): %s",
+ 					s.relayInfo.UserId, s.relayInfo.TokenId, s.tokenConsumed, err.Error(), rollbackErr.Error()))
+ 			}
+@@ -232,7 +362,13 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
+ func (s *BillingSession) reserveFunding(delta int) error {
+ 	switch funding := s.funding.(type) {
+ 	case *WalletFunding:
+-		if err := model.DecreaseUserQuota(funding.userId, delta, false); err != nil {
++		var err error
++		if funding.direct {
++			err = model.AdjustImageBillingUserQuota(funding.userId, -int64(delta))
++		} else {
++			err = model.DecreaseUserQuota(funding.userId, delta, false)
++		}
++		if err != nil {
+ 			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+ 		}
+ 		funding.consumed += delta
+@@ -253,26 +389,36 @@ func (s *BillingSession) reserveFunding(delta int) error {
+ 	}
+ }
+ 
+-func (s *BillingSession) rollbackFundingReserve(delta int) {
++func (s *BillingSession) rollbackFundingReserve(delta int) error {
+ 	switch funding := s.funding.(type) {
+ 	case *WalletFunding:
+-		if err := model.IncreaseUserQuota(funding.userId, delta, false); err != nil {
+-			common.SysLog("error rolling back wallet funding reserve: " + err.Error())
++		var err error
++		if funding.direct {
++			err = model.AdjustImageBillingUserQuota(funding.userId, int64(delta))
+ 		} else {
+-			funding.consumed -= delta
++			err = model.IncreaseUserQuota(funding.userId, delta, false)
++		}
++		if err != nil {
++			common.SysLog("error rolling back wallet funding reserve: " + err.Error())
++			return err
+ 		}
++		funding.consumed -= delta
++		return nil
+ 	case *SubscriptionFunding:
+ 		if err := model.PostConsumeUserSubscriptionDelta(funding.subscriptionId, -int64(delta)); err != nil {
+ 			common.SysLog("error rolling back subscription funding reserve: " + err.Error())
++			return err
+ 		}
++		return nil
+ 	}
++	return errors.New("unsupported funding source")
+ }
+ 
+ func (s *BillingSession) reserveToken(delta int) error {
+ 	if delta <= 0 || s.relayInfo.IsPlayground {
+ 		return nil
+ 	}
+-	if err := PreConsumeTokenQuota(s.relayInfo, delta); err != nil {
++	if err := s.preConsumeToken(delta); err != nil {
+ 		return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+ 	}
+ 	return nil
+@@ -334,6 +480,137 @@ func (s *BillingSession) syncRelayInfo() {
+ 	}
+ }
+ 
++func atomicImageBillingError(err error) *types.NewAPIError {
++	switch {
++	case errors.Is(err, model.ErrImageBillingTokenQuotaInsufficient):
++		return types.NewErrorWithStatusCode(
++			err,
++			types.ErrorCodePreConsumeTokenQuotaFailed,
++			http.StatusForbidden,
++			types.ErrOptionWithSkipRetry(),
++			types.ErrOptionWithNoRecordErrorLog(),
++		)
++	case errors.Is(err, model.ErrImageBillingUserQuotaInsufficient),
++		errors.Is(err, model.ErrImageBillingSubscriptionUnavailable):
++		return types.NewErrorWithStatusCode(
++			err,
++			types.ErrorCodeInsufficientUserQuota,
++			http.StatusForbidden,
++			types.ErrOptionWithSkipRetry(),
++			types.ErrOptionWithNoRecordErrorLog(),
++		)
++	default:
++		return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
++	}
++}
++
++func newAtomicImageBillingSession(
++	relayInfo *relaycommon.RelayInfo,
++	preConsumedQuota int,
++	pref string,
++) (*BillingSession, *types.NewAPIError) {
++	if preConsumedQuota < 0 {
++		return nil, types.NewError(
++			errors.New("image billing quota cannot be negative"),
++			types.ErrorCodeInvalidRequest,
++			types.ErrOptionWithSkipRetry(),
++		)
++	}
++	handlerLease := uuid.NewString()
++	reserve := func(source string) (*BillingSession, *types.NewAPIError) {
++		reserved, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
++			Amount:        int64(preConsumedQuota),
++			FundingSource: source,
++			HandlerLease:  handlerLease,
++			ModelName:     relayInfo.OriginModelName,
++			RequestID:     relayInfo.RequestId,
++			TokenID:       relayInfo.TokenId,
++			UserID:        relayInfo.UserId,
++		})
++		if err != nil {
++			return nil, atomicImageBillingError(err)
++		}
++		// A replay may find an already committed, undispatched reservation that
++		// was created by another handler invocation. Continue with that durable
++		// lease so the dispatch fence remains bound to the original reservation.
++		handlerLease = reserved.HandlerLease
++		var funding FundingSource
++		if source == BillingSourceWallet {
++			funding = &WalletFunding{
++				consumed: int(reserved.FundingReserved),
++				direct:   true,
++				userId:   relayInfo.UserId,
++			}
++		} else {
++			funding = &SubscriptionFunding{
++				requestId:       relayInfo.RequestId,
++				userId:          relayInfo.UserId,
++				modelName:       relayInfo.OriginModelName,
++				amount:          reserved.FundingReserved,
++				subscriptionId:  reserved.SubscriptionID,
++				preConsumed:     reserved.FundingReserved,
++				AmountTotal:     reserved.SubscriptionTotal,
++				AmountUsedAfter: reserved.AmountUsedAfter,
++				PlanId:          reserved.PlanID,
++				PlanTitle:       reserved.PlanTitle,
++			}
++		}
++		session := &BillingSession{
++			directImageWorker:  true,
++			durableImageWorker: true,
++			funding:            funding,
++			handlerLease:       handlerLease,
++			preConsumedQuota:   int(reserved.FundingReserved),
++			relayInfo:          relayInfo,
++			tokenConsumed:      int(reserved.TokenReserved),
++		}
++		session.syncRelayInfo()
++		return session, nil
++	}
++
++	tryWallet := func() (*BillingSession, *types.NewAPIError) {
++		return reserve(BillingSourceWallet)
++	}
++	trySubscription := func() (*BillingSession, *types.NewAPIError) {
++		return reserve(BillingSourceSubscription)
++	}
++
++	switch pref {
++	case "subscription_only":
++		return trySubscription()
++	case "wallet_only":
++		return tryWallet()
++	case "wallet_first":
++		session, apiErr := tryWallet()
++		if apiErr != nil && errors.Is(apiErr.Err, model.ErrImageBillingUserQuotaInsufficient) {
++			return trySubscription()
++		}
++		return session, apiErr
++	case "subscription_first":
++		fallthrough
++	default:
++		hasSubscription, err := model.HasActiveUserSubscription(relayInfo.UserId)
++		if err != nil {
++			return nil, types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
++		}
++		if !hasSubscription {
++			return tryWallet()
++		}
++		session, apiErr := trySubscription()
++		if apiErr == nil || !errors.Is(apiErr.Err, model.ErrImageBillingSubscriptionUnavailable) {
++			return session, apiErr
++		}
++		allowOverflow, overflowErr := model.UserActiveSubscriptionsAllowWalletOverflow(relayInfo.UserId)
++		if overflowErr != nil {
++			return nil, types.NewError(overflowErr, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
++		}
++		if allowOverflow {
++			return tryWallet()
++		}
++		return nil, apiErr
++	}
++}
++
+ // ---------------------------------------------------------------------------
+ // NewBillingSession 工厂 — 根据计费偏好创建会话并处理回退
+ // ---------------------------------------------------------------------------
+@@ -345,6 +622,13 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
+ 	}
+ 
+ 	pref := common.NormalizeBillingPreference(relayInfo.UserSetting.BillingPreference)
++	directImageWorker := c != nil && c.GetBool(common.ImageWorkerRelayContextKey)
++	if directImageWorker {
++		return newAtomicImageBillingSession(relayInfo, preConsumedQuota, pref)
++	}
++	finishSession := func(session *BillingSession) (*BillingSession, *types.NewAPIError) {
++		return session, nil
++	}
+ 
+ 	// 钱包路径需要先检查用户额度
+ 	tryWallet := func() (*BillingSession, *types.NewAPIError) {
+@@ -367,13 +651,14 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
+ 		relayInfo.UserQuota = userQuota
+ 
+ 		session := &BillingSession{
+-			relayInfo: relayInfo,
+-			funding:   &WalletFunding{userId: relayInfo.UserId},
++			directImageWorker: directImageWorker,
++			relayInfo:         relayInfo,
++			funding:           &WalletFunding{userId: relayInfo.UserId, direct: directImageWorker},
+ 		}
+ 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
+ 			return nil, apiErr
+ 		}
+-		return session, nil
++		return finishSession(session)
+ 	}
+ 
+ 	trySubscription := func() (*BillingSession, *types.NewAPIError) {
+@@ -382,7 +667,8 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
+ 			subConsume = 1
+ 		}
+ 		session := &BillingSession{
+-			relayInfo: relayInfo,
++			directImageWorker: directImageWorker,
++			relayInfo:         relayInfo,
+ 			funding: &SubscriptionFunding{
+ 				requestId: relayInfo.RequestId,
+ 				userId:    relayInfo.UserId,
+@@ -395,7 +681,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
+ 		if apiErr := session.preConsume(c, int(subConsume)); apiErr != nil {
+ 			return nil, apiErr
+ 		}
+-		return session, nil
++		return finishSession(session)
+ 	}
+ 
+ 	switch pref {
 diff --git a/service/billing_session_image_test.go b/service/billing_session_image_test.go
 new file mode 100644
-index 00000000..403adc63
+index 0000000..403adc6
 --- /dev/null
 +++ b/service/billing_session_image_test.go
 @@ -0,0 +1,111 @@
@@ -1885,8 +4043,55 @@ index 00000000..403adc63
 +		t.Fatal("ordinary refund was not scheduled")
 +	}
 +}
+diff --git a/service/funding_source.go b/service/funding_source.go
+index fc629c8..bc765c6 100644
+--- a/service/funding_source.go
++++ b/service/funding_source.go
+@@ -29,6 +29,7 @@ type FundingSource interface {
+ type WalletFunding struct {
+ 	userId   int
+ 	consumed int // 实际预扣的用户额度
++	direct   bool
+ }
+ 
+ func (w *WalletFunding) Source() string { return BillingSourceWallet }
+@@ -37,7 +38,13 @@ func (w *WalletFunding) PreConsume(amount int) error {
+ 	if amount <= 0 {
+ 		return nil
+ 	}
+-	if err := model.DecreaseUserQuota(w.userId, amount, false); err != nil {
++	var err error
++	if w.direct {
++		err = model.AdjustImageBillingUserQuota(w.userId, -int64(amount))
++	} else {
++		err = model.DecreaseUserQuota(w.userId, amount, false)
++	}
++	if err != nil {
+ 		return err
+ 	}
+ 	w.consumed = amount
+@@ -48,6 +55,9 @@ func (w *WalletFunding) Settle(delta int) error {
+ 	if delta == 0 {
+ 		return nil
+ 	}
++	if w.direct {
++		return model.AdjustImageBillingUserQuota(w.userId, -int64(delta))
++	}
+ 	if delta > 0 {
+ 		return model.DecreaseUserQuota(w.userId, delta, false)
+ 	}
+@@ -60,6 +70,9 @@ func (w *WalletFunding) Refund() error {
+ 	}
+ 	// IncreaseUserQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
+ 	// 订阅的 RefundSubscriptionPreConsume 有 requestId 幂等保护所以可以重试。
++	if w.direct {
++		return model.AdjustImageBillingUserQuota(w.userId, int64(w.consumed))
++	}
+ 	return model.IncreaseUserQuota(w.userId, w.consumed, false)
+ }
+ 
 diff --git a/service/http.go b/service/http.go
-index d9818cfe..26ce560b 100644
+index d9818cf..26ce560 100644
 --- a/service/http.go
 +++ b/service/http.go
 @@ -38,6 +38,9 @@ func ShouldCopyUpstreamHeader(c *gin.Context, k string, v []string) bool {
@@ -1901,7 +4106,7 @@ index d9818cfe..26ce560b 100644
  
 diff --git a/service/image_worker_header_test.go b/service/image_worker_header_test.go
 new file mode 100644
-index 00000000..62ab71af
+index 0000000..62ab71a
 --- /dev/null
 +++ b/service/image_worker_header_test.go
 @@ -0,0 +1,22 @@
@@ -1928,7 +4133,7 @@ index 00000000..62ab71af
 +	assert.Equal(t, "upstream-id", ctx.GetString(common.UpstreamRequestIdKey))
 +}
 diff --git a/service/text_quota.go b/service/text_quota.go
-index 42385ca8..d89422c7 100644
+index 42385ca..d89422c 100644
 --- a/service/text_quota.go
 +++ b/service/text_quota.go
 @@ -333,6 +333,18 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage)
@@ -1973,14 +4178,74 @@ index 42385ca8..d89422c7 100644
  		perfmetrics.RecordRelaySample(relayInfo, true, int64(summary.CompletionTokens))
  	})
 diff --git a/service/violation_fee.go b/service/violation_fee.go
-index 45508856..8b12bf5c 100644
+index 4550885..30deebe 100644
 --- a/service/violation_fee.go
 +++ b/service/violation_fee.go
-@@ -159,6 +159,7 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
+@@ -99,33 +99,48 @@ func calcViolationFeeQuota(amount, groupRatio float64) int {
+ 	return int(quota)
+ }
+ 
+-// ChargeViolationFeeIfNeeded charges an additional fee after the normal flow finishes (including refund).
+-// It uses Grok fee settings as the fee policy.
+-func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, apiErr *types.NewAPIError) bool {
++// ChargeViolationFeeIfNeeded returns true once a violation fee outcome owns the
++// request. Controlled image requests settle their durable reservation directly
++// to the fee target; callers must not refund them first or afterwards.
++func ChargeViolationFeeIfNeeded(
++	ctx *gin.Context,
++	relayInfo *relaycommon.RelayInfo,
++	apiErr *types.NewAPIError,
++) (handled bool, charged bool) {
+ 	if ctx == nil || relayInfo == nil || apiErr == nil {
+-		return false
++		return false, false
+ 	}
+ 	//if relayInfo.IsPlayground {
+ 	//	return false
+ 	//}
+ 	if !shouldChargeViolationFee(apiErr) {
+-		return false
++		return false, false
+ 	}
+ 
+ 	settings := model_setting.GetGrokSettings()
+ 	if settings == nil || !settings.ViolationDeductionEnabled {
+-		return false
++		return false, false
+ 	}
+ 
+ 	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
+ 	feeQuota := calcViolationFeeQuota(settings.ViolationDeductionAmount, groupRatio)
+ 	if feeQuota <= 0 {
+-		return false
++		return false, false
+ 	}
+ 
+-	if err := PostConsumeQuota(relayInfo, feeQuota, 0, true); err != nil {
+-		logger.LogError(ctx, fmt.Sprintf("failed to charge violation fee: %s", err.Error()))
+-		return false
++	var chargeErr error
++	if ctx.GetBool(common.ImageWorkerRelayContextKey) {
++		if relayInfo.Billing == nil {
++			chargeErr = fmt.Errorf("image billing reservation is unavailable")
++		} else {
++			chargeErr = SettleBilling(ctx, relayInfo, feeQuota)
++		}
++	} else {
++		chargeErr = PostConsumeQuota(relayInfo, feeQuota, 0, true)
++	}
++	if chargeErr != nil {
++		logger.LogError(ctx, fmt.Sprintf("failed to charge violation fee: %s", chargeErr.Error()))
++		return true, false
+ 	}
+ 
+ 	model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, feeQuota)
+@@ -159,6 +174,7 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
  		Group:          relayInfo.UsingGroup,
  		Other:          other,
  	})
 +	finalizeImageWorkerBilling(ctx, feeQuota, relayInfo.OriginModelName)
  
- 	return true
+-	return true
++	return true, true
  }

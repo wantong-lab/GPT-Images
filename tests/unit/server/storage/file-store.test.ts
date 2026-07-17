@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -280,6 +280,10 @@ describe('FileStorage', () => {
 		await expect(store.stat(`users/${userId}/${jobId}/${fileId}.png`)).rejects.toMatchObject({
 			code: 'STORAGE_NOT_FOUND'
 		});
+		await expect(lstat(path.join(store.root, 'users', userId, jobId))).rejects.toMatchObject({
+			code: 'ENOENT'
+		});
+		await expect(lstat(path.join(store.root, 'users', userId))).rejects.toMatchObject({ code: 'ENOENT' });
 	});
 
 	it('does not overwrite a key when writes race', async () => {
@@ -357,6 +361,67 @@ describe('FileStorage', () => {
 		const key = `users/${userId}/${jobId}/${fileId}.png`;
 		await expect(store.delete(key)).resolves.toBeUndefined();
 		await expect(store.openRead(key)).rejects.toMatchObject({ code: 'STORAGE_NOT_FOUND' });
+	});
+
+	it('removes canonical job and user directories only after their last object is deleted', async () => {
+		const store = await createStore();
+		const secondFileId = '55555555-5555-4555-8555-555555555555';
+		const first = await store.put({
+			data: Buffer.from('first'),
+			extension: 'png',
+			fileId,
+			jobId,
+			userId
+		});
+		const second = await store.put({
+			data: Buffer.from('second'),
+			extension: 'png',
+			fileId: secondFileId,
+			jobId,
+			userId
+		});
+		const userDirectory = path.join(store.root, 'users', userId);
+		const jobDirectory = path.join(userDirectory, jobId);
+		await expect(store.deleteEmptyDirectory(`users/${userId}/${jobId}`)).resolves.toBe(false);
+
+		await store.delete(first.key);
+		await expect(lstat(jobDirectory)).resolves.toMatchObject({});
+		await expect(lstat(userDirectory)).resolves.toMatchObject({});
+
+		await store.delete(second.key);
+		await expect(lstat(jobDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+		await expect(lstat(userDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+	});
+
+	it('paginates pre-existing empty directories and removes them through the guarded API', async () => {
+		const store = await createStore();
+		const laterUserId = '99999999-9999-4999-8999-999999999999';
+		const laterJobId = '88888888-8888-4888-8888-888888888888';
+		const firstDirectory = `users/${userId}/${jobId}`;
+		const laterDirectory = `users/${laterUserId}/${laterJobId}`;
+		await mkdir(path.join(store.root, ...firstDirectory.split('/')), { mode: 0o700, recursive: true });
+		await mkdir(path.join(store.root, ...laterDirectory.split('/')), { mode: 0o700, recursive: true });
+
+		const firstPage = await store.listObjects({ limit: 1 });
+		expect(firstPage).toMatchObject({
+			emptyDirectories: [{ relativePath: firstDirectory }],
+			nextAfter: firstDirectory,
+			objects: [],
+			temporaryObjects: []
+		});
+		const secondPage = await store.listObjects({ after: firstPage.nextAfter!, limit: 1 });
+		expect(secondPage).toMatchObject({
+			emptyDirectories: [{ relativePath: laterDirectory }],
+			nextAfter: null,
+			objects: [],
+			temporaryObjects: []
+		});
+
+		await expect(store.deleteEmptyDirectory(firstDirectory)).resolves.toBe(true);
+		await expect(store.deleteEmptyDirectory(firstDirectory)).resolves.toBe(false);
+		await expect(
+			store.deleteEmptyDirectory(`users/${userId}/${jobId}/../../escape`)
+		).rejects.toMatchObject({ code: 'STORAGE_INVALID_KEY' });
 	});
 });
 
