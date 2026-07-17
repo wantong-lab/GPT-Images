@@ -1,6 +1,8 @@
 import type { PoolClient } from 'pg';
 
 import { BillingSyncService } from '../jobs/billing-service';
+import { CleanupRepository } from '../jobs/cleanup-repository';
+import { ImageCleanupCoordinator } from '../jobs/cleanup-service';
 import { ExecutionRepository } from '../jobs/execution-repository';
 import { ImageExecutionService } from '../jobs/execution-service';
 import { createLogger, logger as defaultLogger } from '../logger';
@@ -42,11 +44,13 @@ export interface ImageWorkerRuntimeLogger {
 
 type RuntimeCoordinator = Pick<ImageQueueCoordinator, 'runOnce' | 'start' | 'stop'>;
 type RuntimeBilling = Pick<BillingSyncService, 'start' | 'stop'>;
+type RuntimeCleanup = Pick<ImageCleanupCoordinator, 'runOnce' | 'start' | 'stop'>;
 type RuntimeExecution = Pick<ImageExecutionService, 'abortAll'>;
 type ProcessorExecution = Pick<ImageExecutionService, 'execute'>;
 
 export interface ImageWorkerRuntimeComponents {
 	billing: RuntimeBilling;
+	cleanup: RuntimeCleanup;
 	closeDatabase(): Promise<void>;
 	closeQueue(): Promise<void>;
 	closeQueueConnection(): Promise<void>;
@@ -220,6 +224,7 @@ export class ImageWorkerRuntime {
 			if (this.#stopRequested) throw new ImageWorkerRuntimeStartError();
 			this.#components.coordinator.start();
 			this.#components.billing.start();
+			this.#components.cleanup.start();
 		} catch {
 			try {
 				await this.stop(true);
@@ -258,6 +263,7 @@ export class ImageWorkerRuntime {
 		await close('abort-execution', () => this.#components.execution.abortAll());
 		await close('coordinator', () => this.#components.coordinator.stop());
 		await close('billing', () => this.#components.billing.stop());
+		await close('cleanup', () => this.#components.cleanup.stop());
 		if (consumerStop) await close('consumer', () => consumerStop);
 		await close('queue', () => this.#components.closeQueue());
 		await close('worker-redis', () => this.#components.closeWorkerConnection());
@@ -289,6 +295,11 @@ export function createImageWorkerRuntime(
 	const queue = createImageGenerationQueue(queueConnection);
 	const repository = new ExecutionRepository(database);
 	const storage = new FileStorage({ root: config.imageStorageRoot });
+	const cleanup = new ImageCleanupCoordinator({
+		logger: workerLogger,
+		repository: new CleanupRepository(database),
+		storage
+	});
 	const imageClient = new NewApiImageClient();
 	const workerClientFor = (baseUrl: string): NewApiWorkerClient =>
 		new NewApiWorkerClient(
@@ -331,6 +342,7 @@ export function createImageWorkerRuntime(
 
 	return new ImageWorkerRuntime({
 		billing,
+		cleanup,
 		closeDatabase: () => closeDbPool(database),
 		closeQueue: () => closeImageGenerationQueue(queue),
 		closeQueueConnection: () => closeRedisConnection(queueConnection),

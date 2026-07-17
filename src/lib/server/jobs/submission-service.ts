@@ -14,6 +14,7 @@ import {
 } from './multipart';
 import {
 	SubmissionRepositoryError,
+	type RetrySourceLease,
 	type SubmissionInputFile,
 	type SubmissionRepository,
 	type SubmittedImageJob
@@ -41,8 +42,16 @@ export interface JobSubmissionServiceDependencies {
 	enqueue(jobId: string): Promise<unknown>;
 	logger: SubmissionLogger;
 	parseMultipart?: SubmissionMultipartParser;
-	repository: Pick<SubmissionRepository, 'findIdempotent' | 'submit'>;
-	storage: Pick<FileStorage, 'delete' | 'putImage'>;
+	repository: Pick<
+		SubmissionRepository,
+		| 'acquireRetrySourceLease'
+		| 'findIdempotent'
+		| 'findRetryIdempotent'
+		| 'releaseRetrySourceLease'
+		| 'renewRetrySourceLease'
+		| 'submit'
+	>;
+	storage: Pick<FileStorage, 'delete' | 'openRead' | 'putImage'>;
 	tokens: Pick<TokenService, 'listModels'>;
 }
 
@@ -62,6 +71,16 @@ export interface JobSubmissionResult {
 	disposition: 'created' | 'replayed';
 	job: SubmittedImageJob;
 }
+
+export interface RetryJobRequest {
+	idempotencyKey: string;
+	identity: JobSubmissionIdentity;
+	requestId: string;
+	sourceJobId: string;
+}
+
+const RETRY_SOURCE_LEASE_DURATION_MS = 120_000;
+const RETRY_SOURCE_LEASE_RENEW_INTERVAL_MS = 40_000;
 
 function invalidRequest(): AppError {
 	return new AppError('INVALID_REQUEST', '请求参数无效。', 400);
@@ -104,6 +123,19 @@ function repositoryError(error: SubmissionRepositoryError): AppError {
 			return new AppError('USER_DISABLED', '当前账户已停用。', 403);
 		case 'COMMIT_OUTCOME_UNKNOWN':
 			return new AppError('SUBMISSION_OUTCOME_UNKNOWN', '任务提交状态暂时无法确认。', 503);
+		case 'RETRY_NOT_FOUND':
+			return new AppError('RESOURCE_NOT_FOUND', '请求的资源不存在。', 404);
+		case 'RETRY_INVALID_STATE':
+			return new AppError('INVALID_JOB_STATE', '任务当前状态不允许此操作。', 409);
+		case 'RETRY_COPY_BUSY':
+			return new AppError(
+				'QUEUE_LIMIT_REACHED',
+				'已有重试任务正在复制输入，请稍后重试。',
+				429,
+				error.details
+			);
+		case 'RETRY_INPUTS_UNAVAILABLE':
+			return new AppError('RETRY_INPUTS_UNAVAILABLE', '原任务输入已过期或不可用。', 409);
 		case 'POLICY_CHANGED':
 		case 'UNAVAILABLE':
 			return new AppError('SUBMISSION_UNAVAILABLE', '任务提交服务暂时不可用。', 503);
@@ -285,6 +317,249 @@ export class JobSubmissionService {
 			if (error instanceof AppError) throw error;
 			if (error instanceof SubmissionRepositoryError) throw repositoryError(error);
 			throw new AppError('INTERNAL_ERROR', '服务器暂时无法处理请求。', 500);
+		}
+	}
+
+	async retry(input: RetryJobRequest): Promise<JobSubmissionResult> {
+		const jobId = randomUUID();
+		const copiedFiles: SubmissionInputFile[] = [];
+		let sourceLease: RetrySourceLease | null = null;
+		let leaseRenewal: Promise<void> | null = null;
+		let leaseRenewalError: unknown;
+		let leaseTimer: ReturnType<typeof setInterval> | null = null;
+		let filesOwnedByRetry = true;
+		let cleaned = false;
+
+		const renewLease = async (): Promise<void> => {
+			if (!sourceLease || leaseRenewalError) return;
+			if (leaseRenewal) return leaseRenewal;
+			const lease = sourceLease;
+			const renewal = (async () => {
+				try {
+					const renewed = await this.dependencies.repository.renewRetrySourceLease({
+						leaseDurationMs: RETRY_SOURCE_LEASE_DURATION_MS,
+						leaseId: lease.leaseId,
+						sourceJobId: input.sourceJobId,
+						userId: input.identity.userId
+					});
+					if (!renewed) {
+						leaseRenewalError = new SubmissionRepositoryError(
+							'RETRY_INPUTS_UNAVAILABLE',
+							'Retry source lease expired'
+						);
+					}
+				} catch (error) {
+					leaseRenewalError = error;
+				}
+			})();
+			leaseRenewal = renewal;
+			try {
+				await renewal;
+			} finally {
+				if (leaseRenewal === renewal) leaseRenewal = null;
+			}
+		};
+
+		const assertLease = (): void => {
+			if (leaseRenewalError) throw leaseRenewalError;
+		};
+
+		const releaseLease = async (): Promise<void> => {
+			if (leaseTimer) {
+				clearInterval(leaseTimer);
+				leaseTimer = null;
+			}
+			if (leaseRenewal) await leaseRenewal;
+			if (!sourceLease) return;
+			const lease = sourceLease;
+			sourceLease = null;
+			try {
+				await this.dependencies.repository.releaseRetrySourceLease({
+					leaseId: lease.leaseId,
+					sourceJobId: input.sourceJobId,
+					userId: input.identity.userId
+				});
+			} catch {
+				this.dependencies.logger.warn(
+					{
+						event: 'job.retry_source_lease_release_deferred',
+						job_id: jobId,
+						request_id: input.requestId
+					},
+					'Retry source lease release deferred until expiry'
+				);
+			}
+		};
+
+		const cleanup = async (): Promise<void> => {
+			if (cleaned || !filesOwnedByRetry) return;
+			cleaned = true;
+			for (let index = copiedFiles.length - 1; index >= 0; index -= 1) {
+				try {
+					await this.dependencies.storage.delete(copiedFiles[index]!.storageKey);
+				} catch {
+					this.dependencies.logger.warn(
+						{
+							event: 'job.retry_input_cleanup_deferred',
+							job_id: jobId,
+							request_id: input.requestId
+						},
+						'Retried image job input cleanup deferred'
+					);
+				}
+			}
+		};
+
+		try {
+			const existing = await this.dependencies.repository.findRetryIdempotent(
+				input.identity.userId,
+				input.idempotencyKey,
+				input.sourceJobId
+			);
+			if (existing.kind === 'conflict') {
+				throw new AppError('IDEMPOTENCY_CONFLICT', '该请求与已有任务冲突。', 409);
+			}
+			if (existing.kind === 'match') {
+				await this.enqueueIfQueued(existing.job, input.requestId);
+				return { disposition: 'replayed', job: existing.job };
+			}
+
+			const preflight = await this.dependencies.repository.acquireRetrySourceLease({
+				idempotencyKey: input.idempotencyKey,
+				leaseDurationMs: RETRY_SOURCE_LEASE_DURATION_MS,
+				leaseId: randomUUID(),
+				sourceJobId: input.sourceJobId,
+				userId: input.identity.userId
+			});
+			if (preflight.kind === 'replay') {
+				await this.enqueueIfQueued(preflight.job, input.requestId);
+				return { disposition: 'replayed', job: preflight.job };
+			}
+			sourceLease = preflight.lease;
+			leaseTimer = setInterval(() => void renewLease(), RETRY_SOURCE_LEASE_RENEW_INTERVAL_MS);
+			leaseTimer.unref();
+			const source = sourceLease.source;
+			const request = normalizedRequest({
+				...source.params,
+				model: source.model,
+				n: source.requestedOutputs,
+				prompt: source.prompt,
+				token_id: source.tokenId
+			});
+			const models = await this.dependencies.tokens.listModels(
+				input.identity.newApiUserId,
+				request.token_id
+			);
+			const model = models.find((candidate) => candidate.id === request.model);
+			if (!model) throw new AppError('MODEL_NOT_ALLOWED', '所选密钥不能使用该模型。', 422);
+			const referenceCount = source.inputFiles.filter((file) => file.kind === 'reference').length;
+			const mode = validateSubmissionAgainstCapabilities(request, {
+				capabilities: model.capabilities,
+				hasMask: source.inputFiles.some((file) => file.kind === 'mask'),
+				maxOutputsPerJob: 10,
+				referenceImageCount: referenceCount
+			});
+			if (mode !== source.mode) {
+				throw new AppError('INTERNAL_ERROR', '服务器暂时无法处理请求。', 500);
+			}
+
+			for (const file of source.inputFiles) {
+				assertLease();
+				const id = randomUUID();
+				let stream;
+				try {
+					stream = await this.dependencies.storage.openRead(file.storageKey);
+					const stored = await this.dependencies.storage.putImage({
+						data: stream,
+						fileId: id,
+						jobId,
+						kind: file.kind,
+						userId: input.identity.userId
+					});
+					const copied: SubmissionInputFile = {
+						height: stored.height,
+						id,
+						kind: file.kind,
+						mimeType: stored.mimeType,
+						originalName: containsSensitiveText(file.originalName)
+							? file.kind === 'mask'
+								? `mask.${stored.extension}`
+								: `reference-${file.position + 1}.${stored.extension}`
+							: file.originalName,
+						position: file.position,
+						sha256: normalizedSha256(stored.sha256),
+						sizeBytes: stored.sizeBytes,
+						storageKey: stored.key,
+						width: stored.width
+					};
+					copiedFiles.push(copied);
+					if (
+						copied.sizeBytes !== file.sizeBytes ||
+						copied.width !== file.width ||
+						copied.height !== file.height ||
+						copied.mimeType !== file.mimeType ||
+						!Buffer.from(copied.sha256).equals(Buffer.from(file.sha256))
+					) {
+						throw new AppError('INTERNAL_ERROR', '服务器暂时无法处理请求。', 500);
+					}
+					assertLease();
+				} catch (error) {
+					if (error instanceof AppError) throw error;
+					if (error instanceof SubmissionRepositoryError) throw error;
+					throw new AppError('INTERNAL_ERROR', '服务器暂时无法处理请求。', 500);
+				} finally {
+					stream?.destroy();
+				}
+			}
+			await renewLease();
+			assertLease();
+
+			const images = copiedFiles
+				.filter((file) => file.kind === 'reference')
+				.sort((left, right) => left.position - right.position);
+			const mask = copiedFiles.find((file) => file.kind === 'mask');
+			const fingerprint = createSubmissionFingerprint({
+				images: images.map((file) => ({ sha256: Buffer.from(file.sha256) })),
+				...(mask ? { mask: { sha256: Buffer.from(mask.sha256) } } : {}),
+				request
+			});
+			if (!fingerprint.equals(Buffer.from(source.requestFingerprint))) {
+				throw new AppError('INTERNAL_ERROR', '服务器暂时无法处理请求。', 500);
+			}
+
+			const submitted = await this.dependencies.repository.submit({
+				expectedModelCapabilities: model.capabilities,
+				idempotencyKey: input.idempotencyKey,
+				inputFiles: copiedFiles,
+				jobId,
+				mode,
+				model: request.model,
+				params: submissionParams(request),
+				prompt: request.prompt,
+				requestFingerprint: fingerprint,
+				requestedOutputs: request.n,
+				retryOfJobId: input.sourceJobId,
+				retrySourceFingerprint: source.requestFingerprint,
+				retrySourceLeaseId: sourceLease.leaseId,
+				tokenId: request.token_id,
+				userId: input.identity.userId
+			});
+			if (submitted.kind === 'replay') await cleanup();
+			else filesOwnedByRetry = false;
+			await this.enqueueIfQueued(submitted.job, input.requestId);
+			return {
+				disposition: submitted.kind === 'created' ? 'created' : 'replayed',
+				job: submitted.job
+			};
+		} catch (error) {
+			const retainFiles =
+				error instanceof SubmissionRepositoryError && error.stagedFileDisposition === 'retain';
+			if (!retainFiles) await cleanup();
+			if (error instanceof AppError) throw error;
+			if (error instanceof SubmissionRepositoryError) throw repositoryError(error);
+			throw new AppError('INTERNAL_ERROR', '服务器暂时无法处理请求。', 500);
+		} finally {
+			await releaseLease();
 		}
 	}
 

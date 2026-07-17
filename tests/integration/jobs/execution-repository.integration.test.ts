@@ -4,11 +4,13 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import type { Pool } from 'pg';
 
 import { closeDbPool, createDbPool, runMigrations } from '$lib/server/db';
+import { CleanupRepository } from '$lib/server/jobs/cleanup-repository';
 import {
 	ExecutionRepository,
 	type ClaimedExecutionJob,
 	type GeneratedImageSettlement
 } from '$lib/server/jobs/execution-repository';
+import { HistoryRepository } from '$lib/server/jobs/history-repository';
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 const now = new Date('2026-07-17T12:00:00.000Z');
@@ -318,6 +320,195 @@ describe('image job execution repository', () => {
 		expect(state.rows[0]).toEqual({ reservation_bytes: '0', status: 'failed' });
 	});
 
+	it('makes a committed processing cancellation win every retry and settlement boundary', async () => {
+		const history = new HistoryRepository(pool, () => new Date(clockNow));
+
+		const retryUser = await createUser();
+		const retryJobId = await createJob(retryUser);
+		const retryJob = await claimedJob(retryJobId);
+		const retryAttempt = await start(retryJob);
+		await expect(history.cancel(retryJobId, retryUser)).resolves.toMatchObject({ kind: 'requested' });
+		await expect(
+			repository.retryNotForwarded({
+				attemptId: retryAttempt.attemptId,
+				errorCode: 'UPSTREAM_NOT_FORWARDED',
+				httpStatus: 503,
+				jobId: retryJobId,
+				leaseDurationMs: 120_000,
+				leaseId: retryJob.leaseId,
+				nextAttempt: { attemptId: randomUUID(), requestId: imageRequestId() }
+			})
+		).resolves.toEqual({ kind: 'cancelled' });
+
+		const notForwardedUser = await createUser();
+		const notForwardedJobId = await createJob(notForwardedUser);
+		const notForwardedJob = await claimedJob(notForwardedJobId);
+		const notForwardedAttempt = await start(notForwardedJob);
+		await expect(history.cancel(notForwardedJobId, notForwardedUser)).resolves.toMatchObject({
+			kind: 'requested'
+		});
+		await expect(
+			repository.settleNotForwarded({
+				attemptId: notForwardedAttempt.attemptId,
+				errorCode: 'NEW_API_UNREACHABLE',
+				httpStatus: null,
+				jobId: notForwardedJobId,
+				leaseId: notForwardedJob.leaseId
+			})
+		).resolves.toEqual({ kind: 'settled', status: 'cancelled' });
+
+		const dispatchedUser = await createUser();
+		const dispatchedJobId = await createJob(dispatchedUser);
+		const dispatchedJob = await claimedJob(dispatchedJobId);
+		const dispatchedAttempt = await start(dispatchedJob);
+		expect(
+			await repository.markDispatched({
+				attemptId: dispatchedAttempt.attemptId,
+				jobId: dispatchedJobId,
+				leaseId: dispatchedJob.leaseId
+			})
+		).toBe(true);
+		await expect(history.cancel(dispatchedJobId, dispatchedUser)).resolves.toMatchObject({
+			kind: 'requested'
+		});
+		await expect(
+			repository.settle({
+				attempt: {
+					errorCode: 'UPSTREAM_OUTCOME_UNCERTAIN',
+					httpStatus: 503,
+					id: dispatchedAttempt.attemptId,
+					status: 'uncertain'
+				},
+				errorCode: 'UPSTREAM_OUTCOME_UNCERTAIN',
+				errorMessage: 'safe',
+				images: [],
+				jobId: dispatchedJobId,
+				leaseId: dispatchedJob.leaseId,
+				status: 'uncertain'
+			})
+		).resolves.toEqual({ kind: 'settled', status: 'cancelled' });
+
+		const states = await pool.query<{
+			attempt_count: string;
+			job_id: string;
+			reservation_bytes: string;
+			reserved_bytes: string;
+			status: string;
+		}>(
+			`SELECT j.id AS job_id, j.status, j.reservation_bytes::text,
+			        s.reserved_bytes::text,
+			        (SELECT count(*)::text FROM job_attempts a WHERE a.job_id = j.id) AS attempt_count
+			 FROM image_jobs j JOIN storage_accounts s ON s.user_id = j.user_id
+			 WHERE j.id = ANY($1::uuid[]) ORDER BY j.id`,
+			[[retryJobId, notForwardedJobId, dispatchedJobId]]
+		);
+		expect(states.rows).toHaveLength(3);
+		for (const state of states.rows) {
+			expect(state).toMatchObject({
+				attempt_count: '1',
+				reservation_bytes: '0',
+				reserved_bytes: '0',
+				status: 'cancelled'
+			});
+		}
+		const billing = await pool.query<{ request_id: string }>(
+			'SELECT request_id FROM job_billing_records WHERE job_id = $1',
+			[dispatchedJobId]
+		);
+		expect(billing.rows).toEqual([{ request_id: dispatchedAttempt.requestId }]);
+	});
+
+	it('recovers every processing cancellation boundary without inventing billing evidence', async () => {
+		const history = new HistoryRepository(pool, () => new Date(clockNow));
+		const beforeAttemptUser = await createUser();
+		const beforeAttemptJobId = await createJob(beforeAttemptUser);
+		await claimedJob(beforeAttemptJobId);
+		await expect(history.cancel(beforeAttemptJobId, beforeAttemptUser)).resolves.toMatchObject({
+			kind: 'requested'
+		});
+
+		const beforeDispatchUser = await createUser();
+		const beforeDispatchJobId = await createJob(beforeDispatchUser);
+		const beforeDispatchJob = await claimedJob(beforeDispatchJobId);
+		const beforeDispatchAttempt = await start(beforeDispatchJob);
+		await expect(history.cancel(beforeDispatchJobId, beforeDispatchUser)).resolves.toMatchObject({
+			kind: 'requested'
+		});
+
+		const afterDispatchUser = await createUser();
+		const afterDispatchJobId = await createJob(afterDispatchUser);
+		const afterDispatchJob = await claimedJob(afterDispatchJobId);
+		const afterDispatchAttempt = await start(afterDispatchJob);
+		await expect(
+			repository.markDispatched({
+				attemptId: afterDispatchAttempt.attemptId,
+				jobId: afterDispatchJobId,
+				leaseId: afterDispatchJob.leaseId
+			})
+		).resolves.toBe(true);
+		await expect(history.cancel(afterDispatchJobId, afterDispatchUser)).resolves.toMatchObject({
+			kind: 'requested'
+		});
+
+		clockNow = new Date(now.getTime() + 120_001);
+		await expect(repository.recoverExpired({ limit: 10 })).resolves.toMatchObject({
+			failed: 0,
+			recovered: 3
+		});
+
+		const jobIds = [beforeAttemptJobId, beforeDispatchJobId, afterDispatchJobId];
+		const jobs = await pool.query<{
+			id: string;
+			reservation_bytes: string;
+			status: string;
+		}>(
+			`SELECT id, status, reservation_bytes::text
+			 FROM image_jobs WHERE id = ANY($1::uuid[])`,
+			[jobIds]
+		);
+		expect(jobs.rows).toHaveLength(3);
+		for (const job of jobs.rows) {
+			expect(job).toMatchObject({ reservation_bytes: '0', status: 'cancelled' });
+		}
+
+		const accounts = await pool.query<{ reserved_bytes: string }>(
+			`SELECT reserved_bytes::text
+			 FROM storage_accounts WHERE user_id = ANY($1::uuid[])`,
+			[[beforeAttemptUser, beforeDispatchUser, afterDispatchUser]]
+		);
+		expect(accounts.rows).toHaveLength(3);
+		expect(accounts.rows.every((row) => row.reserved_bytes === '0')).toBe(true);
+
+		const attempts = await pool.query<{ id: string; status: string }>(
+			`SELECT id, status FROM job_attempts WHERE job_id = ANY($1::uuid[])`,
+			[jobIds]
+		);
+		expect(new Map(attempts.rows.map((row) => [row.id, row.status]))).toEqual(
+			new Map([
+				[beforeDispatchAttempt.attemptId, 'not_forwarded'],
+				[afterDispatchAttempt.attemptId, 'uncertain']
+			])
+		);
+
+		const billing = await pool.query<{ job_id: string; request_id: string }>(
+			`SELECT job_id, request_id FROM job_billing_records
+			 WHERE job_id = ANY($1::uuid[])`,
+			[jobIds]
+		);
+		expect(billing.rows).toEqual([
+			{ job_id: afterDispatchJobId, request_id: afterDispatchAttempt.requestId }
+		]);
+
+		const inputs = await pool.query<{ expires_at: Date }>(
+			`SELECT expires_at FROM job_input_files WHERE job_id = ANY($1::uuid[])`,
+			[jobIds]
+		);
+		expect(inputs.rows).toHaveLength(3);
+		for (const input of inputs.rows) {
+			expect(input.expires_at).toEqual(new Date(clockNow.getTime() + 86_400_000));
+		}
+	});
+
 	it('atomically clears a local dispatch fence without creating false billing work', async () => {
 		const userId = await createUser();
 		const jobId = await createJob(userId);
@@ -414,6 +605,54 @@ describe('image job execution repository', () => {
 			[jobId]
 		);
 		expect(generated.rows[0]?.expires_at.toISOString()).toBe('2026-07-19T12:00:00.000Z');
+	});
+
+	it('keeps settled outputs permanently when retention_days is zero', async () => {
+		await setting('retention_days', 0);
+		const userId = await createUser();
+		const jobId = await createJob(userId, { inputBytes: 0 });
+		const job = await claimedJob(jobId);
+		const attempt = await start(job);
+		expect(
+			await repository.markDispatched({
+				attemptId: attempt.attemptId,
+				jobId,
+				leaseId: job.leaseId
+			})
+		).toBe(true);
+
+		const image = output(userId, jobId, 10);
+		await expect(
+			repository.settle({
+				attempt: {
+					errorCode: null,
+					httpStatus: 200,
+					id: attempt.attemptId,
+					status: 'succeeded'
+				},
+				errorCode: null,
+				errorMessage: null,
+				images: [image],
+				jobId,
+				leaseId: job.leaseId,
+				status: 'succeeded'
+			})
+		).resolves.toEqual({ kind: 'settled', status: 'succeeded' });
+
+		const settled = await pool.query<{ delete_state: string; expires_at: Date | null }>(
+			'SELECT delete_state, expires_at FROM generated_images WHERE id = $1',
+			[image.id]
+		);
+		expect(settled.rows[0]).toEqual({ delete_state: 'active', expires_at: null });
+
+		clockNow = new Date('2126-07-17T12:00:00.000Z');
+		const cleanup = new CleanupRepository(pool, () => new Date(clockNow));
+		await expect(cleanup.scheduleDue(10)).resolves.toEqual({ inputs: 0, results: 0 });
+		const retained = await pool.query<{ delete_state: string; expires_at: Date | null }>(
+			'SELECT delete_state, expires_at FROM generated_images WHERE id = $1',
+			[image.id]
+		);
+		expect(retained.rows[0]).toEqual({ delete_state: 'active', expires_at: null });
 	});
 
 	it.each(['failed', 'uncertain', 'cancelled'] as const)(

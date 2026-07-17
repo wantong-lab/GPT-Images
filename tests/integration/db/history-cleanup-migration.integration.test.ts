@@ -16,6 +16,11 @@ const migrationNames = [
 	'0004_job_submission_invariants.sql',
 	'0005_worker_execution_invariants.sql'
 ] as const;
+const upgradeMigrationNames = [
+	'0007_cleanup_scheduler_fairness.sql',
+	'0008_retry_input_read_leases.sql',
+	'0009_cleanup_maintenance_cursors.sql'
+] as const;
 
 describe('history cleanup migration', () => {
 	it('requires TEST_DATABASE_URL; migration upgrade tests never silently skip', () => {
@@ -32,6 +37,8 @@ describe('history cleanup migration', () => {
 	let schemaName: string;
 	let inputId: string;
 	let imageId: string;
+	let jobId: string;
+	let userId: string;
 
 	beforeAll(async () => {
 		controlPool = createDbPool(testDatabaseUrl, { max: 2 });
@@ -49,8 +56,8 @@ describe('history cleanup migration', () => {
 		}
 		await runMigrations(migrationPool, { migrationsDir: migrationDirectory });
 
-		const userId = randomUUID();
-		const jobId = randomUUID();
+		userId = randomUUID();
+		jobId = randomUUID();
 		inputId = randomUUID();
 		imageId = randomUUID();
 		const oldUpdatedAt = new Date('2026-07-16T03:04:05.000Z');
@@ -103,6 +110,12 @@ describe('history cleanup migration', () => {
 		);
 		const result = await runMigrations(migrationPool, { migrationsDir: migrationDirectory });
 		expect(result.applied).toEqual(['0006_history_cleanup_invariants']);
+
+		for (const name of upgradeMigrationNames) {
+			await copyFile(join('migrations', name), join(migrationDirectory, name));
+		}
+		const upgrade = await runMigrations(migrationPool, { migrationsDir: migrationDirectory });
+		expect(upgrade.applied).toEqual(upgradeMigrationNames.map((name) => name.slice(0, -4)));
 	});
 
 	afterAll(async () => {
@@ -219,5 +232,111 @@ describe('history cleanup migration', () => {
 		);
 
 		expect(new Set(indexes.rows.map((row) => row.indexname))).toEqual(expected);
+	});
+
+	it('upgrades an existing 0006 schema through durable scheduler, retry lease and cursor state', async () => {
+		const migrations = await migrationPool.query<{ version: string }>(
+			'SELECT version FROM schema_migrations ORDER BY version'
+		);
+		expect(migrations.rows.slice(-4)).toEqual([
+			{ version: '0006_history_cleanup_invariants' },
+			{ version: '0007_cleanup_scheduler_fairness' },
+			{ version: '0008_retry_input_read_leases' },
+			{ version: '0009_cleanup_maintenance_cursors' }
+		]);
+
+		const tables = await migrationPool.query<{ table_name: string }>(
+			`SELECT table_name
+			 FROM information_schema.tables
+			 WHERE table_schema = current_schema()
+			   AND table_name = ANY($1::text[])`,
+			[['cleanup_scheduler_turns', 'job_input_read_leases', 'cleanup_maintenance_cursors']]
+		);
+		expect(new Set(tables.rows.map((row) => row.table_name))).toEqual(
+			new Set(['cleanup_scheduler_turns', 'job_input_read_leases', 'cleanup_maintenance_cursors'])
+		);
+
+		const retryColumn = await migrationPool.query<{ data_type: string; is_nullable: string }>(
+			`SELECT data_type, is_nullable
+			 FROM information_schema.columns
+			 WHERE table_schema = current_schema()
+			   AND table_name = 'job_input_files'
+			   AND column_name = 'retry_read_lease_expires_at'`
+		);
+		expect(retryColumn.rows).toEqual([{ data_type: 'timestamp with time zone', is_nullable: 'YES' }]);
+
+		const turns = await migrationPool.query<{ next_kind: string; phase: string }>(
+			'SELECT phase, next_kind FROM cleanup_scheduler_turns ORDER BY phase'
+		);
+		expect(turns.rows).toEqual([
+			{ next_kind: 'input', phase: 'claim' },
+			{ next_kind: 'input', phase: 'schedule' }
+		]);
+		await expect(
+			migrationPool.query("UPDATE cleanup_scheduler_turns SET next_kind = 'other' WHERE phase = 'claim'")
+		).rejects.toThrow();
+		await expect(
+			migrationPool.query("INSERT INTO cleanup_scheduler_turns (phase, next_kind) VALUES ('other', 'input')")
+		).rejects.toThrow();
+
+		const leaseId = randomUUID();
+		const createdAt = new Date('2026-07-17T12:00:00.000Z');
+		const expiresAt = new Date(createdAt.getTime() + 60_000);
+		await expect(
+			migrationPool.query(
+				`INSERT INTO job_input_read_leases
+				 (lease_id, source_job_id, user_id, expires_at, created_at)
+				 VALUES ($1, $2, $3, $4, $5)`,
+				[leaseId, jobId, userId, expiresAt, createdAt]
+			)
+		).resolves.toMatchObject({ rowCount: 1 });
+		await expect(
+			migrationPool.query(
+				`INSERT INTO job_input_read_leases
+				 (lease_id, source_job_id, user_id, expires_at, created_at)
+				 VALUES ($1, $2, $3, $4, $5)`,
+				[randomUUID(), jobId, userId, expiresAt, createdAt]
+			)
+		).rejects.toThrow();
+		await expect(
+			migrationPool.query('UPDATE job_input_read_leases SET expires_at = created_at WHERE lease_id = $1', [
+				leaseId
+			])
+		).rejects.toThrow();
+		await expect(
+			migrationPool.query('UPDATE job_input_read_leases SET source_job_id = $2 WHERE lease_id = $1', [
+				leaseId,
+				randomUUID()
+			])
+		).rejects.toThrow();
+
+		const cursors = await migrationPool.query<{
+			cursor: string | null;
+			lease_expires_at: Date | null;
+			lease_id: string | null;
+			stream: string;
+		}>(
+			`SELECT stream, cursor, lease_id, lease_expires_at
+			 FROM cleanup_maintenance_cursors ORDER BY stream`
+		);
+		expect(cursors.rows).toEqual([
+			{ cursor: null, lease_expires_at: null, lease_id: null, stream: 'orphan' },
+			{ cursor: null, lease_expires_at: null, lease_id: null, stream: 'storage_account' }
+		]);
+		await expect(
+			migrationPool.query(
+				"UPDATE cleanup_maintenance_cursors SET lease_id = $1 WHERE stream = 'orphan'",
+				[randomUUID()]
+			)
+		).rejects.toThrow();
+		await expect(
+			migrationPool.query(
+				"UPDATE cleanup_maintenance_cursors SET cursor = $1 WHERE stream = 'orphan'",
+				['invalid\ncursor']
+			)
+		).rejects.toThrow();
+		await expect(
+			migrationPool.query("INSERT INTO cleanup_maintenance_cursors (stream) VALUES ('other')")
+		).rejects.toThrow();
 	});
 });

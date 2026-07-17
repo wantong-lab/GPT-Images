@@ -6,7 +6,10 @@ import {
 	ImageExecutionService,
 	type ExecutionServiceDependencies
 } from '$lib/server/jobs/execution-service';
-import { ExecutionRepositoryError } from '$lib/server/jobs/execution-repository';
+import {
+	ExecutionRepositoryError,
+	type SettlementResult
+} from '$lib/server/jobs/execution-repository';
 import { ImageRelayError } from '$lib/server/new-api/image-client';
 import {
 	NewApiWorkerTokenIpRejectedError,
@@ -51,7 +54,9 @@ function dependencies(overrides: Partial<ExecutionServiceDependencies> = {}) {
 			},
 			kind: 'retried' as const
 		})),
-		settle: vi.fn(async (input) => ({ kind: 'settled' as const, status: input.status })),
+		settle: vi.fn(
+			async (input): Promise<SettlementResult> => ({ kind: 'settled', status: input.status })
+		),
 		settleNotForwarded: vi.fn(async () => ({ kind: 'settled' as const, status: 'failed' as const })),
 		startAttempt: vi.fn(async (input) => ({
 			attemptNumber: 1,
@@ -129,6 +134,41 @@ describe('ImageExecutionService', () => {
 			})
 		);
 		expect(JSON.stringify(fixture.repository.settle.mock.calls)).not.toContain('sk-worker-secret');
+	});
+
+	it('deletes a late successful output before cancellation settlement', async () => {
+		const fixture = dependencies();
+		fixture.repository.settle
+			.mockResolvedValueOnce({ kind: 'cancel_requested' })
+			.mockResolvedValueOnce({ kind: 'settled', status: 'cancelled' });
+		const service = new ImageExecutionService(fixture.dependencies, {
+			heartbeatIntervalMs: 30_000,
+			leaseId: () => leaseId
+		});
+
+		await expect(service.execute(jobId)).resolves.toEqual({ kind: 'completed', status: 'cancelled' });
+		expect(fixture.repository.settle).toHaveBeenNthCalledWith(
+			1,
+			expect.objectContaining({
+				attempt: expect.objectContaining({ status: 'succeeded' }),
+				images: [expect.objectContaining({ storageKey: expect.stringContaining(`/${jobId}/`) })],
+				status: 'succeeded'
+			})
+		);
+		expect(fixture.storage.delete).toHaveBeenCalledOnce();
+		expect(fixture.repository.settle).toHaveBeenNthCalledWith(
+			2,
+			expect.objectContaining({
+				attempt: expect.objectContaining({ status: 'succeeded' }),
+				images: [],
+				status: 'cancelled'
+			})
+		);
+		const firstSettlement = fixture.repository.settle.mock.invocationCallOrder[0]!;
+		const outputDelete = fixture.storage.delete.mock.invocationCallOrder[0]!;
+		const cancellationSettlement = fixture.repository.settle.mock.invocationCallOrder[1]!;
+		expect(firstSettlement).toBeLessThan(outputDelete);
+		expect(outputDelete).toBeLessThan(cancellationSettlement);
 	});
 
 	it('performs at most two explicit safe retries and never delegates them to BullMQ', async () => {

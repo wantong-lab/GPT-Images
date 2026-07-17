@@ -473,6 +473,7 @@ export class ImageExecutionService {
 			leaseId: job.leaseId,
 			nextAttempt: { attemptId: this.#uuid(), requestId: `img_${this.#uuid()}` }
 		});
+		if (result.kind === 'cancelled') return { result: { kind: 'completed', status: 'cancelled' } };
 		if (result.kind === 'exhausted') return { result: { kind: 'completed', status: 'failed' } };
 		if (result.kind === 'stale') return { result: { kind: 'stale' } };
 		await this.#dependencies.sleep!(Math.min(4_000, 500 * 2 ** (result.attempt.number - 2)), signal);

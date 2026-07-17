@@ -58,6 +58,17 @@ export async function enqueueImageGenerationJob(
 	});
 }
 
+/** Best-effort queue cleanup after PostgreSQL has authoritatively cancelled a queued job. */
+export async function removeImageGenerationJob(
+	queue: ImageGenerationQueue,
+	jobId: string
+): Promise<boolean> {
+	const job = await queue.getJob(jobId);
+	if (!job) return false;
+	await job.remove();
+	return true;
+}
+
 export async function closeImageGenerationQueue(queue?: ImageGenerationQueue): Promise<void> {
 	const target = queue ?? defaultQueue;
 	if (!target) return;

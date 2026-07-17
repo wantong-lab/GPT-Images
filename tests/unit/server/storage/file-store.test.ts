@@ -155,6 +155,116 @@ describe('FileStorage', () => {
 		expect(await readAll(stream)).toEqual(data);
 	});
 
+	it('lists and safely deletes abandoned no-clobber temporary links', async () => {
+		const store = await createStore();
+		await store.put({ userId, jobId, fileId, extension: 'png', data: Buffer.from('final') });
+		const temporaryId = '44444444-4444-4444-8444-444444444444';
+		const relativePath = `users/${userId}/${jobId}/.${fileId}.png.${temporaryId}.tmp`;
+		await writeFile(path.join(store.root, ...relativePath.split('/')), Buffer.from('temporary'));
+
+		const page = await store.listObjects();
+		expect(page.objects).toHaveLength(1);
+		expect(page.temporaryObjects).toEqual([
+			expect.objectContaining({ relativePath, sizeBytes: 9 })
+		]);
+
+		await store.deleteTemporary(relativePath);
+		await expect(store.deleteTemporary(relativePath)).resolves.toBeUndefined();
+		expect((await store.listObjects()).temporaryObjects).toEqual([]);
+		await expect(store.deleteTemporary(`users/${userId}/${jobId}/../../secret.tmp`)).rejects.toMatchObject({
+			code: 'STORAGE_INVALID_KEY'
+		});
+	});
+
+	it('paginates canonical and temporary objects through one bounded cursor', async () => {
+		const store = await createStore();
+		const secondFileId = '55555555-5555-4555-8555-555555555555';
+		const temporaryId = '44444444-4444-4444-8444-444444444444';
+		const temporaryPath = `users/${userId}/${jobId}/.${fileId}.png.${temporaryId}.tmp`;
+		await store.put({ userId, jobId, fileId, extension: 'png', data: Buffer.from('first') });
+		await store.put({
+			userId,
+			jobId,
+			fileId: secondFileId,
+			extension: 'png',
+			data: Buffer.from('second')
+		});
+		await writeFile(path.join(store.root, ...temporaryPath.split('/')), Buffer.from('temporary'));
+
+		const expected = [
+			temporaryPath,
+			`users/${userId}/${jobId}/${fileId}.png`,
+			`users/${userId}/${jobId}/${secondFileId}.png`
+		].sort();
+		const seen: string[] = [];
+		let after: string | undefined;
+		do {
+			const page = await store.listObjects({ after, limit: 1 });
+			const current = [
+				...page.objects.map((object) => object.key),
+				...page.temporaryObjects.map((object) => object.relativePath)
+			];
+			expect(page.objects.length + page.temporaryObjects.length).toBe(1);
+			expect(current).toEqual([expected[seen.length]]);
+			seen.push(...current);
+			expect(page.nextAfter).toBe(seen.length < expected.length ? current[0] : null);
+			after = page.nextAfter ?? undefined;
+		} while (after);
+
+		expect(seen).toEqual(expected);
+		expect(seen).toHaveLength(new Set(seen).size);
+
+		const afterTemporary = await store.listObjects({ after: temporaryPath, limit: 10 });
+		expect(afterTemporary.objects.map((object) => object.key)).toEqual(expected.slice(1));
+		expect(afterTemporary.temporaryObjects).toEqual([]);
+		expect(afterTemporary.nextAfter).toBeNull();
+
+		const afterCanonical = await store.listObjects({ after: expected[1], limit: 10 });
+		expect(afterCanonical.objects.map((object) => object.key)).toEqual(expected.slice(2));
+		expect(afterCanonical.temporaryObjects).toEqual([]);
+		expect(afterCanonical.nextAfter).toBeNull();
+
+		await expect(
+			store.listObjects({ after: `users/${userId}/${jobId}/../../secret.png`, limit: 1 })
+		).rejects.toMatchObject({ code: 'STORAGE_INVALID_KEY' });
+	});
+
+	it('does not traverse user, job, or file prefixes before a validated cursor', async () => {
+		const store = await createStore();
+		const laterFileId = '55555555-5555-4555-8555-555555555555';
+		const cursor = `users/${userId}/${jobId}/${fileId}.png`;
+		await store.put({ userId, jobId, fileId, extension: 'png', data: Buffer.from('cursor') });
+		await store.put({
+			userId,
+			jobId,
+			fileId: laterFileId,
+			extension: 'png',
+			data: Buffer.from('later')
+		});
+
+		const usersRoot = path.join(store.root, 'users');
+		const userRoot = path.join(usersRoot, userId);
+		const jobRoot = path.join(userRoot, jobId);
+		await symlink(
+			store.root,
+			path.join(usersRoot, '00000000-0000-4000-8000-000000000000')
+		);
+		await symlink(
+			store.root,
+			path.join(userRoot, '11111111-1111-4111-8111-111111111111')
+		);
+		await symlink(
+			store.root,
+			path.join(jobRoot, '11111111-1111-4111-8111-111111111111.png')
+		);
+
+		await expect(store.listObjects({ after: cursor, limit: 1 })).resolves.toMatchObject({
+			nextAfter: null,
+			objects: [{ key: `users/${userId}/${jobId}/${laterFileId}.png` }],
+			temporaryObjects: []
+		});
+	});
+
 	it('enforces a hard size limit even for generic streaming writes', async () => {
 		const store = await createStore();
 		await expect(

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, link, rm, lstat, realpath, unlink } from 'node:fs/promises';
+import { mkdir, open, link, readdir, rm, lstat, realpath, unlink } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import path from 'node:path';
 import { syncDirectory } from './durability';
@@ -48,8 +48,47 @@ export interface StorageStat {
 	readonly mtimeMs: number;
 }
 
+export interface StorageTemporaryObject {
+	readonly relativePath: string;
+	readonly mtimeMs: number;
+	readonly sizeBytes: number;
+}
+
+export interface StorageObjectPage {
+	readonly nextAfter: string | null;
+	readonly objects: readonly StorageStat[];
+	readonly temporaryObjects: readonly StorageTemporaryObject[];
+}
+
 const locks = new Map<string, Promise<void>>();
 export const MAX_STORED_FILE_BYTES = MAX_OUTPUT_IMAGE_BYTES;
+const TEMPORARY_FILE_NAME_PATTERN = /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpe?g|webp)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
+const TEMPORARY_STORAGE_KEY_PATTERN = /^users\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpe?g|webp)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
+
+function validateTemporaryStorageKey(value: string): string {
+	if (
+		typeof value !== 'string' ||
+		value.includes('\\') ||
+		path.posix.isAbsolute(value) ||
+		path.win32.isAbsolute(value) ||
+		!TEMPORARY_STORAGE_KEY_PATTERN.test(value)
+	) {
+		throw new StorageError('STORAGE_INVALID_KEY', 'Invalid temporary storage object.');
+	}
+	return value;
+}
+
+function validateListingCursor(value: string): string {
+	try {
+		return validateStorageKey(value);
+	} catch {
+		return validateTemporaryStorageKey(value);
+	}
+}
+
+function compareNames(left: { name: string }, right: { name: string }): number {
+	return left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
+}
 
 /** Serialize finalization for one key so a concurrent write never replaces it. */
 async function withKeyLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
@@ -423,6 +462,187 @@ export class FileStorage {
 			if (error instanceof StorageError) throw error;
 			if (isMissing(error)) throw new StorageError('STORAGE_NOT_FOUND', 'Storage object was not found.');
 			throw new StorageError('STORAGE_IO_ERROR', 'Storage object could not be inspected.', error as Error);
+		}
+	}
+
+	/**
+	 * Enumerate canonical stored objects without returning host paths. Directory
+	 * names are sorted at every level so callers can resume with `after`.
+	 */
+	async listObjects(options: { after?: string; limit?: number } = {}): Promise<StorageObjectPage> {
+		const limit = options.limit ?? 1_000;
+		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) {
+			throw new StorageError('STORAGE_IO_ERROR', 'Storage listing limit is invalid.');
+		}
+		const after = options.after === undefined ? undefined : validateListingCursor(options.after);
+		const afterParts = after?.split('/');
+		const afterUser = afterParts?.[1];
+		const afterJob = afterParts?.[2];
+		const afterFile = afterParts?.[3];
+		const root = await this.getRootRealPath();
+		const usersRoot = path.join(root, 'users');
+		let userEntries;
+		try {
+			userEntries = await readdir(usersRoot, { withFileTypes: true });
+		} catch (error) {
+			if (isMissing(error)) {
+				return { nextAfter: null, objects: [], temporaryObjects: [] };
+			}
+			throw new StorageError('STORAGE_IO_ERROR', 'Storage objects could not be listed.', error as Error);
+		}
+
+		const objects: StorageStat[] = [];
+		const temporaryObjects: StorageTemporaryObject[] = [];
+		let hasMore = false;
+		let lastCandidate: string | null = null;
+		scan: for (const userEntry of userEntries.sort(compareNames)) {
+			if (afterUser !== undefined && userEntry.name < afterUser) continue;
+			if (userEntry.isSymbolicLink()) {
+				throw new StorageError('STORAGE_SYMLINK', 'Storage tree contains a symbolic link.');
+			}
+			if (!userEntry.isDirectory()) continue;
+			const userDirectory = path.join(usersRoot, userEntry.name);
+			let jobEntries;
+			try {
+				jobEntries = await readdir(userDirectory, { withFileTypes: true });
+			} catch (error) {
+				if (isMissing(error)) continue;
+				throw new StorageError('STORAGE_IO_ERROR', 'Storage objects could not be listed.', error as Error);
+			}
+			for (const jobEntry of jobEntries.sort(compareNames)) {
+				if (
+					afterUser !== undefined &&
+					afterJob !== undefined &&
+					userEntry.name === afterUser &&
+					jobEntry.name < afterJob
+				) {
+					continue;
+				}
+				if (jobEntry.isSymbolicLink()) {
+					throw new StorageError('STORAGE_SYMLINK', 'Storage tree contains a symbolic link.');
+				}
+				if (!jobEntry.isDirectory()) continue;
+				const jobDirectory = path.join(userDirectory, jobEntry.name);
+				let fileEntries;
+				try {
+					fileEntries = await readdir(jobDirectory, { withFileTypes: true });
+				} catch (error) {
+					if (isMissing(error)) continue;
+					throw new StorageError('STORAGE_IO_ERROR', 'Storage objects could not be listed.', error as Error);
+				}
+				for (const fileEntry of fileEntries.sort(compareNames)) {
+					if (
+						afterUser !== undefined &&
+						afterJob !== undefined &&
+						afterFile !== undefined &&
+						userEntry.name === afterUser &&
+						jobEntry.name === afterJob &&
+						fileEntry.name <= afterFile
+					) {
+						continue;
+					}
+					if (fileEntry.isSymbolicLink()) {
+						throw new StorageError('STORAGE_SYMLINK', 'Storage tree contains a symbolic link.');
+					}
+					if (!fileEntry.isFile()) continue;
+					const candidate = `users/${userEntry.name}/${jobEntry.name}/${fileEntry.name}`;
+					let key: string | undefined;
+					let temporary = false;
+					try {
+						key = validateStorageKey(candidate);
+					} catch {
+						if (TEMPORARY_FILE_NAME_PATTERN.test(fileEntry.name)) {
+							try {
+								key = validateTemporaryStorageKey(candidate);
+								temporary = true;
+							} catch {
+								continue;
+							}
+						}
+					}
+					if (!key || (after !== undefined && key <= after)) continue;
+					if (objects.length + temporaryObjects.length >= limit) {
+						hasMore = true;
+						break scan;
+					}
+					if (temporary) {
+						const filePath = path.join(jobDirectory, fileEntry.name);
+						try {
+							const info = await lstat(filePath);
+							if (info.isSymbolicLink()) {
+								throw new StorageError('STORAGE_SYMLINK', 'Storage tree contains a symbolic link.');
+							}
+							if (!info.isFile()) continue;
+							temporaryObjects.push({
+								mtimeMs: info.mtimeMs,
+								relativePath: key,
+								sizeBytes: info.size
+							});
+						} catch (error) {
+							if (error instanceof StorageError) throw error;
+							if (isMissing(error)) continue;
+							throw new StorageError(
+								'STORAGE_IO_ERROR',
+								'Storage object could not be inspected.',
+								error as Error
+							);
+						}
+					} else {
+						try {
+							objects.push(await this.stat(key));
+						} catch (error) {
+							if (error instanceof StorageError && error.code === 'STORAGE_NOT_FOUND') continue;
+							throw error;
+						}
+					}
+					lastCandidate = key;
+				}
+			}
+		}
+		return {
+			nextAfter: hasMore ? lastCandidate : null,
+			objects,
+			temporaryObjects
+		};
+	}
+
+	/** Delete only internal no-clobber staging files returned by listObjects(). */
+	async deleteTemporary(relativePath: string): Promise<void> {
+		validateTemporaryStorageKey(relativePath);
+		const root = await this.getRootRealPath();
+		const filePath = path.resolve(root, ...relativePath.split('/'));
+		const relative = path.relative(root, filePath);
+		if (relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+			throw new StorageError('STORAGE_PATH_ESCAPE', 'Temporary object escapes its root.');
+		}
+		const parent = path.dirname(filePath);
+		try {
+			const segments = path.relative(root, parent).split(path.sep).filter(Boolean);
+			let current = root;
+			for (const segment of segments) {
+				current = path.join(current, segment);
+				const segmentInfo = await lstat(current);
+				if (segmentInfo.isSymbolicLink()) {
+					throw new StorageError('STORAGE_SYMLINK', 'Temporary object path contains a symbolic link.');
+				}
+				if (!segmentInfo.isDirectory()) {
+					throw new StorageError('STORAGE_NOT_REGULAR_FILE', 'Temporary object parent is not a directory.');
+				}
+			}
+			const parentReal = await realpath(parent);
+			const parentRelative = path.relative(root, parentReal);
+			if (parentRelative.startsWith(`..${path.sep}`) || path.isAbsolute(parentRelative)) {
+				throw new StorageError('STORAGE_PATH_ESCAPE', 'Temporary object escapes its root.');
+			}
+			const info = await lstat(filePath);
+			if (info.isSymbolicLink()) throw new StorageError('STORAGE_SYMLINK', 'Temporary object is a symbolic link.');
+			if (!info.isFile()) throw new StorageError('STORAGE_NOT_REGULAR_FILE', 'Temporary object is not a file.');
+			await unlink(filePath);
+			await syncDirectory(parent);
+		} catch (error) {
+			if (error instanceof StorageError) throw error;
+			if (isMissing(error)) return;
+			throw new StorageError('STORAGE_IO_ERROR', 'Temporary object could not be deleted.', error as Error);
 		}
 	}
 

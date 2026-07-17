@@ -21,6 +21,7 @@ export {
 	createImageGenerationQueue,
 	enqueueImageGenerationJob,
 	getImageGenerationQueue,
+	removeImageGenerationJob,
 	type ImageGenerationQueue
 } from './queue';
 export { reconcileQueuedImageJobs, type QueueReconciliationResult } from './reconcile';

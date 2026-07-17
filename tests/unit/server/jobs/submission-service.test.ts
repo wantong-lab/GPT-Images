@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AppError } from '$lib/server/errors';
 import { StorageError } from '$lib/server/storage';
 import type { ModelCapabilities } from '$lib/server/token/model-capabilities';
 import { SubmissionRepositoryError } from '$lib/server/jobs/submission-repository';
+import { createSubmissionFingerprint } from '$lib/server/jobs/fingerprint';
 import {
 	JobSubmissionService,
 	type JobSubmissionServiceDependencies,
@@ -14,6 +16,7 @@ import {
 
 const userId = '11111111-1111-4111-8111-111111111111';
 const existingJobId = '22222222-2222-4222-8222-222222222222';
+const sourceLeaseId = '44444444-4444-4444-8444-444444444444';
 const idempotencyKey = 'aaaaaaaa-1111-4111-a111-111111111111';
 const imageBytes = Buffer.from('validated-image-bytes');
 const imageSha256 = createHash('sha256').update(imageBytes).digest('hex');
@@ -45,6 +48,47 @@ const rawRequest = {
 	token_id: 42
 };
 
+function retrySource() {
+	return {
+		id: existingJobId,
+		inputFiles: [
+			{
+				deleteState: 'active' as const,
+				expiresAt: new Date('2026-07-18T10:00:00.000Z'),
+				height: 1,
+				id: '33333333-3333-4333-8333-333333333333',
+				kind: 'reference' as const,
+				mimeType: 'image/png',
+				originalName: 'reference.png',
+				position: 0,
+				sha256: Buffer.from(imageSha256, 'hex'),
+				sizeBytes: imageBytes.byteLength,
+				storageKey: `users/${userId}/${existingJobId}/33333333-3333-4333-8333-333333333333.png`,
+				width: 1
+			}
+		],
+		mode: 'edit' as const,
+		model: rawRequest.model,
+		params: {
+			background: rawRequest.background,
+			input_fidelity: rawRequest.input_fidelity,
+			moderation: rawRequest.moderation,
+			output_compression: rawRequest.output_compression,
+			output_format: rawRequest.output_format,
+			quality: rawRequest.quality,
+			size: rawRequest.size
+		},
+		prompt: rawRequest.prompt,
+		requestFingerprint: createSubmissionFingerprint({
+			images: [{ sha256: Buffer.from(imageSha256, 'hex') }],
+			request: rawRequest as never
+		}),
+		requestedOutputs: rawRequest.n,
+		status: 'failed' as const,
+		tokenId: rawRequest.token_id
+	};
+}
+
 function queuedJob(id = existingJobId) {
 	return {
 		createdAt: new Date('2026-07-17T10:00:00.000Z'),
@@ -54,10 +98,12 @@ function queuedJob(id = existingJobId) {
 	};
 }
 
-	function createDependencies() {
-		const storage = {
-			delete: vi.fn<(key: string) => Promise<void>>().mockResolvedValue(undefined),
-			putImage: vi.fn<JobSubmissionServiceDependencies['storage']['putImage']>(async (options) => ({
+function createDependencies() {
+	const source = retrySource();
+	const storage = {
+		delete: vi.fn<(key: string) => Promise<void>>().mockResolvedValue(undefined),
+		openRead: vi.fn(async () => Readable.from(imageBytes)),
+		putImage: vi.fn<JobSubmissionServiceDependencies['storage']['putImage']>(async (options) => ({
 			animated: false as const,
 			extension: 'png' as const,
 			height: 1,
@@ -97,7 +143,18 @@ function queuedJob(id = existingJobId) {
 		logger: { warn: vi.fn<SubmissionLogger['warn']>() },
 		parseMultipart,
 		repository: {
+			acquireRetrySourceLease: vi.fn().mockResolvedValue({
+				kind: 'lease',
+				lease: {
+					expiresAt: new Date('2026-07-17T10:02:00.000Z'),
+					leaseId: sourceLeaseId,
+					source
+				}
+			}),
 			findIdempotent: vi.fn().mockResolvedValue({ kind: 'missing' }),
+			findRetryIdempotent: vi.fn().mockResolvedValue({ kind: 'missing' }),
+			releaseRetrySourceLease: vi.fn().mockResolvedValue(true),
+			renewRetrySourceLease: vi.fn().mockResolvedValue(true),
 			submit: vi.fn().mockImplementation(async (input: { jobId: string }) => ({
 				job: queuedJob(input.jobId),
 				kind: 'created' as const
@@ -126,6 +183,15 @@ function submit(service: JobSubmissionService) {
 	});
 }
 
+function retry(service: JobSubmissionService) {
+	return service.retry({
+		idempotencyKey,
+		identity: { newApiUserId: 7, userId },
+		requestId: 'req_retry_service',
+		sourceJobId: existingJobId
+	});
+}
+
 let dependencies: ReturnType<typeof createDependencies>;
 
 beforeEach(() => {
@@ -133,6 +199,189 @@ beforeEach(() => {
 });
 
 describe('JobSubmissionService', () => {
+	it('copies a retry source under its file lease and submits a new lineage job', async () => {
+		const service = new JobSubmissionService(dependencies);
+
+		const result = await retry(service);
+
+		expect(result.disposition).toBe('created');
+		expect(dependencies.repository.findRetryIdempotent).toHaveBeenCalledWith(
+			userId,
+			idempotencyKey,
+			existingJobId
+		);
+		expect(dependencies.tokens.listModels).toHaveBeenCalledWith(7, 42);
+		expect(dependencies.repository.acquireRetrySourceLease).toHaveBeenCalledWith({
+			idempotencyKey,
+			leaseDurationMs: 120_000,
+			leaseId: expect.any(String),
+			sourceJobId: existingJobId,
+			userId
+		});
+		expect(dependencies.storage.openRead).toHaveBeenCalledOnce();
+		const submitted = dependencies.repository.submit.mock.calls[0]![0];
+		expect(submitted).toMatchObject({
+			idempotencyKey,
+			mode: 'edit',
+			retryOfJobId: existingJobId,
+			retrySourceLeaseId: sourceLeaseId,
+			tokenId: 42,
+			userId
+		});
+		expect(submitted.inputFiles).toHaveLength(1);
+		expect(submitted.inputFiles[0]?.id).not.toBe(retrySource().inputFiles[0]?.id);
+		expect(Buffer.from(submitted.requestFingerprint)).toEqual(
+			Buffer.from(retrySource().requestFingerprint)
+		);
+		expect(dependencies.storage.delete).not.toHaveBeenCalled();
+		expect(dependencies.repository.renewRetrySourceLease).toHaveBeenCalledOnce();
+		expect(dependencies.repository.releaseRetrySourceLease).toHaveBeenCalledWith({
+			leaseId: sourceLeaseId,
+			sourceJobId: existingJobId,
+			userId
+		});
+		expect(dependencies.enqueue).toHaveBeenCalledWith(result.job.id);
+	});
+
+	it('replays a committed retry without requiring the source inputs or Token service', async () => {
+		dependencies.repository.findRetryIdempotent.mockResolvedValue({
+			job: queuedJob(),
+			kind: 'match'
+		});
+		dependencies.repository.acquireRetrySourceLease.mockRejectedValue(new Error('source already deleted'));
+		dependencies.tokens.listModels.mockRejectedValue(new Error('token offline'));
+		const service = new JobSubmissionService(dependencies);
+
+		await expect(retry(service)).resolves.toEqual({ disposition: 'replayed', job: queuedJob() });
+
+		expect(dependencies.repository.acquireRetrySourceLease).not.toHaveBeenCalled();
+		expect(dependencies.tokens.listModels).not.toHaveBeenCalled();
+		expect(dependencies.storage.openRead).not.toHaveBeenCalled();
+		expect(dependencies.repository.acquireRetrySourceLease).not.toHaveBeenCalled();
+		expect(dependencies.repository.releaseRetrySourceLease).not.toHaveBeenCalled();
+		expect(dependencies.enqueue).toHaveBeenCalledWith(existingJobId);
+	});
+
+	it('accepts the authoritative replay found after the per-user preflight lock', async () => {
+		dependencies.repository.acquireRetrySourceLease.mockResolvedValue({
+			job: queuedJob(),
+			kind: 'replay'
+		});
+		const service = new JobSubmissionService(dependencies);
+
+		await expect(retry(service)).resolves.toEqual({ disposition: 'replayed', job: queuedJob() });
+
+		expect(dependencies.tokens.listModels).not.toHaveBeenCalled();
+		expect(dependencies.storage.openRead).not.toHaveBeenCalled();
+		expect(dependencies.repository.renewRetrySourceLease).not.toHaveBeenCalled();
+		expect(dependencies.repository.releaseRetrySourceLease).not.toHaveBeenCalled();
+		expect(dependencies.enqueue).toHaveBeenCalledWith(existingJobId);
+	});
+
+	it('maps unavailable retry inputs without copying or submitting', async () => {
+		dependencies.repository.acquireRetrySourceLease.mockRejectedValue(
+			new SubmissionRepositoryError('RETRY_INPUTS_UNAVAILABLE', 'source expired')
+		);
+		const service = new JobSubmissionService(dependencies);
+
+		await expect(retry(service)).rejects.toMatchObject({
+			code: 'RETRY_INPUTS_UNAVAILABLE',
+			status: 409
+		});
+		expect(dependencies.storage.openRead).not.toHaveBeenCalled();
+		expect(dependencies.repository.submit).not.toHaveBeenCalled();
+	});
+
+	it('aborts copied inputs when its durable read lease cannot be renewed', async () => {
+		dependencies.repository.renewRetrySourceLease.mockResolvedValue(false);
+		const service = new JobSubmissionService(dependencies);
+
+		await expect(retry(service)).rejects.toMatchObject({
+			code: 'RETRY_INPUTS_UNAVAILABLE',
+			status: 409
+		});
+
+		expect(dependencies.storage.openRead).toHaveBeenCalledOnce();
+		expect(dependencies.storage.delete).toHaveBeenCalledOnce();
+		expect(dependencies.repository.submit).not.toHaveBeenCalled();
+		expect(dependencies.repository.releaseRetrySourceLease).toHaveBeenCalledOnce();
+	});
+
+	it('maps the durable per-user copy limit without starting local file I/O', async () => {
+		dependencies.repository.acquireRetrySourceLease.mockRejectedValue(
+			new SubmissionRepositoryError('RETRY_COPY_BUSY', 'another copy is active', {
+				details: { limit: 1, scope: 'user' }
+			})
+		);
+		const service = new JobSubmissionService(dependencies);
+
+		await expect(retry(service)).rejects.toMatchObject({
+			code: 'QUEUE_LIMIT_REACHED',
+			details: { limit: 1, scope: 'user' },
+			status: 429
+		});
+
+		expect(dependencies.storage.openRead).not.toHaveBeenCalled();
+		expect(dependencies.storage.putImage).not.toHaveBeenCalled();
+		expect(dependencies.tokens.listModels).not.toHaveBeenCalled();
+		expect(dependencies.repository.submit).not.toHaveBeenCalled();
+		expect(dependencies.repository.releaseRetrySourceLease).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{
+			code: 'SERVICE_PAUSED' as const,
+			details: {},
+			expectedCode: 'SERVICE_PAUSED',
+			status: 503
+		},
+		{
+			code: 'QUEUE_LIMIT_REACHED' as const,
+			details: { limit: 3, scope: 'queued' },
+			expectedCode: 'QUEUE_LIMIT_REACHED',
+			status: 429
+		},
+		{
+			code: 'QUOTA_EXCEEDED' as const,
+			details: { quota_bytes: 10, required_bytes: 11 },
+			expectedCode: 'QUOTA_EXCEEDED',
+			status: 409
+		}
+	])('runs $code retry preflight before Token and local image I/O', async (testCase) => {
+		dependencies.repository.acquireRetrySourceLease.mockRejectedValue(
+			new SubmissionRepositoryError(testCase.code, 'preflight rejected', {
+				details: { ...testCase.details } as Record<string, number | string>
+			})
+		);
+		const service = new JobSubmissionService(dependencies);
+
+		await expect(retry(service)).rejects.toMatchObject({
+			code: testCase.expectedCode,
+			status: testCase.status
+		});
+
+		expect(dependencies.tokens.listModels).not.toHaveBeenCalled();
+		expect(dependencies.storage.openRead).not.toHaveBeenCalled();
+		expect(dependencies.storage.putImage).not.toHaveBeenCalled();
+		expect(dependencies.repository.submit).not.toHaveBeenCalled();
+	});
+
+	it('retains copied retry inputs when the submission COMMIT outcome is unknown', async () => {
+		dependencies.repository.submit.mockRejectedValue(
+			new SubmissionRepositoryError('COMMIT_OUTCOME_UNKNOWN', 'commit unknown', {
+				stagedFileDisposition: 'retain'
+			})
+		);
+		const service = new JobSubmissionService(dependencies);
+
+		await expect(retry(service)).rejects.toMatchObject({
+			code: 'SUBMISSION_OUTCOME_UNKNOWN',
+			status: 503
+		});
+		expect(dependencies.storage.openRead).toHaveBeenCalledOnce();
+		expect(dependencies.storage.delete).not.toHaveBeenCalled();
+	});
+
 	it('persists validated metadata, reserves through PostgreSQL, then enqueues only the job ID', async () => {
 		const service = new JobSubmissionService(dependencies);
 

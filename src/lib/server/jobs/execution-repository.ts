@@ -109,6 +109,7 @@ export interface RetryNotForwardedInput {
 
 export type RetryNotForwardedResult =
 	| Readonly<{ attempt: { id: string; number: number; requestId: string }; kind: 'retried' }>
+	| Readonly<{ kind: 'cancelled' }>
 	| Readonly<{ kind: 'exhausted' }>
 	| Readonly<{ kind: 'stale' }>;
 
@@ -713,11 +714,14 @@ export class ExecutionRepository {
 			if (!userId) return false;
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
-			if (!job || !this.isLeaseOwner(job, leaseId, now)) return false;
+			if (!job || !this.isLeaseOwner(job, leaseId, now) || job.cancel_requested_at !== null) {
+				return false;
+			}
 			const result = await client.query(
 				`UPDATE image_jobs
 				 SET lease_expires_at = $3
-				 WHERE id = $1 AND status = 'processing' AND worker_lease_id = $2`,
+				 WHERE id = $1 AND status = 'processing' AND worker_lease_id = $2
+				   AND cancel_requested_at IS NULL`,
 				[jobId, leaseId, expiresAt]
 			);
 			return result.rowCount === 1;
@@ -735,7 +739,13 @@ export class ExecutionRepository {
 			if (!userId) return { kind: 'stale' };
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
-			if (!job || !this.isLeaseOwner(job, leaseId, now)) return { kind: 'stale' };
+			if (
+				!job ||
+				!this.isLeaseOwner(job, leaseId, now) ||
+				job.cancel_requested_at !== null
+			) {
+				return { kind: 'stale' };
+			}
 			if (job.attempt_count >= MAX_EXECUTION_ATTEMPTS) return { kind: 'attempt_limit' };
 			const active = await client.query(
 				"SELECT 1 FROM job_attempts WHERE job_id = $1 AND status = 'started' FOR UPDATE",
@@ -770,7 +780,9 @@ export class ExecutionRepository {
 			if (!userId) return false;
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
-			if (!job || !this.isLeaseOwner(job, leaseId, now)) return false;
+			if (!job || !this.isLeaseOwner(job, leaseId, now) || job.cancel_requested_at !== null) {
+				return false;
+			}
 			const result = await client.query(
 				`UPDATE job_attempts
 				 SET request_dispatched_at = COALESCE(request_dispatched_at, $4)
@@ -819,6 +831,17 @@ export class ExecutionRepository {
 				 WHERE id = $1 AND status = 'started'`,
 				[attemptId, httpStatus, errorCode, now]
 			);
+			if (job.cancel_requested_at !== null) {
+				await this.finishJobAndAccount(client, job, {
+					errorCode: null,
+					errorMessage: null,
+					finishedAt: now,
+					lastRequestId: attempt.request_id,
+					resultBytesToAdd: 0n,
+					status: 'cancelled'
+				});
+				return { kind: 'cancelled' };
+			}
 
 			if (attempt.attempt_number >= MAX_EXECUTION_ATTEMPTS) {
 				await this.finishJobAndAccount(client, job, {
@@ -883,20 +906,22 @@ export class ExecutionRepository {
 				[attemptId, httpStatus, errorCode, now]
 			);
 			if (attemptUpdate.rowCount !== 1) throw invariant('attempt changed while locked');
+			const finalStatus: TerminalExecutionJobStatus =
+				job.cancel_requested_at === null ? 'failed' : 'cancelled';
 			await this.finishJobAndAccount(
 				client,
 				job,
 				{
-					errorCode,
-					errorMessage: 'The image request could not be forwarded.',
+					errorCode: finalStatus === 'cancelled' ? null : errorCode,
+					errorMessage: finalStatus === 'cancelled' ? null : 'The image request could not be forwarded.',
 					finishedAt: now,
 					lastRequestId: attempt.request_id,
 					resultBytesToAdd: 0n,
-					status: 'failed'
+					status: finalStatus
 				},
 				policy
 			);
-			return { kind: 'settled', status: 'failed' };
+			return { kind: 'settled', status: finalStatus };
 		});
 	}
 
@@ -1081,6 +1106,8 @@ export class ExecutionRepository {
 			}
 
 			const policy = await this.accountPolicy(client, job);
+			const finalStatus: TerminalExecutionJobStatus =
+				job.cancel_requested_at === null ? input.status : 'cancelled';
 
 			if (attempt && input.attempt) {
 				const attemptUpdate = await client.query(
@@ -1122,15 +1149,15 @@ export class ExecutionRepository {
 			}
 
 			await this.finishJobAndAccount(client, job, {
-				errorCode: input.errorCode,
-				errorMessage: input.errorMessage,
+				errorCode: finalStatus === 'cancelled' ? null : input.errorCode,
+				errorMessage: finalStatus === 'cancelled' ? null : input.errorMessage,
 				finishedAt: now,
 				lastRequestId: attempt?.request_id ?? null,
 				resultBytesToAdd: resultBytes,
-				status: input.status
+				status: finalStatus
 			}, policy);
 			if (attempt) await this.createPendingBilling(client, job, attempt, now);
-			return { kind: 'settled', status: input.status };
+			return { kind: 'settled', status: finalStatus };
 		});
 	}
 

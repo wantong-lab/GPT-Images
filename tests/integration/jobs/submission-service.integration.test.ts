@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import sharp from 'sharp';
 
 import { closeDbPool, createDbPool, runMigrations } from '$lib/server/db';
+import { CleanupRepository } from '$lib/server/jobs/cleanup-repository';
 import { SubmissionRepository } from '$lib/server/jobs/submission-repository';
 import {
 	JobSubmissionService,
@@ -139,7 +140,11 @@ describe('job submission service real chain', () => {
 		return { newApiUserId, userId };
 	}
 
-	function createService(enqueueFailure?: Error): ServiceFixture {
+	function createService(
+		enqueueFailure?: Error,
+		serviceStorage: JobSubmissionServiceDependencies['storage'] = storage,
+		serviceRepository: JobSubmissionServiceDependencies['repository'] = repository
+	): ServiceFixture {
 		const enqueue = vi.fn<(jobId: string) => Promise<void>>();
 		if (enqueueFailure) enqueue.mockRejectedValue(enqueueFailure);
 		else enqueue.mockResolvedValue(undefined);
@@ -155,11 +160,79 @@ describe('job submission service real chain', () => {
 		const dependencies = {
 			enqueue,
 			logger,
-			repository,
-			storage,
+			repository: serviceRepository,
+			storage: serviceStorage,
 			tokens: { listModels }
 		} satisfies JobSubmissionServiceDependencies;
 		return { enqueue, logger, service: new JobSubmissionService(dependencies) };
+	}
+
+	function submissionCommitFaultPool(
+		outcome: 'commit' | 'resolution-unavailable' | 'rollback'
+	): { database: Pool; finished: Promise<void> } {
+		let injected = false;
+		let resolveFinished!: () => void;
+		let rejectFinished!: (error: unknown) => void;
+		const finished = new Promise<void>((resolve, reject) => {
+			resolveFinished = resolve;
+			rejectFinished = reject;
+		});
+		const database = {
+			connect: async () => {
+				const client = await pool.connect();
+				let delayedCompletion = false;
+				let submissionTransaction = false;
+				return new Proxy(client, {
+					get(target, property) {
+						if (property === 'query') {
+							return async (sql: string, values?: unknown[]) => {
+								if (sql.includes('INSERT INTO image_jobs')) submissionTransaction = true;
+								if (
+									outcome === 'resolution-unavailable' &&
+									injected &&
+									!submissionTransaction &&
+									sql.includes('FROM image_jobs')
+								) {
+									throw new Error('simulated resolution database outage');
+								}
+								if (sql === 'COMMIT' && submissionTransaction && !injected) {
+									injected = true;
+									if (outcome === 'rollback') {
+										delayedCompletion = true;
+										setTimeout(() => {
+											void client.query('ROLLBACK').then(
+												() => {
+													client.release();
+													resolveFinished();
+												},
+												(error: unknown) => {
+													client.release(true);
+													rejectFinished(error);
+												}
+											);
+										}, 40);
+										throw new Error('simulated lost commit acknowledgement before rollback');
+									}
+									await client.query(sql, values);
+									resolveFinished();
+									throw new Error('simulated lost commit acknowledgement after commit');
+								}
+								return client.query(sql, values);
+							};
+						}
+						if (property === 'release') {
+							return (destroy?: boolean) => {
+								if (!delayedCompletion) client.release(destroy);
+							};
+						}
+						const value = Reflect.get(target, property, target);
+						return typeof value === 'function' ? value.bind(target) : value;
+					}
+				}) as PoolClient;
+			},
+			query: pool.query.bind(pool)
+		} as unknown as Pool;
+		return { database, finished };
 	}
 
 	async function submit(
@@ -181,15 +254,30 @@ describe('job submission service real chain', () => {
 		});
 	}
 
+	async function retry(
+		service: JobSubmissionService,
+		identity: TestIdentity,
+		sourceJobId: string,
+		idempotencyKey = randomUUID()
+	) {
+		return service.retry({
+			idempotencyKey,
+			identity,
+			requestId: `req_retry_${randomUUID()}`,
+			sourceJobId
+		});
+	}
+
 	async function persistedState(userId: string) {
 		const jobs = await pool.query<{
 			id: string;
 			mode: string;
 			prompt: string;
 			reservation_bytes: string;
+			retry_of_job_id: string | null;
 			status: string;
 		}>(
-			`SELECT id, mode, prompt, reservation_bytes::text, status
+			`SELECT id, mode, prompt, reservation_bytes::text, retry_of_job_id, status
 			 FROM image_jobs WHERE user_id = $1 ORDER BY created_at, id`,
 			[userId]
 		);
@@ -226,6 +314,21 @@ describe('job submission service real chain', () => {
 			temporary_bytes: '0'
 		});
 		expect(await storedFiles(storageRoot)).toEqual([]);
+	}
+
+	async function makeRetryable(jobId: string, userId: string, expiresAt: Date): Promise<void> {
+		await pool.query(
+			`UPDATE image_jobs
+			 SET status = 'failed', reservation_bytes = 0, finished_at = now(),
+			     error_code = 'TEST_FAILURE', error_message = 'safe'
+			 WHERE id = $1`,
+			[jobId]
+		);
+		await pool.query('UPDATE job_input_files SET expires_at = $2 WHERE job_id = $1', [
+			jobId,
+			expiresAt
+		]);
+		await pool.query('UPDATE storage_accounts SET reserved_bytes = 0 WHERE user_id = $1', [userId]);
 	}
 
 	beforeAll(async () => {
@@ -339,6 +442,587 @@ describe('job submission service real chain', () => {
 		});
 		expect(await storedFiles(storageRoot)).toEqual(filesBeforeReplay);
 		expect(fixture.enqueue.mock.calls.map(([jobId]) => jobId)).toEqual([created.job.id, created.job.id]);
+	});
+
+	it('copies retained edit inputs into a new retry job and replays it by lineage', async () => {
+		const identity = await createUser();
+		const fixture = createService();
+		const sourceKey = randomUUID();
+		const source = await submit(fixture.service, identity, {
+			idempotencyKey: sourceKey,
+			mask: png,
+			references: [png]
+		});
+		await pool.query(
+			`UPDATE image_jobs
+			 SET status = 'failed', reservation_bytes = 0, finished_at = now(),
+			     error_code = 'TEST_FAILURE', error_message = 'safe'
+			 WHERE id = $1`,
+			[source.job.id]
+		);
+		await pool.query(
+			"UPDATE job_input_files SET expires_at = now() + interval '24 hours' WHERE job_id = $1",
+			[source.job.id]
+		);
+		await pool.query('UPDATE storage_accounts SET reserved_bytes = 0 WHERE user_id = $1', [
+			identity.userId
+		]);
+		const retryKey = randomUUID();
+
+		const created = await retry(fixture.service, identity, source.job.id, retryKey);
+		const replayed = await retry(fixture.service, identity, source.job.id, retryKey);
+
+		expect(created).toMatchObject({ disposition: 'created', job: { status: 'queued' } });
+		expect(replayed).toMatchObject({ disposition: 'replayed', job: { id: created.job.id } });
+		const state = await persistedState(identity.userId);
+		expect(state.jobs).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ id: source.job.id, retry_of_job_id: null, status: 'failed' }),
+				expect.objectContaining({
+					id: created.job.id,
+					retry_of_job_id: source.job.id,
+					status: 'queued'
+				})
+			])
+		);
+		expect(state.inputs).toHaveLength(4);
+		expect(state.account).toEqual({
+			reserved_bytes: String(RESERVATION_BYTES),
+			result_bytes: '0',
+			temporary_bytes: String(png.byteLength * 4)
+		});
+		expect(await storedFiles(storageRoot)).toHaveLength(4);
+		expect(fixture.enqueue.mock.calls.map(([jobId]) => jobId)).toEqual([
+			source.job.id,
+			created.job.id,
+			created.job.id
+		]);
+
+		await expect(retry(fixture.service, identity, source.job.id, sourceKey)).rejects.toMatchObject({
+			code: 'IDEMPOTENCY_CONFLICT',
+			status: 409
+		});
+	});
+
+	it('releases PostgreSQL before copy I/O and lets one durable per-user retry lease win', async () => {
+		const identity = await createUser();
+		const sourceFixture = createService();
+		const source = await submit(sourceFixture.service, identity, { references: [png] });
+		const sourceExpiry = new Date(Date.now() + 30_000);
+		await makeRetryable(source.job.id, identity.userId, sourceExpiry);
+
+		let signalCopyStarted!: () => void;
+		const copyStarted = new Promise<void>((resolve) => {
+			signalCopyStarted = resolve;
+		});
+		let allowCopy!: () => void;
+		const copyGate = new Promise<void>((resolve) => {
+			allowCopy = resolve;
+		});
+		let gated = false;
+		const gatedStorage: JobSubmissionServiceDependencies['storage'] = {
+			delete: (key) => storage.delete(key),
+			openRead: (key) => storage.openRead(key),
+			putImage: async (options) => {
+				if (!gated) {
+					gated = true;
+					signalCopyStarted();
+					await copyGate;
+				}
+				return storage.putImage(options);
+			}
+		};
+		const retryFixture = createService(undefined, gatedStorage);
+		const retryKey = randomUUID();
+		const firstRetry = retry(retryFixture.service, identity, source.job.id, retryKey);
+		await copyStarted;
+
+		expect(pool.waitingCount).toBe(0);
+		expect(pool.idleCount).toBe(pool.totalCount);
+		const activeLease = await pool.query<{ count: string }>(
+			'SELECT count(*)::text AS count FROM job_input_read_leases WHERE user_id = $1',
+			[identity.userId]
+		);
+		expect(activeLease.rows[0]?.count).toBe('1');
+		await expect(retry(retryFixture.service, identity, source.job.id, retryKey)).rejects.toMatchObject({
+			code: 'QUEUE_LIMIT_REACHED',
+			details: { limit: 1, scope: 'user' },
+			status: 429
+		});
+
+		const cleanupNow = new Date(sourceExpiry.getTime() + 1);
+		const cleanup = new CleanupRepository(pool, () => cleanupNow);
+		await expect(cleanup.scheduleDue(10)).resolves.toEqual({ inputs: 0, results: 0 });
+		await pool.query(
+			`UPDATE job_input_files
+			 SET delete_state = 'pending', next_cleanup_at = $2
+			 WHERE job_id = $1`,
+			[source.job.id, cleanupNow]
+		);
+		await expect(
+			cleanup.claim({ leaseDurationMs: 2_000, leaseId: randomUUID(), limit: 10 })
+		).resolves.toEqual([]);
+		await pool.query(
+			`UPDATE job_input_files
+			 SET delete_state = 'active', next_cleanup_at = NULL
+			 WHERE job_id = $1`,
+			[source.job.id]
+		);
+
+		allowCopy();
+		const created = await firstRetry;
+		const replayed = await retry(retryFixture.service, identity, source.job.id, retryKey);
+		expect(created).toMatchObject({ disposition: 'created', job: { status: 'queued' } });
+		expect(replayed).toMatchObject({ disposition: 'replayed', job: { id: created.job.id } });
+		const state = await persistedState(identity.userId);
+		expect(state.jobs).toHaveLength(2);
+		expect(state.account).toEqual({
+			reserved_bytes: String(RESERVATION_BYTES),
+			result_bytes: '0',
+			temporary_bytes: String(png.byteLength * 2)
+		});
+		const releasedLease = await pool.query<{ count: string }>(
+			'SELECT count(*)::text AS count FROM job_input_read_leases WHERE user_id = $1',
+			[identity.userId]
+		);
+		expect(releasedLease.rows[0]?.count).toBe('0');
+	});
+
+	it('rejects a retry when cleanup locks and transitions the source input first', async () => {
+		const identity = await createUser();
+		const fixture = createService();
+		const source = await submit(fixture.service, identity, { references: [png] });
+		await makeRetryable(source.job.id, identity.userId, new Date(Date.now() + 60_000));
+		const cleanupClient = await pool.connect();
+		try {
+			await cleanupClient.query('BEGIN');
+			await cleanupClient.query('SELECT id FROM job_input_files WHERE job_id = $1 FOR UPDATE', [
+				source.job.id
+			]);
+			const leasePromise = repository.acquireRetrySourceLease({
+				idempotencyKey: randomUUID(),
+				leaseDurationMs: 120_000,
+				leaseId: randomUUID(),
+				sourceJobId: source.job.id,
+				userId: identity.userId
+			});
+			const state = await Promise.race([
+				leasePromise.then(
+					() => 'settled',
+					() => 'settled'
+				),
+				new Promise<'waiting'>((resolve) => setTimeout(() => resolve('waiting'), 20))
+			]);
+			expect(state).toBe('waiting');
+			await cleanupClient.query(
+				`UPDATE job_input_files
+				 SET delete_state = 'pending', next_cleanup_at = now()
+				 WHERE job_id = $1`,
+				[source.job.id]
+			);
+			await cleanupClient.query('COMMIT');
+			await expect(leasePromise).rejects.toMatchObject({ code: 'RETRY_INPUTS_UNAVAILABLE' });
+		} finally {
+			try {
+				await cleanupClient.query('ROLLBACK');
+			} catch {
+				// The committed test transaction is already closed.
+			}
+			cleanupClient.release();
+		}
+		const leases = await pool.query<{ count: string }>(
+			'SELECT count(*)::text AS count FROM job_input_read_leases WHERE user_id = $1',
+			[identity.userId]
+		);
+		expect(leases.rows[0]?.count).toBe('0');
+	});
+
+	it('starts a full lease duration after a blocking input lock is released', async () => {
+		const identity = await createUser();
+		const source = await submit(createService().service, identity, { references: [png] });
+		let leaseNow = new Date('2026-07-17T13:30:00.000Z');
+		await makeRetryable(
+			source.job.id,
+			identity.userId,
+			new Date('2026-07-17T13:30:10.000Z')
+		);
+		const delayedRepository = new SubmissionRepository(pool, () => new Date(leaseNow));
+		const blockingClient = await pool.connect();
+		try {
+			await blockingClient.query('BEGIN');
+			await blockingClient.query('SELECT id FROM job_input_files WHERE job_id = $1 FOR UPDATE', [
+				source.job.id
+			]);
+			const acquiring = delayedRepository.acquireRetrySourceLease({
+				idempotencyKey: randomUUID(),
+				leaseDurationMs: 1_000,
+				leaseId: randomUUID(),
+				sourceJobId: source.job.id,
+				userId: identity.userId
+			});
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			leaseNow = new Date('2026-07-17T13:30:02.000Z');
+			await blockingClient.query('COMMIT');
+			const acquired = await acquiring;
+			if (acquired.kind !== 'lease') throw new Error('unexpected retry replay');
+			expect(acquired.lease.expiresAt).toEqual(new Date('2026-07-17T13:30:03.000Z'));
+			const barrier = await pool.query<{ retry_read_lease_expires_at: Date }>(
+				'SELECT retry_read_lease_expires_at FROM job_input_files WHERE job_id = $1',
+				[source.job.id]
+			);
+			expect(barrier.rows[0]?.retry_read_lease_expires_at).toEqual(
+				new Date('2026-07-17T13:30:03.000Z')
+			);
+		} finally {
+			try {
+				await blockingClient.query('ROLLBACK');
+			} catch {
+				// The committed test transaction is already closed.
+			}
+			blockingClient.release();
+		}
+	});
+
+	it('reclaims a crashed retry lease at expiry and prunes it in a bounded batch', async () => {
+		const identity = await createUser();
+		const fixture = createService();
+		const source = await submit(fixture.service, identity, { references: [png] });
+		const leaseStart = new Date('2026-07-17T13:00:00.000Z');
+		const sourceExpiry = new Date(leaseStart.getTime() + 500);
+		await makeRetryable(source.job.id, identity.userId, sourceExpiry);
+		const leaseRepository = new SubmissionRepository(pool, () => new Date(leaseStart));
+		await leaseRepository.acquireRetrySourceLease({
+			idempotencyKey: randomUUID(),
+			leaseDurationMs: 1_000,
+			leaseId: randomUUID(),
+			sourceJobId: source.job.id,
+			userId: identity.userId
+		});
+
+		let cleanupNow = new Date(sourceExpiry);
+		let cleanup = new CleanupRepository(pool, () => new Date(cleanupNow));
+		await expect(cleanup.scheduleDue(10)).resolves.toEqual({ inputs: 0, results: 0 });
+		cleanupNow = new Date(leaseStart.getTime() + 1_000);
+		cleanup = new CleanupRepository(pool, () => new Date(cleanupNow));
+		await expect(cleanup.pruneExpiredRetrySourceLeases(1)).resolves.toBe(1);
+		await expect(cleanup.scheduleDue(10)).resolves.toEqual({ inputs: 1, results: 0 });
+		const claims = await cleanup.claim({ leaseDurationMs: 2_000, leaseId: randomUUID(), limit: 10 });
+		expect(claims).toEqual([
+			expect.objectContaining({ id: expect.any(String), jobId: source.job.id, kind: 'input' })
+		]);
+	});
+
+	it('enforces the global two-copy gate across repository instances and recovers on release and expiry', async () => {
+		const identities = await Promise.all([createUser(), createUser(), createUser(), createUser()]);
+		const sources: Awaited<ReturnType<typeof submit>>[] = [];
+		for (const identity of identities) {
+			const source = await submit(createService().service, identity, { references: [png] });
+			await makeRetryable(source.job.id, identity.userId, new Date('2026-07-17T14:10:00.000Z'));
+			sources.push(source);
+		}
+		let leaseNow = new Date('2026-07-17T14:00:00.000Z');
+		const repositories = identities.map(
+			() => new SubmissionRepository(pool, () => new Date(leaseNow))
+		);
+		const acquire = (index: number) =>
+			repositories[index]!.acquireRetrySourceLease({
+				idempotencyKey: randomUUID(),
+				leaseDurationMs: 1_000,
+				leaseId: randomUUID(),
+				sourceJobId: sources[index]!.job.id,
+				userId: identities[index]!.userId
+			});
+
+		const first = await acquire(0);
+		if (first.kind !== 'lease') throw new Error('unexpected retry replay');
+		await acquire(1);
+		await expect(acquire(2)).rejects.toMatchObject({
+			code: 'RETRY_COPY_BUSY',
+			details: { limit: 2, scope: 'global' }
+		});
+		await repositories[0]!.releaseRetrySourceLease({
+			leaseId: first.lease.leaseId,
+			sourceJobId: sources[0]!.job.id,
+			userId: identities[0]!.userId
+		});
+		await acquire(2);
+		await expect(acquire(3)).rejects.toMatchObject({ code: 'RETRY_COPY_BUSY' });
+
+		leaseNow = new Date('2026-07-17T14:00:01.000Z');
+		await expect(acquire(3)).resolves.toMatchObject({
+			kind: 'lease',
+			lease: { source: { id: sources[3]!.job.id } }
+		});
+		const active = await pool.query<{ count: string }>(
+			'SELECT count(*)::text AS count FROM job_input_read_leases WHERE expires_at > $1',
+			[leaseNow]
+		);
+		expect(active.rows[0]?.count).toBe('1');
+	});
+
+	it('serializes global admission against a renewal of an apparently expired lease', async () => {
+		const identities = await Promise.all([createUser(), createUser(), createUser()]);
+		const sources: Awaited<ReturnType<typeof submit>>[] = [];
+		for (const identity of identities) {
+			const source = await submit(createService().service, identity, { references: [png] });
+			await makeRetryable(source.job.id, identity.userId, new Date('2026-07-17T15:30:00.000Z'));
+			sources.push(source);
+		}
+		let leaseNow = new Date('2026-07-17T15:00:00.000Z');
+		const repositories = identities.map(
+			() => new SubmissionRepository(pool, () => new Date(leaseNow))
+		);
+		const first = await repositories[0]!.acquireRetrySourceLease({
+			idempotencyKey: randomUUID(),
+			leaseDurationMs: 1_000,
+			leaseId: randomUUID(),
+			sourceJobId: sources[0]!.job.id,
+			userId: identities[0]!.userId
+		});
+		if (first.kind !== 'lease') throw new Error('unexpected retry replay');
+		await repositories[1]!.acquireRetrySourceLease({
+			idempotencyKey: randomUUID(),
+			leaseDurationMs: 10_000,
+			leaseId: randomUUID(),
+			sourceJobId: sources[1]!.job.id,
+			userId: identities[1]!.userId
+		});
+
+		const renewClient = await pool.connect();
+		try {
+			await renewClient.query('BEGIN');
+			await renewClient.query(
+				'UPDATE job_input_read_leases SET expires_at = $2 WHERE lease_id = $1',
+				[first.lease.leaseId, new Date('2026-07-17T15:00:20.000Z')]
+			);
+			leaseNow = new Date('2026-07-17T15:00:01.000Z');
+			const third = repositories[2]!.acquireRetrySourceLease({
+				idempotencyKey: randomUUID(),
+				leaseDurationMs: 1_000,
+				leaseId: randomUUID(),
+				sourceJobId: sources[2]!.job.id,
+				userId: identities[2]!.userId
+			});
+			const state = await Promise.race([
+				third.then(
+					() => 'settled',
+					() => 'settled'
+				),
+				new Promise<'waiting'>((resolve) => setTimeout(() => resolve('waiting'), 20))
+			]);
+			expect(state).toBe('waiting');
+			await renewClient.query('COMMIT');
+			await expect(third).rejects.toMatchObject({
+				code: 'RETRY_COPY_BUSY',
+				details: { limit: 2, scope: 'global' }
+			});
+		} finally {
+			try {
+				await renewClient.query('ROLLBACK');
+			} catch {
+				// The committed test transaction is already closed.
+			}
+			renewClient.release();
+		}
+	});
+
+	it('revalidates changed admission policy after copy and removes the staged retry input', async () => {
+		const identity = await createUser();
+		const source = await submit(createService().service, identity, { references: [png] });
+		await makeRetryable(source.job.id, identity.userId, new Date(Date.now() + 60_000));
+		let signalCopyStarted!: () => void;
+		const copyStarted = new Promise<void>((resolve) => {
+			signalCopyStarted = resolve;
+		});
+		let allowCopy!: () => void;
+		const copyGate = new Promise<void>((resolve) => {
+			allowCopy = resolve;
+		});
+		const gatedStorage: JobSubmissionServiceDependencies['storage'] = {
+			delete: (key) => storage.delete(key),
+			openRead: (key) => storage.openRead(key),
+			putImage: async (options) => {
+				signalCopyStarted();
+				await copyGate;
+				return storage.putImage(options);
+			}
+		};
+		const retryPromise = retry(createService(undefined, gatedStorage).service, identity, source.job.id);
+		await copyStarted;
+		await pool.query(
+			"UPDATE app_settings SET value = 'true'::jsonb WHERE key = 'generation_service_paused'"
+		);
+		allowCopy();
+		await expect(retryPromise).rejects.toMatchObject({ code: 'SERVICE_PAUSED', status: 503 });
+		await pool.query(
+			"UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'generation_service_paused'"
+		);
+
+		const state = await persistedState(identity.userId);
+		expect(state.jobs).toHaveLength(1);
+		expect(state.inputs).toHaveLength(1);
+		expect(state.account).toEqual({
+			reserved_bytes: '0',
+			result_bytes: '0',
+			temporary_bytes: String(png.byteLength)
+		});
+		expect(await storedFiles(storageRoot)).toHaveLength(1);
+		const leases = await pool.query<{ count: string }>(
+			'SELECT count(*)::text AS count FROM job_input_read_leases WHERE user_id = $1',
+			[identity.userId]
+		);
+		expect(leases.rows[0]?.count).toBe('0');
+	});
+
+	it('conflicts when one idempotency key is reused across different retry sources', async () => {
+		const identity = await createUser();
+		const fixture = createService();
+		const firstSource = await submit(fixture.service, identity, { references: [png] });
+		const secondSource = await submit(fixture.service, identity, { references: [png] });
+		const expiry = new Date(Date.now() + 60_000);
+		await makeRetryable(firstSource.job.id, identity.userId, expiry);
+		await makeRetryable(secondSource.job.id, identity.userId, expiry);
+		const retryKey = randomUUID();
+
+		await expect(retry(fixture.service, identity, firstSource.job.id, retryKey)).resolves.toMatchObject({
+			disposition: 'created'
+		});
+		await expect(retry(fixture.service, identity, secondSource.job.id, retryKey)).rejects.toMatchObject({
+			code: 'IDEMPOTENCY_CONFLICT',
+			status: 409
+		});
+
+		const state = await persistedState(identity.userId);
+		expect(state.jobs.filter((job) => job.retry_of_job_id !== null)).toHaveLength(1);
+		expect(state.account?.reserved_bytes).toBe(String(RESERVATION_BYTES));
+	});
+
+	it('resolves a committed retry whose COMMIT acknowledgement is lost', async () => {
+		const identity = await createUser();
+		const source = await submit(createService().service, identity, { references: [png] });
+		await makeRetryable(source.job.id, identity.userId, new Date(Date.now() + 60_000));
+		const fault = submissionCommitFaultPool('commit');
+		const uncertainRepository = new SubmissionRepository(fault.database);
+		const retryKey = randomUUID();
+
+		const result = await retry(
+			createService(undefined, storage, uncertainRepository).service,
+			identity,
+			source.job.id,
+			retryKey
+		);
+		await fault.finished;
+
+		expect(result).toMatchObject({ disposition: 'created', job: { status: 'queued' } });
+		const state = await persistedState(identity.userId);
+		expect(state.jobs).toHaveLength(2);
+		expect(state.inputs).toHaveLength(2);
+		expect(state.account).toEqual({
+			reserved_bytes: String(RESERVATION_BYTES),
+			result_bytes: '0',
+			temporary_bytes: String(png.byteLength * 2)
+		});
+		expect(await storedFiles(storageRoot)).toHaveLength(2);
+	});
+
+	it('retains the copied input when the lost-COMMIT transaction actually rolls back', async () => {
+		const identity = await createUser();
+		const source = await submit(createService().service, identity, { references: [png] });
+		await makeRetryable(source.job.id, identity.userId, new Date(Date.now() + 60_000));
+		const fault = submissionCommitFaultPool('rollback');
+		const uncertainRepository = new SubmissionRepository(fault.database);
+
+		try {
+			await expect(
+				retry(
+					createService(undefined, storage, uncertainRepository).service,
+					identity,
+					source.job.id
+				)
+			).rejects.toMatchObject({ code: 'SUBMISSION_OUTCOME_UNKNOWN', status: 503 });
+		} finally {
+			await fault.finished;
+		}
+
+		const state = await persistedState(identity.userId);
+		expect(state.jobs).toHaveLength(1);
+		expect(state.inputs).toHaveLength(1);
+		expect(state.account).toEqual({
+			reserved_bytes: '0',
+			result_bytes: '0',
+			temporary_bytes: String(png.byteLength)
+		});
+		// The unreferenced copy is intentionally retained for the orphan sweeper.
+		expect(await storedFiles(storageRoot)).toHaveLength(2);
+	});
+
+	it('retains a durably committed retry when commit resolution is unavailable', async () => {
+		const identity = await createUser();
+		const source = await submit(createService().service, identity, { references: [png] });
+		await makeRetryable(source.job.id, identity.userId, new Date(Date.now() + 60_000));
+		const fault = submissionCommitFaultPool('resolution-unavailable');
+		const uncertainRepository = new SubmissionRepository(fault.database);
+		const retryKey = randomUUID();
+
+		await expect(
+			retry(
+				createService(undefined, storage, uncertainRepository).service,
+				identity,
+				source.job.id,
+				retryKey
+			)
+		).rejects.toMatchObject({ code: 'SUBMISSION_OUTCOME_UNKNOWN', status: 503 });
+		await fault.finished;
+
+		const committed = await persistedState(identity.userId);
+		expect(committed.jobs).toHaveLength(2);
+		expect(committed.inputs).toHaveLength(2);
+		expect(committed.account?.reserved_bytes).toBe(String(RESERVATION_BYTES));
+		expect(await storedFiles(storageRoot)).toHaveLength(2);
+		await expect(retry(createService().service, identity, source.job.id, retryKey)).resolves.toMatchObject({
+			disposition: 'replayed'
+		});
+		expect(await storedFiles(storageRoot)).toHaveLength(2);
+	});
+
+	it('rejects foreign and already-cleaning retry sources without file or quota side effects', async () => {
+		const owner = await createUser();
+		const other = await createUser();
+		const fixture = createService();
+		const source = await submit(fixture.service, owner, { references: [png] });
+		await pool.query(
+			`UPDATE image_jobs SET status = 'failed', reservation_bytes = 0, finished_at = now()
+			 WHERE id = $1`,
+			[source.job.id]
+		);
+		await pool.query(
+			"UPDATE job_input_files SET expires_at = now() + interval '24 hours' WHERE job_id = $1",
+			[source.job.id]
+		);
+		await pool.query('UPDATE storage_accounts SET reserved_bytes = 0 WHERE user_id = $1', [owner.userId]);
+		const filesBefore = await storedFiles(storageRoot);
+
+		await expect(retry(fixture.service, other, source.job.id)).rejects.toMatchObject({
+			code: 'RESOURCE_NOT_FOUND',
+			status: 404
+		});
+		await pool.query(
+			`UPDATE job_input_files
+			 SET delete_state = 'pending', next_cleanup_at = now()
+			 WHERE job_id = $1`,
+			[source.job.id]
+		);
+		await expect(retry(fixture.service, owner, source.job.id)).rejects.toMatchObject({
+			code: 'RETRY_INPUTS_UNAVAILABLE',
+			status: 409
+		});
+
+		expect(await storedFiles(storageRoot)).toEqual(filesBefore);
+		const ownerState = await persistedState(owner.userId);
+		expect(ownerState.jobs).toHaveLength(1);
+		expect(ownerState.account?.reserved_bytes).toBe('0');
+		const otherState = await persistedState(other.userId);
+		expect(otherState.jobs).toEqual([]);
 	});
 
 	it('rejects a changed prompt for the same key without an orphan final file', async () => {

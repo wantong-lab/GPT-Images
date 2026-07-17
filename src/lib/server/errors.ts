@@ -90,6 +90,8 @@ const PUBLIC_ERRORS = {
 		message: '存储空间不足，请删除历史图片后重试。',
 		status: 409
 	},
+	RESOURCE_NOT_FOUND: { message: '请求的资源不存在。', status: 404 },
+	RETRY_INPUTS_UNAVAILABLE: { message: '原任务输入已过期或不可用。', status: 409 },
 	SERVICE_PAUSED: { message: '生成服务已暂停。', status: 503 },
 	SESSION_EXPIRED: { message: '会话已过期，请重新登录。', status: 401 },
 	SUBMISSION_OUTCOME_UNKNOWN: {

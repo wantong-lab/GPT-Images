@@ -5,6 +5,8 @@ import { requireCsrf } from '$lib/server/auth/csrf';
 import { requireAuthenticated } from '$lib/server/auth/roles';
 import { getConfig } from '$lib/server/config';
 import { AppError, errorResponse } from '$lib/server/errors';
+import { IMAGE_JOB_STATUSES, type ImageJobStatus } from '$lib/server/jobs/history-repository';
+import { getImageHistoryRuntime } from '$lib/server/jobs/history-runtime';
 import { getJobSubmissionRuntime } from '$lib/server/jobs/runtime';
 
 const IDEMPOTENCY_KEY =
@@ -17,6 +19,53 @@ function requireIdempotencyKey(request: Request): string {
 	}
 	return value;
 }
+
+function historyQuery(url: URL): {
+	cursor?: string;
+	limit?: number;
+	status?: ImageJobStatus;
+} {
+	const allowed = new Set(['cursor', 'limit', 'status']);
+	for (const key of url.searchParams.keys()) {
+		if (!allowed.has(key) || url.searchParams.getAll(key).length !== 1) {
+			throw new AppError('INVALID_REQUEST', '请求参数无效。', 400);
+		}
+	}
+	const cursor = url.searchParams.get('cursor') ?? undefined;
+	const limitValue = url.searchParams.get('limit');
+	let limit: number | undefined;
+	if (limitValue !== null) {
+		if (!/^(?:[1-9]|[1-9]\d|100)$/.test(limitValue)) {
+			throw new AppError('INVALID_REQUEST', '请求参数无效。', 400);
+		}
+		limit = Number(limitValue);
+	}
+	const statusValue = url.searchParams.get('status');
+	if (statusValue !== null && !IMAGE_JOB_STATUSES.includes(statusValue as ImageJobStatus)) {
+		throw new AppError('INVALID_REQUEST', '请求参数无效。', 400);
+	}
+	return {
+		...(cursor === undefined ? {} : { cursor }),
+		...(limit === undefined ? {} : { limit }),
+		...(statusValue === null ? {} : { status: statusValue as ImageJobStatus })
+	};
+}
+
+export const GET: RequestHandler = async ({ locals, url }) => {
+	try {
+		const auth = requireAuthenticated(locals.auth);
+		const page = await getImageHistoryRuntime().service.list({
+			...historyQuery(url),
+			userId: auth.user.id
+		});
+		return json(
+			{ jobs: page.jobs, next_cursor: page.nextCursor },
+			{ headers: { 'Cache-Control': 'no-store' } }
+		);
+	} catch (error) {
+		return errorResponse(error, locals.requestId);
+	}
+};
 
 export const POST: RequestHandler = async ({ locals, request, url }) => {
 	try {

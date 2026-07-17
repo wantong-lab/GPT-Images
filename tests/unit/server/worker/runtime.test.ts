@@ -32,6 +32,16 @@ function runtimeFixture() {
 				calls.push('billing.stop');
 			})
 		},
+		cleanup: {
+			runOnce: vi.fn(async () => {
+				calls.push('cleanup.recover');
+				return {} as never;
+			}),
+			start: vi.fn(() => calls.push('cleanup.start')),
+			stop: vi.fn(async () => {
+				calls.push('cleanup.stop');
+			})
+		},
 		closeDatabase: vi.fn(async () => {
 			calls.push('database.close');
 		}),
@@ -86,7 +96,8 @@ describe('ImageWorkerRuntime', () => {
 			'coordinator.recover',
 			'worker.start',
 			'coordinator.start',
-			'billing.start'
+			'billing.start',
+			'cleanup.start'
 		]);
 		await current.runtime.stop();
 	});
@@ -101,6 +112,7 @@ describe('ImageWorkerRuntime', () => {
 		await expect(current.runtime.start()).rejects.toThrow('failed to start');
 
 		expect(current.components.coordinator.runOnce).not.toHaveBeenCalled();
+		expect(current.components.cleanup.runOnce).not.toHaveBeenCalled();
 		expect(current.components.worker.start).not.toHaveBeenCalled();
 	});
 
@@ -227,6 +239,7 @@ describe('ImageWorkerRuntime', () => {
 			'execution.abort',
 			'coordinator.stop',
 			'billing.stop',
+			'cleanup.stop',
 			'queue.close',
 			'worker-redis.close',
 			'queue-redis.close',
