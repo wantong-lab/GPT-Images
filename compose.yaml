@@ -1,0 +1,128 @@
+name: gpt-images
+
+services:
+  image-postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${IMAGE_POSTGRES_DB:-image_platform}
+      POSTGRES_USER: ${IMAGE_POSTGRES_USER:-image_app}
+      POSTGRES_PASSWORD: ${IMAGE_POSTGRES_PASSWORD:?set IMAGE_POSTGRES_PASSWORD}
+    volumes:
+      - image-postgres-data:/var/lib/postgresql/data
+    networks: [image-private]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+    # The named volume is initialized by Postgres as root and is not exposed
+    # to the application containers.
+
+  image-redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - image-redis-data:/data
+    networks: [image-private]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  image-migrate:
+    build:
+      context: .
+      target: migrate
+    environment:
+      DATABASE_URL: postgres://${IMAGE_POSTGRES_USER:-image_app}:${IMAGE_POSTGRES_PASSWORD:?set IMAGE_POSTGRES_PASSWORD}@image-postgres:5432/${IMAGE_POSTGRES_DB:-image_platform}
+    depends_on:
+      image-postgres:
+        condition: service_healthy
+    networks: [image-private]
+
+  image-storage-init:
+    image: node:22.12-bookworm-slim
+    user: "0:0"
+    command: ["sh", "-c", "mkdir -p /data/images && chown node:node /data/images && chmod 700 /data/images"]
+    volumes:
+      - image-files:/data/images
+    networks: [image-private]
+
+  image-web:
+    build:
+      context: .
+      target: web
+    environment:
+      NODE_ENV: production
+      APP_ORIGIN: ${IMAGE_PUBLIC_ORIGIN:?set IMAGE_PUBLIC_ORIGIN}
+      DATABASE_URL: postgres://${IMAGE_POSTGRES_USER:-image_app}:${IMAGE_POSTGRES_PASSWORD:?set IMAGE_POSTGRES_PASSWORD}@image-postgres:5432/${IMAGE_POSTGRES_DB:-image_platform}
+      REDIS_URL: redis://image-redis:6379/0
+      IMAGE_STORAGE_ROOT: /data/images
+      NEW_API_BOOTSTRAP_INTERNAL_URL: ${NEW_API_BOOTSTRAP_INTERNAL_URL:?set bootstrap URL}
+      IMAGE_SSO_HMAC_FILE: /run/secrets/image_sso_hmac
+    volumes:
+      - image-files:/data/images
+    # Standalone Compose mounts file secrets as root:0600. Keep the service
+    # root-owned until deployment switches to uid/gid-aware Docker secrets;
+    # otherwise the application cannot read its HMAC file.
+    user: "0:0"
+    secrets: [image_sso_hmac]
+    depends_on:
+      image-migrate:
+        condition: service_completed_successfully
+      image-storage-init:
+        condition: service_completed_successfully
+      image-redis:
+        condition: service_healthy
+    networks: [image-private, new-api-private]
+    ports:
+      - "${IMAGE_BIND_ADDRESS:-127.0.0.1}:${IMAGE_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  image-worker:
+    build:
+      context: .
+      target: worker
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://${IMAGE_POSTGRES_USER:-image_app}:${IMAGE_POSTGRES_PASSWORD:?set IMAGE_POSTGRES_PASSWORD}@image-postgres:5432/${IMAGE_POSTGRES_DB:-image_platform}
+      REDIS_URL: redis://image-redis:6379/0
+      IMAGE_STORAGE_ROOT: /data/images
+      IMAGE_WORKER_HMAC_FILE: /run/secrets/image_worker_hmac
+    volumes:
+      - image-files:/data/images
+    # See image-web: standalone Compose secret bind mounts are root:0600.
+    user: "0:0"
+    secrets: [image_worker_hmac]
+    depends_on:
+      image-migrate:
+        condition: service_completed_successfully
+      image-storage-init:
+        condition: service_completed_successfully
+      image-redis:
+        condition: service_healthy
+    networks: [image-private, new-api-private]
+    restart: unless-stopped
+
+networks:
+  image-private:
+    internal: true
+  new-api-private:
+    external: true
+
+volumes:
+  image-postgres-data:
+  image-redis-data:
+  image-files:
+
+secrets:
+  image_sso_hmac:
+    file: ${IMAGE_SSO_HMAC_FILE:?set IMAGE_SSO_HMAC_FILE}
+  image_worker_hmac:
+    file: ${IMAGE_WORKER_HMAC_FILE:?set IMAGE_WORKER_HMAC_FILE}

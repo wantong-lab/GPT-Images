@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-import { logger } from '../src/lib/server/logger';
+import { logger, serializeError } from '../src/lib/server/logger';
 import {
 	createImageWorkerRuntime,
 	installWorkerSignalHandlers
@@ -20,10 +20,14 @@ export async function runImageWorkerProcess(): Promise<void> {
 	let runtime;
 	try {
 		runtime = createImageWorkerRuntime();
-	} catch {
+	} catch (error) {
 		process.exitCode = 1;
 		logger.error(
-			{ component: 'image-worker', event: 'worker.configuration_failed' },
+			{
+				component: 'image-worker',
+				error: serializeError(error),
+				event: 'worker.configuration_failed'
+			},
 			'Image Worker configuration failed'
 		);
 		return;
@@ -52,7 +56,7 @@ export async function runImageWorkerProcess(): Promise<void> {
 		} catch {
 			// Runtime shutdown emits only static step metadata and preserves exitCode 1.
 		}
-	} catch {
+	} catch (error) {
 		if (signals.stopping) {
 			try {
 				await signals.done;
@@ -64,7 +68,7 @@ export async function runImageWorkerProcess(): Promise<void> {
 
 		process.exitCode = 1;
 		logger.error(
-			{ component: 'image-worker', event: 'worker.process_failed' },
+			{ component: 'image-worker', error: serializeError(error), event: 'worker.process_failed' },
 			'Image Worker process failed'
 		);
 		try {

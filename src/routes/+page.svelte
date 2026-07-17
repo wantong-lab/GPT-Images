@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { LockKeyhole } from '@lucide/svelte';
 	import GenerationWorkspace from '$lib/components/GenerationWorkspace.svelte';
+	import HistoryPanel from '$lib/components/HistoryPanel.svelte';
 	import ServiceStatus from '$lib/components/ServiceStatus.svelte';
 </script>
 
@@ -16,10 +17,13 @@
 </section>
 
 <div class="workspace-layout">
-	<GenerationWorkspace />
+	<div class="workspace-main-column">
+		<GenerationWorkspace />
+		<HistoryPanel />
+	</div>
 
 	<aside class="side-rail" aria-label="账户与服务信息">
-		<section class="status-panel" aria-labelledby="session-status-title">
+	<section class="status-panel" aria-labelledby="session-status-title">
 			<div class="panel-heading">
 				<div class="heading-icon">
 					<LockKeyhole aria-hidden="true" size={17} strokeWidth={1.8} />
@@ -29,11 +33,8 @@
 					<p>单点登录</p>
 				</div>
 			</div>
-			<div class="status-row">
-				<span class="status-dot status-idle"></span>
-				<span>未连接</span>
-			</div>
-			<p class="panel-copy">账户接入后将显示身份与存储配额。</p>
+			<div class="status-row"><span class="status-dot status-idle"></span><span>会话状态见顶部账户入口</span></div>
+			<p class="panel-copy">提交任务前请确认已从 New API 完成单点登录。</p>
 		</section>
 
 		<ServiceStatus />

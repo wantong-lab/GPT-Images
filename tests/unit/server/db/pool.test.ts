@@ -10,6 +10,11 @@ describe('database pool', () => {
 		pool = undefined;
 	});
 
+	it('attaches an error listener to every pool', () => {
+		pool = createDbPool('postgresql://localhost/image_platform');
+		expect(pool.listenerCount('error')).toBeGreaterThan(0);
+	});
+
 	it('requires an explicit connection string when configuration has none', () => {
 		expect(() => createDbPool({} as never)).toThrow('DATABASE_URL is required');
 	});

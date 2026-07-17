@@ -1,6 +1,7 @@
 import { Pool, type PoolConfig } from 'pg';
 
 import type { AppConfig } from '../config';
+import { createLogger, serializeError } from '../logger';
 
 export type DatabasePoolOptions = Omit<PoolConfig, 'connectionString'>;
 
@@ -11,6 +12,8 @@ const DEFAULT_POOL_OPTIONS: DatabasePoolOptions = {
 	query_timeout: 5_000,
 	statement_timeout: 5_000
 };
+
+const logger = createLogger();
 
 let defaultPool: Pool | undefined;
 let defaultPoolConnectionString: string | undefined;
@@ -27,12 +30,23 @@ export function createDbPool(
 	const connectionString = configuredConnectionString(source);
 	if (!connectionString) throw new Error('DATABASE_URL is required to create the database pool');
 
-	return new Pool({
+	const pool = new Pool({
 		...DEFAULT_POOL_OPTIONS,
 		...options,
 		connectionString,
 		application_name: options.application_name ?? 'image-platform'
 	});
+	pool.on('error', (error) => {
+		logger.warn(
+			{
+				component: 'image-postgres',
+				error: serializeError(error),
+				event: 'postgres.pool_error'
+			},
+			'PostgreSQL pool reported an idle client error'
+		);
+	});
+	return pool;
 }
 
 export function getDbPool(source: string | AppConfig): Pool {

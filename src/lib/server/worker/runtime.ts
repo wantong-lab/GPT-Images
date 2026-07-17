@@ -5,7 +5,7 @@ import { CleanupRepository } from '../jobs/cleanup-repository';
 import { ImageCleanupCoordinator } from '../jobs/cleanup-service';
 import { ExecutionRepository } from '../jobs/execution-repository';
 import { ImageExecutionService } from '../jobs/execution-service';
-import { createLogger, logger as defaultLogger } from '../logger';
+import { createLogger, logger as defaultLogger, serializeError } from '../logger';
 import { NewApiHmacClient } from '../new-api/hmac-client';
 import { NewApiImageClient } from '../new-api/image-client';
 import { NewApiWorkerClient } from '../new-api/worker-client';
@@ -225,7 +225,15 @@ export class ImageWorkerRuntime {
 			this.#components.coordinator.start();
 			this.#components.billing.start();
 			this.#components.cleanup.start();
-		} catch {
+		} catch (error) {
+			this.#components.logger.warn(
+				{
+					component: 'image-worker',
+					error: serializeError(error),
+					event: 'worker.start_failed'
+				},
+				'Image Worker startup failed'
+			);
 			try {
 				await this.stop(true);
 			} catch {
