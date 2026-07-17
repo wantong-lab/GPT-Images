@@ -10,6 +10,7 @@ import {
 	HmacClientError,
 	HmacHttpError,
 	NewApiHmacClient,
+	SensitiveResponseChunks,
 	sha256Hex,
 	type PinnedRequest
 } from '$lib/server/new-api/hmac-client';
@@ -31,6 +32,37 @@ afterEach(async () => {
 });
 
 describe('New API HMAC client', () => {
+	it('clears every sensitive response chunk on success, overflow and concatenation failure', () => {
+		const first = Buffer.from('sk-first-raw-chunk');
+		const second = Buffer.from('-second');
+		const success = new SensitiveResponseChunks();
+		expect(success.append(first, 128)).toBe(true);
+		expect(success.append(second, 128)).toBe(true);
+		const combined = success.concatenate();
+		expect(combined.toString('utf8')).toBe('sk-first-raw-chunk-second');
+		expect(first.every((byte) => byte === 0)).toBe(true);
+		expect(second.every((byte) => byte === 0)).toBe(true);
+		combined.fill(0);
+
+		const retained = Buffer.from('retained');
+		const overflowing = Buffer.from('overflowing');
+		const overflow = new SensitiveResponseChunks();
+		expect(overflow.append(retained, retained.byteLength)).toBe(true);
+		expect(overflow.append(overflowing, retained.byteLength)).toBe(false);
+		expect(retained.every((byte) => byte === 0)).toBe(true);
+		expect(overflowing.every((byte) => byte === 0)).toBe(true);
+
+		const failingChunk = Buffer.from('sk-concat-failure');
+		const failing = new SensitiveResponseChunks();
+		expect(failing.append(failingChunk, 128)).toBe(true);
+		const concat = vi.spyOn(Buffer, 'concat').mockImplementationOnce(() => {
+			throw new Error('synthetic concat failure');
+		});
+		expect(() => failing.concatenate()).toThrow('synthetic concat failure');
+		expect(failingChunk.every((byte) => byte === 0)).toBe(true);
+		concat.mockRestore();
+	});
+
 	it('matches the shared TypeScript/Go canonical HMAC vector', async () => {
 		const fixture = JSON.parse(
 			await readFile(
@@ -246,6 +278,72 @@ describe('New API HMAC client', () => {
 		await expect(stalled.postJson('/api/image-internal/v1/users/verify', {})).rejects.toBeInstanceOf(
 			HmacClientError
 		);
+	});
+
+	it('uses one deadline for DNS, secret loading, and transport', async () => {
+		const transport = vi.fn();
+		const stalledDns = new NewApiHmacClient({
+			baseUrl: 'http://new-api:3000',
+			resolver: () => new Promise(() => undefined),
+			secretFile: '/unused-secret',
+			service: 'web',
+			timeoutMs: 5,
+			transport
+		});
+		await expect(
+			stalledDns.postJson('/api/image-internal/v1/users/verify', {})
+		).rejects.toBeInstanceOf(HmacClientError);
+		expect(transport).not.toHaveBeenCalled();
+
+		let resolveSecret!: (secret: Buffer) => void;
+		let markSecretStarted!: () => void;
+		const secretStarted = new Promise<void>((resolve) => (markSecretStarted = resolve));
+		const lateSecret = Buffer.from('s'.repeat(32));
+		const stalledSecret = new NewApiHmacClient({
+			baseUrl: 'http://new-api:3000',
+			resolver,
+			secretFile: '/late-secret',
+			secretReader: () => {
+				markSecretStarted();
+				return new Promise((resolve) => (resolveSecret = resolve));
+			},
+			service: 'web',
+			timeoutMs: 50,
+			transport
+		});
+		const pendingSecret = stalledSecret.postJson('/api/image-internal/v1/users/verify', {});
+		await secretStarted;
+		await expect(pendingSecret).rejects.toBeInstanceOf(HmacClientError);
+		resolveSecret(lateSecret);
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(lateSecret.equals(Buffer.alloc(lateSecret.byteLength))).toBe(true);
+		expect(transport).not.toHaveBeenCalled();
+	});
+
+	it('erases a sensitive response that arrives after the total deadline', async () => {
+		const secret = await secretFixture();
+		let resolveTransport!: (response: { body: Buffer; status: number }) => void;
+		let markTransportStarted!: () => void;
+		const transportStarted = new Promise<void>((resolve) => (markTransportStarted = resolve));
+		const lateBody = Buffer.from('{"key":"sk-late-sensitive-key-1234567890"}');
+		const client = new NewApiHmacClient({
+			baseUrl: 'http://new-api:3000',
+			resolver,
+			secretFile: secret.path,
+			service: 'worker',
+			timeoutMs: 50,
+			transport: () => {
+				markTransportStarted();
+				return new Promise((resolve) => (resolveTransport = resolve));
+			}
+		});
+
+		const pending = client.postJson('/api/image-internal/v1/tokens/key', {});
+		await transportStarted;
+		await expect(pending).rejects.toBeInstanceOf(HmacClientError);
+		resolveTransport({ body: lateBody, status: 200 });
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(lateBody.equals(Buffer.alloc(lateBody.byteLength))).toBe(true);
 	});
 
 	it.each([

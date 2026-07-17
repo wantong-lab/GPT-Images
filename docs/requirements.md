@@ -131,6 +131,7 @@ queued | processing | succeeded | failed | uncertain | cancelled
 - 全站 Worker 并发为 4。
 - 全站并发限制必须跨 Worker 副本生效，不能按单进程分别计算。
 - 每任务最多生成 10 张图片。
+- 单个生成结果最大 100 MiB；整个编码 JSON 响应的聚合 envelope 最大 160 MiB。多图任务仍受该聚合上限约束。
 - 管理员可以调整这些限制。
 - `n` 超过管理员当前输出上限时返回 422 参数错误，不得返回 503 服务不可用。
 
@@ -143,9 +144,10 @@ queued | processing | succeeded | failed | uncertain | cancelled
 
 重试规则：
 
-- 建立连接前失败可以安全重试。
+- DNS、配置或本地连接失败不能仅凭本地推断自动重试；未获得可信机器 marker 时按明确失败或不确定结果收敛。
 - `429`、`502`、`503` 只有在 New API 返回经过契约保护的“请求未转发”机器标记时才可自动重试，最多 2 次；没有该标记时进入 `uncertain`。
 - 请求已经发出后发生断线或超时，不自动重试，状态进入 `uncertain`。
+- 每个任务最多 3 个领域 attempt；每次 attempt 使用新的 `attempt_id` 和 `img_<UUID v4/v7>` request ID，并由 New API 精确回显。
 - 单次内部请求最长等待 30 分钟。
 - Worker 重启后恢复 `queued`；遗留的 `processing` 转为 `uncertain`。
 - 用户手动重试会创建新任务，并提示可能再次计费。

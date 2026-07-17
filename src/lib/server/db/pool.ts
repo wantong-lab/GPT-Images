@@ -1,6 +1,6 @@
 import { Pool, type PoolConfig } from 'pg';
 
-import { getConfig, type AppConfig } from '../config';
+import type { AppConfig } from '../config';
 
 export type DatabasePoolOptions = Omit<PoolConfig, 'connectionString'>;
 
@@ -21,7 +21,7 @@ function configuredConnectionString(source: string | AppConfig): string | undefi
 
 /** Create a pool without ever printing or retaining a database URL in application logs. */
 export function createDbPool(
-	source: string | AppConfig = getConfig(),
+	source: string | AppConfig,
 	options: DatabasePoolOptions = {}
 ): Pool {
 	const connectionString = configuredConnectionString(source);
@@ -35,7 +35,7 @@ export function createDbPool(
 	});
 }
 
-export function getDbPool(source: string | AppConfig = getConfig()): Pool {
+export function getDbPool(source: string | AppConfig): Pool {
 	const connectionString = configuredConnectionString(source);
 	if (!connectionString) throw new Error('DATABASE_URL is required to create the database pool');
 	if (defaultPool && connectionString !== defaultPoolConnectionString) {

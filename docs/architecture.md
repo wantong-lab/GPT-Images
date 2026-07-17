@@ -158,19 +158,22 @@ sequenceDiagram
     participant N as New API
     participant F as image-files
 
-    Q->>P: 原子领取 queued 任务
-    Q->>N: 再次验证用户和 token_id
-    N-->>Q: 短暂返回真实 Key
-    Q->>N: POST /v1/images/generations 或 /v1/images/edits
-    N-->>Q: 图片结果与 request_id
+    Q->>P: 原子领取 queued，创建 attempt_id + request_id
+    Q->>N: 携五元组再次验证用户和 token_id
+    N->>N: Redis 登记一次性 relay binding
+    N-->>Q: 短暂返回真实 Key并回显 request_id
+    Q->>P: 提交本地 dispatch fence
+    Q->>N: 携三条 X-Image-* 头请求 generations/edits
+    N->>N: 原子消费 binding，固定并回显 request_id
+    N-->>Q: 图片结果与 X-Oneapi-Request-Id
+    N->>N: 同步计费/退款结束后写 completion marker
     Q->>F: 原子写入生成文件
-    Q->>P: 保存图片元数据并用实际字节结算配额
-    Q->>N: 按 request_id 查询实际扣费日志
-    Q->>P: 保存扣费元数据，不保存 Key
-    Q->>P: 标记 succeeded
+    Q->>P: 原子保存图片、结算配额、标记 succeeded 并创建 pending 计费记录
+    Q->>N: 后台按 request_id 查询已完成请求的实际扣费日志
+    Q->>P: 异步更新扣费元数据，不保存 Key
 ```
 
-Worker 读取 Key 后不能记录请求头、完整 SDK 配置或未经清洗的异常对象。图片响应既可能包含 base64，也可能包含临时 URL；临时 URL 只能由 Worker 下载，并执行大小、内容类型和重定向限制。
+Worker 读取 Key 后不能记录请求头、完整 SDK 配置或未经清洗的异常对象。真实 Key 只存在于当前 Key 消费回调和对应 `Authorization` 头生命周期。图片响应既可能包含 base64，也可能包含临时 URL；临时 URL 只能由 Worker 下载，并执行固定 IP、大小、内容类型和禁重定向限制。单个结果/对象最大 100 MiB，编码 JSON envelope 聚合最大 160 MiB；多图仍受聚合上限约束。
 
 每次上游尝试单独写入 `job_attempts`。一个任务可以有多个 `request_id` 和多笔 consume/refund 日志，不能只在任务行保存最后一次调用。
 
@@ -198,7 +201,7 @@ stateDiagram-v2
 
 | 失败位置 | 自动重试 | 目标状态 |
 | --- | --- | --- |
-| 请求尚未建立连接 | 可以 | `queued` 或继续当前 attempt |
+| DNS、配置或本地明确未连接错误，无可信 marker | 禁止 | 清除 fence，attempt=`not_forwarded`、job=`failed`，不建计费查询 |
 | New API 明确标记未转发的 429/502/503 | 最多 2 次，带退避 | 仍失败则 `failed` |
 | 无“未转发”标记的 429/502/503 | 禁止 | `uncertain` |
 | 请求已发送后断线 | 禁止 | `uncertain` |
@@ -207,9 +210,9 @@ stateDiagram-v2
 | 上游内容安全拒绝 | 禁止 | `failed` |
 | 文件落盘失败 | 不重新调用上游 | 保留可恢复信息并进入 `failed` 或人工处理 |
 
-每次上游调用都记录 attempt、时间和 `request_id`。错误信息必须经过分类和清洗，不能保存完整上游响应。
+每个任务最多 3 个 attempt。每次上游调用都预先生成独立的 canonical UUID v4/v7 attempt ID 和 `img_<UUID v4/v7>` request ID，并记录时间。错误信息必须经过分类和清洗，不能保存完整上游响应。
 
-New API 的“未转发”标记只能由请求进入上游 relay 前的受控错误路径写入。Worker 不能根据普通网络错误、状态码或错误文本自行推断。
+New API 的 `X-Image-Relay-State: not_forwarded` 只能由一次性 relay binding 已验证、但请求尚未越过 `adaptor.DoRequest` 边界的受控错误路径写入；越过边界后永久移除。Worker 只有在该精确 marker 与 429/502/503 同时出现时才自动重试，不能根据普通网络错误、单独状态码或错误文本自行推断。
 
 ## 把 PostgreSQL 作为队列恢复来源
 

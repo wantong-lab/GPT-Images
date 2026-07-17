@@ -3,7 +3,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
 	assertDistinctNewApiOrigins,
 	isAllowedInternalAddress,
+	isAllowedPublicAddress,
 	resolvePinnedInternalTarget,
+	resolvePinnedPublicUrl,
 	UrlSecurityError,
 	validateApplicationOrigin,
 	validateInternalBaseUrl,
@@ -110,5 +112,43 @@ describe('New API URL security', () => {
 		expect(() => assertDistinctNewApiOrigins('https://new-api', 'https://new-api:443')).toThrow(
 			UrlSecurityError
 		);
+	});
+
+	it('pins signed HTTPS image URLs only when every DNS answer is public', async () => {
+		const resolver = vi.fn().mockResolvedValue([
+			{ address: '93.184.216.34', family: 4 },
+			{ address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 }
+		]);
+		await expect(
+			resolvePinnedPublicUrl('https://cdn.example/image.png?sig=abc', resolver)
+		).resolves.toMatchObject({
+			path: '/image.png?sig=abc',
+			target: {
+				address: '93.184.216.34',
+				origin: 'https://cdn.example',
+				requestHost: 'cdn.example'
+			}
+		});
+		expect(isAllowedPublicAddress('93.184.216.34')).toBe(true);
+	});
+
+	it.each([
+		'http://cdn.example/image.png',
+		'https://user:password@cdn.example/image.png',
+		'https://cdn.example/image.png#fragment',
+		'https://127.0.0.1/image.png',
+		'https://169.254.169.254/latest/meta-data',
+		'https://[::ffff:10.0.0.1]/image.png'
+	])('rejects dangerous temporary image URL %s', async (value) => {
+		await expect(resolvePinnedPublicUrl(value)).rejects.toThrow(UrlSecurityError);
+	});
+
+	it('rejects mixed public/private DNS answers for temporary images', async () => {
+		await expect(
+			resolvePinnedPublicUrl('https://cdn.example/image.png', async () => [
+				{ address: '93.184.216.34', family: 4 },
+				{ address: '10.0.0.8', family: 4 }
+			])
+		).rejects.toThrow(UrlSecurityError);
 	});
 });

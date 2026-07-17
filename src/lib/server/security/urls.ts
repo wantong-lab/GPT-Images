@@ -26,6 +26,11 @@ export interface PinnedTarget {
 	serverName: string;
 }
 
+export interface PinnedPublicUrl {
+	path: string;
+	target: PinnedTarget;
+}
+
 function parseRootUrl(value: string, protocols: ReadonlySet<string>): URL {
 	let parsed: URL;
 	try {
@@ -56,6 +61,16 @@ export function isAllowedInternalAddress(value: string): boolean {
 
 	if (address.kind() === 'ipv4') return address.range() === 'private';
 	return address.range() === 'uniqueLocal';
+}
+
+export function isAllowedPublicAddress(value: string): boolean {
+	try {
+		// process() converts IPv4-mapped IPv6 before range classification, so a
+		// mapped loopback/private address cannot pass as public IPv6.
+		return ipaddr.process(value).range() === 'unicast';
+	} catch {
+		return false;
+	}
 }
 
 export function validatePublicOrigin(value: string): string {
@@ -118,5 +133,61 @@ export async function resolvePinnedInternalTarget(
 		protocol: parsed.protocol as 'http:' | 'https:',
 		requestHost: parsed.host,
 		serverName: hostname
+	};
+}
+
+/** Resolve an untrusted HTTPS result URL and pin one fully-public DNS answer. */
+export async function resolvePinnedPublicUrl(
+	value: string,
+	resolver: DnsResolver = defaultResolver
+): Promise<PinnedPublicUrl> {
+	let parsed: URL;
+	try {
+		parsed = new URL(value);
+	} catch {
+		throw new UrlSecurityError('Temporary image URL is invalid');
+	}
+	if (
+		parsed.protocol !== 'https:' ||
+		!parsed.hostname ||
+		parsed.username ||
+		parsed.password ||
+		parsed.hash ||
+		parsed.port === '0'
+	) {
+		throw new UrlSecurityError('Temporary image URL is not allowed');
+	}
+
+	const hostname = hostnameWithoutBrackets(parsed.hostname);
+	const literalFamily = isIP(hostname);
+	let resolved: readonly DnsRecord[];
+	try {
+		resolved = literalFamily
+			? [{ address: hostname, family: literalFamily as 4 | 6 }]
+			: await resolver(hostname);
+	} catch {
+		throw new UrlSecurityError('Temporary image hostname could not be resolved');
+	}
+	if (resolved.length === 0) throw new UrlSecurityError('Temporary image hostname did not resolve');
+	for (const result of resolved) {
+		if ((result.family !== 4 && result.family !== 6) || !isAllowedPublicAddress(result.address)) {
+			throw new UrlSecurityError('Temporary image hostname resolved outside the public network');
+		}
+	}
+
+	const selected = resolved[0];
+	if (!selected) throw new UrlSecurityError('Temporary image hostname did not resolve');
+	const selectedAddress = ipaddr.process(selected.address);
+	return {
+		path: `${parsed.pathname}${parsed.search}`,
+		target: {
+			address: selectedAddress.toNormalizedString(),
+			family: selectedAddress.kind() === 'ipv4' ? 4 : 6,
+			origin: parsed.origin,
+			port: parsed.port ? Number(parsed.port) : undefined,
+			protocol: 'https:',
+			requestHost: parsed.host,
+			serverName: hostname
+		}
 	};
 }

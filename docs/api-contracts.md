@@ -212,24 +212,61 @@ Token 查询必须在 New API 数据层限定 `user_id`，不能接受管理员�
 
 权限：仅 `worker`。
 
-请求包含 `user_id`、`token_id` 和 `job_id`。`job_id` 必须是 canonical RFC 4122 UUID v4 或 v7。New API 再次验证用户、Token 所有权、状态和有效期，并在成功读取时写入不含 Key 的结构化安全审计。
+请求必须预先分配本次 attempt 和图片中继的关联 ID：
+
+```json
+{
+  "attempt_id": "0198b4cc-f390-7e10-8d4f-04ecf16f3d18",
+  "job_id": "0198b4cc-f390-7e10-8d4f-04ecf16f3d17",
+  "request_id": "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d19",
+  "token_id": 42,
+  "user_id": 123
+}
+```
+
+`job_id` 和 `attempt_id` 必须是 canonical RFC 4122 UUID v4 或 v7；`request_id` 必须是 `img_` 加 canonical UUID v4 或 v7。New API 再次验证用户、Token 所有权、状态、有效期和 IP 白名单，然后在自己的 Redis 中登记一次性 `(user_id, token_id, job_id, attempt_id, request_id)` 图片中继绑定，并写入不含 Key 的结构化安全审计。Redis 不可用、绑定冲突或审计失败时不返回 Key。
 
 成功响应：
 
 ```json
 {
   "token_id": 42,
+  "request_id": "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d19",
   "key": "sk-real-secret"
 }
 ```
 
-该响应必须使用 `Cache-Control: no-store`，不能被 New API access log 记录响应体。Worker 解析后只在当前任务作用域持有字符串。
+响应必须精确回显请求的 `token_id` 和 `request_id`，并使用 `Cache-Control: no-store`，不能被 New API access log 记录响应体。Worker 解析后只在当前回调和对应 `Authorization` 请求头生命周期内持有 Key 字符串；响应 Buffer 在成功、拒绝、超限、异常、总超时和晚到响应路径都必须清零。
 
 ### `POST /api/image-internal/v1/logs/lookup`
 
 权限：仅 `worker`。
 
-按 `request_id`、`user_id` 和 `token_id` 查询 New API 的 `LOG_DB`，不能假设日志位于主数据库。接口汇总该 request 下全部日志：`consume_quota` 为 consume 之和，`refund_quota` 为 refund 之和，`net_quota = max(0, consume_quota - refund_quota)`。error 日志不计费。响应返回模型、三种额度、请求时间和结算状态，不返回渠道密钥、上游请求体或管理员备注。
+按 `request_id`、`user_id` 和 `token_id` 查询 New API 的 `LOG_DB`，不能假设日志位于主数据库。受绑定图片请求只有在跨过 `adaptor.DoRequest` 后完成全部同步计费工作，且失败路径的同步退款已经结束，才在 New API 主库写入幂等 completion marker。marker 出现前，即使已有 consume 或 refund 行，本接口也只能返回全零 `not_found`，不能暴露可能继续变化的部分汇总。
+
+marker 出现后，接口汇总该 request 下全部日志：`consume_quota` 为 consume 之和，`refund_quota` 为 refund 之和，`net_quota = max(0, consume_quota - refund_quota)`。error 日志不计费。此时返回 `settled`、模型、三种额度和请求时间；完成但没有计费行时返回 `settled`、`model: null`、三项额度为 0，并以 completion 时间作为 `requested_at`。响应不返回渠道密钥、上游请求体或管理员备注。
+
+## Worker 图片请求使用一次性中继绑定
+
+Worker 只向配置并重新解析固定的 New API Docker 内网 origin 发送 `/v1/images/generations` 或 `/v1/images/edits`，不经过公网域名，不自动跟随重定向。每次领域 attempt 总数最多 3 次，并使用新的 `attempt_id` 和 `request_id`。图片请求除标准 OpenAI 字段外必须携带：
+
+```text
+X-Image-Job-Id: canonical UUID v4/v7
+X-Image-Attempt-Id: canonical UUID v4/v7
+X-Image-Request-Id: img_<canonical UUID v4/v7>
+```
+
+New API 在 Token 鉴权得到权威 `user_id` 和 `token_id` 后，原子消费 Key 接口预登记的一次性五元组绑定。绑定缺失、已使用、字段不匹配或 Redis 不可用时 fail closed；三条专用头在进入上游前删除，不能转发给渠道。受绑定的图片请求还必须关闭 New API 内部图片重试，避免 Worker 不知情的重复调用。
+
+New API 对受绑定请求把 `X-Oneapi-Request-Id` 固定为同一个 `request_id`，Worker 只接受精确回显。New API 仅在尚未越过 `adaptor.DoRequest` 分发边界的受控失败响应中保留：
+
+```text
+X-Image-Relay-State: not_forwarded
+```
+
+只有 `429`、`502` 或 `503` 与该精确 marker 同时出现时，Worker 才能自动开始下一 attempt；总 attempt 数仍不得超过 3。DNS、配置或本地明确未连接错误不能根据错误文本推断该 marker，也不自动重试；它们原子清除本地 fence、把 attempt 终结为 `not_forwarded`，且不创建计费查询。`408`、无 marker 的 `429/502/503`、已连接后断线、总超时、响应中断及缺失/错误 request ID 都进入 `uncertain`。每次打开 transport 前先在 PostgreSQL 提交本地 dispatch fence；只有确认未转发时才清除该 attempt 的 fence。
+
+单个生成结果和任意单个存储对象仍以 100 MiB 为硬上限；整个编码后的 JSON 响应 envelope 以 160 MiB 为聚合硬上限，并由 New API 与 Worker 使用同一数值。每任务最多 10 张不表示 10 张都可各自达到 100 MiB；超过聚合 envelope 的响应不得继续缓冲或自动重试。
 
 ## Svelte 登录接口管理独立会话
 

@@ -6,8 +6,10 @@
 	"scripts": {
 		"dev": "vite dev",
 		"build": "vite build",
+		"build:worker": "bun build worker/index.ts --target=node --packages=external --outdir=worker-dist",
 		"db:migrate": "bun run scripts/migrate.ts",
 		"start": "node build",
+		"worker": "node worker-dist/index.js",
 		"preview": "vite preview",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"lint": "eslint .",
@@ -42,6 +44,7 @@
 	"dependencies": {
 		"@fastify/busboy": "3.2.0",
 		"@lucide/svelte": "^1.24.0",
+		"@streamparser/json": "0.0.22",
 		"bullmq": "^5.80.4",
 		"file-type": "^22.0.1",
 		"ioredis": "^5.11.1",

@@ -1,6 +1,6 @@
 import Redis, { type RedisOptions } from 'ioredis';
 
-import { getConfig, type AppConfig } from '../config';
+import type { AppConfig } from '../config';
 import { logger, serializeError } from '../logger';
 
 export type RedisConnectionOptions = Omit<RedisOptions, 'lazyConnect' | 'maxRetriesPerRequest' | 'enableOfflineQueue'>;
@@ -39,7 +39,7 @@ function configuredRedisUrl(source: string | AppConfig): string | undefined {
 
 /** Create a producer connection with fail-fast queue semantics and no client-side key prefix. */
 export function createRedisConnection(
-	source: string | AppConfig = getConfig(),
+	source: string | AppConfig,
 	options: RedisConnectionOptions = {}
 ): Redis {
 	const redisUrl = configuredRedisUrl(source);
@@ -54,7 +54,7 @@ export function createRedisConnection(
 	return attachSafeRedisErrorHandler(connection);
 }
 
-export function getRedisConnection(source: string | AppConfig = getConfig()): Redis {
+export function getRedisConnection(source: string | AppConfig): Redis {
 	const redisUrl = configuredRedisUrl(source);
 	if (!redisUrl) throw new Error('REDIS_URL is required to create the Redis connection');
 	if (defaultConnection && redisUrl !== defaultRedisUrl) {

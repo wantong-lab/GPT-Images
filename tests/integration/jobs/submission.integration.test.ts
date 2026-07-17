@@ -532,9 +532,11 @@ describe('image job submission repository', () => {
 		await pool.query(
 			`INSERT INTO image_jobs
 			 (id, user_id, token_id, mode, status, model, requested_outputs,
-			  idempotency_key, request_fingerprint, processing_started_at, lease_expires_at)
-			 VALUES ($1, $2, 1, 'generation', 'processing', $3, 1, $4, $5, now(), now() + interval '5 minutes')`,
-			[processingJobId, userId, MODEL_ID, randomUUID(), fingerprint(30)]
+			  idempotency_key, request_fingerprint, processing_started_at, lease_expires_at,
+			  worker_lease_id)
+			 VALUES ($1, $2, 1, 'generation', 'processing', $3, 1, $4, $5, now(),
+			         now() + interval '5 minutes', $6)`,
+			[processingJobId, userId, MODEL_ID, randomUUID(), fingerprint(30), randomUUID()]
 		);
 
 		await expect(repository.submit(submissionInput(userId))).resolves.toMatchObject({

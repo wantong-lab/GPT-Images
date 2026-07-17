@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { isIP } from 'node:net';
+import { performance } from 'node:perf_hooks';
 
 import {
 	resolvePinnedInternalTarget,
@@ -43,6 +44,7 @@ export interface PinnedRequest {
 
 export interface PinnedResponse {
 	body: Buffer;
+	headers?: Readonly<Record<string, string | string[] | undefined>>;
 	status: number;
 }
 
@@ -67,6 +69,38 @@ export class HmacHttpError extends HmacClientError {
 	}
 }
 
+/** @internal Exported so the sensitive-buffer lifecycle has direct regression coverage. */
+export class SensitiveResponseChunks {
+	#chunks: Buffer[] = [];
+	#size = 0;
+
+	append(chunk: Buffer, maximumBytes: number): boolean {
+		const nextSize = this.#size + chunk.byteLength;
+		if (!Number.isSafeInteger(nextSize) || nextSize > maximumBytes) {
+			chunk.fill(0);
+			this.clear();
+			return false;
+		}
+		this.#chunks.push(chunk);
+		this.#size = nextSize;
+		return true;
+	}
+
+	clear(): void {
+		for (const chunk of this.#chunks) chunk.fill(0);
+		this.#chunks.length = 0;
+		this.#size = 0;
+	}
+
+	concatenate(): Buffer {
+		try {
+			return Buffer.concat(this.#chunks, this.#size);
+		} finally {
+			this.clear();
+		}
+	}
+}
+
 function trustedInternalErrorCode(status: number, body: Buffer): HmacHttpErrorCode | undefined {
 	if (status !== 403) return undefined;
 	try {
@@ -88,6 +122,7 @@ export interface HmacClientOptions {
 	nonce?: () => string;
 	now?: () => number;
 	resolver?: DnsResolver;
+	secretReader?: (path: string) => Promise<Buffer>;
 	secretFile: string;
 	service: ImageServiceIdentity;
 	timeoutMs?: number;
@@ -108,17 +143,45 @@ export function canonicalHmacRequest(
 	return `${method.toUpperCase()}\n${path}\n${timestamp}\n${nonce}\n${sha256Hex(body)}`;
 }
 
-async function withinDeadline<T>(operation: Promise<T>, timeoutMs: number): Promise<T> {
-	let timeout: ReturnType<typeof setTimeout> | undefined;
-	try {
-		return await Promise.race([
-			operation,
-			new Promise<T>((_, reject) => {
-				timeout = setTimeout(() => reject(new HmacClientError()), timeoutMs);
-			})
-		]);
-	} finally {
-		if (timeout) clearTimeout(timeout);
+class HmacRequestDeadline {
+	readonly #deadlineAt: number;
+	readonly #timeout: Promise<never>;
+	#closed = false;
+	#timedOut = false;
+	#timer: ReturnType<typeof setTimeout> | undefined;
+
+	constructor(timeoutMs: number) {
+		this.#deadlineAt = performance.now() + timeoutMs;
+		this.#timeout = new Promise((_, reject) => {
+			this.#timer = setTimeout(() => {
+				this.#timedOut = true;
+				reject(new HmacClientError());
+			}, timeoutMs);
+		});
+	}
+
+	get expired(): boolean {
+		return this.#closed || this.#timedOut || performance.now() >= this.#deadlineAt;
+	}
+
+	assertActive(): void {
+		if (this.expired) throw new HmacClientError();
+	}
+
+	remainingMs(): number {
+		this.assertActive();
+		return Math.max(1, Math.ceil(this.#deadlineAt - performance.now()));
+	}
+
+	wait<T>(operation: Promise<T>): Promise<T> {
+		this.assertActive();
+		return Promise.race([operation, this.#timeout]);
+	}
+
+	close(): void {
+		this.#closed = true;
+		if (this.#timer) clearTimeout(this.#timer);
+		this.#timer = undefined;
 	}
 }
 
@@ -138,6 +201,7 @@ function nodePinnedTransport(request: PinnedRequest): Promise<PinnedResponse> {
 	return new Promise((resolve, reject) => {
 		const requestFunction = request.target.protocol === 'https:' ? https.request : http.request;
 		let settled = false;
+		let responseChunks: SensitiveResponseChunks | undefined;
 		const timer: { deadline?: ReturnType<typeof setTimeout> } = {};
 		const finish = (callback: () => void) => {
 			if (settled) return;
@@ -145,6 +209,12 @@ function nodePinnedTransport(request: PinnedRequest): Promise<PinnedResponse> {
 			if (timer.deadline) clearTimeout(timer.deadline);
 			callback();
 		};
+		const fail = () =>
+			finish(() => {
+				responseChunks?.clear();
+				responseChunks = undefined;
+				reject(new HmacClientError());
+			});
 
 		const clientRequest = requestFunction(
 			{
@@ -162,40 +232,58 @@ function nodePinnedTransport(request: PinnedRequest): Promise<PinnedResponse> {
 						: undefined
 			},
 			(response) => {
-				const chunks: Buffer[] = [];
-				let size = 0;
+				if (settled) {
+					response.destroy();
+					return;
+				}
+				const chunks = new SensitiveResponseChunks();
+				responseChunks = chunks;
 				response.on('data', (chunk: Buffer) => {
-					size += chunk.byteLength;
-					if (size > request.maxResponseBytes) {
+					if (!chunks.append(chunk, request.maxResponseBytes)) {
 						response.destroy();
-						finish(() => reject(new HmacClientError()));
-						return;
+						fail();
 					}
-					chunks.push(chunk);
 				});
 				response.on('end', () => {
-					finish(() =>
-						resolve({ body: Buffer.concat(chunks, size), status: response.statusCode ?? 502 })
-					);
+					finish(() => {
+						try {
+							const body = chunks.concatenate();
+							responseChunks = undefined;
+							resolve({
+								body,
+								headers: response.headers,
+								status: response.statusCode ?? 502
+							});
+						} catch {
+							responseChunks = undefined;
+							reject(new HmacClientError());
+						}
+					});
 				});
-				response.on('error', () => finish(() => reject(new HmacClientError())));
+				response.on('error', fail);
 			}
 		);
 
 		timer.deadline = setTimeout(() => {
 			clientRequest.destroy();
-			finish(() => reject(new HmacClientError()));
+			fail();
 		}, request.timeoutMs);
-		clientRequest.on('error', () => finish(() => reject(new HmacClientError())));
+		clientRequest.on('error', fail);
 		clientRequest.end(request.body);
 	});
 }
 
 export class NewApiHmacClient {
 	readonly #options: Required<
-		Pick<HmacClientOptions, 'maxResponseBytes' | 'nonce' | 'now' | 'timeoutMs' | 'transport'>
+		Pick<
+			HmacClientOptions,
+			'maxResponseBytes' | 'nonce' | 'now' | 'secretReader' | 'timeoutMs' | 'transport'
+		>
 	> &
-		Omit<HmacClientOptions, 'maxResponseBytes' | 'nonce' | 'now' | 'timeoutMs' | 'transport'>;
+		Omit<
+			HmacClientOptions,
+			'maxResponseBytes' | 'nonce' | 'now' | 'secretReader' | 'timeoutMs' | 'transport'
+		>;
 
 	constructor(options: HmacClientOptions) {
 		const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -208,33 +296,55 @@ export class NewApiHmacClient {
 			maxResponseBytes,
 			nonce: options.nonce ?? (() => randomBytes(32).toString('base64url')),
 			now: options.now ?? (() => Date.now()),
+			secretReader: options.secretReader ?? readSecretFile,
 			timeoutMs,
 			transport: options.transport ?? nodePinnedTransport
 		};
 	}
 
-	async postJson(path: string, payload: unknown): Promise<unknown> {
+	async #postJsonBuffer(path: string, payload: unknown): Promise<Buffer> {
 		validateInternalPath(path, this.#options.service);
-		const target = await resolvePinnedInternalTarget(this.#options.baseUrl, this.#options.resolver);
-		const body = Buffer.from(JSON.stringify(payload));
-		if (body.byteLength > MAX_REQUEST_BYTES) throw new HmacClientError();
-		const timestamp = Math.floor(this.#options.now() / 1000);
-		if (!Number.isSafeInteger(timestamp) || timestamp <= 0) throw new HmacClientError();
-		const nonce = this.#options.nonce();
-		if (!/^[A-Za-z0-9_-]{43,128}$/.test(nonce)) throw new HmacClientError();
-
-		const secret = await readSecretFile(this.#options.secretFile);
-		let signature: string;
+		const deadline = new HmacRequestDeadline(this.#options.timeoutMs);
 		try {
-			signature = createHmac('sha256', secret)
-				.update(canonicalHmacRequest('POST', path, timestamp, nonce, body))
-				.digest('hex');
-		} finally {
-			secret.fill(0);
-		}
+			const target = await deadline.wait(
+				resolvePinnedInternalTarget(this.#options.baseUrl, this.#options.resolver)
+			);
+			const body = Buffer.from(JSON.stringify(payload));
+			if (body.byteLength > MAX_REQUEST_BYTES) throw new HmacClientError();
+			const timestamp = Math.floor(this.#options.now() / 1000);
+			if (!Number.isSafeInteger(timestamp) || timestamp <= 0) throw new HmacClientError();
+			const nonce = this.#options.nonce();
+			if (!/^[A-Za-z0-9_-]{43,128}$/.test(nonce)) throw new HmacClientError();
 
-		const response = await withinDeadline(
-			this.#options.transport({
+			const secret = await deadline.wait(
+				Promise.resolve()
+					.then(() => {
+						deadline.assertActive();
+						return this.#options.secretReader(this.#options.secretFile);
+					})
+					.then((loaded) => {
+						if (deadline.expired) {
+							loaded.fill(0);
+							throw new HmacClientError();
+						}
+						return loaded;
+					})
+			);
+			let signature: string;
+			try {
+				signature = createHmac('sha256', secret)
+					.update(canonicalHmacRequest('POST', path, timestamp, nonce, body))
+					.digest('hex');
+			} finally {
+				secret.fill(0);
+			}
+
+			const transportTimeoutMs = deadline.remainingMs();
+			const response = await deadline.wait(
+				Promise.resolve()
+					.then(() => {
+						deadline.assertActive();
+						return this.#options.transport({
 				body,
 				headers: {
 					Accept: 'application/json',
@@ -250,23 +360,58 @@ export class NewApiHmacClient {
 				method: 'POST',
 				path,
 				target,
-				timeoutMs: this.#options.timeoutMs
-			}),
-			this.#options.timeoutMs
-		);
-
-		if (response.body.byteLength > this.#options.maxResponseBytes) throw new HmacClientError();
-		if (response.status < 200 || response.status >= 300) {
-			throw new HmacHttpError(
-				response.status,
-				trustedInternalErrorCode(response.status, response.body)
+				timeoutMs: transportTimeoutMs
+						});
+					})
+					.then((received) => {
+						if (deadline.expired) {
+							received.body.fill(0);
+							throw new HmacClientError();
+						}
+						return received;
+					})
 			);
-		}
 
-		try {
-			return JSON.parse(response.body.toString('utf8')) as unknown;
-		} catch {
-			throw new HmacClientError('New API returned an invalid response');
+			if (response.body.byteLength > this.#options.maxResponseBytes) {
+				response.body.fill(0);
+				throw new HmacClientError();
+			}
+			if (response.status < 200 || response.status >= 300) {
+				const code = trustedInternalErrorCode(response.status, response.body);
+				response.body.fill(0);
+				throw new HmacHttpError(response.status, code);
+			}
+			return response.body;
+		} finally {
+			deadline.close();
 		}
+	}
+
+	/**
+	 * Give a short-lived caller access to the raw JSON bytes and erase the
+	 * response buffer when the callback settles. Worker-only Key responses use
+	 * this boundary so the HMAC client cannot retain their body.
+	 */
+	async withJsonResponse<T>(
+		path: string,
+		payload: unknown,
+		consume: (body: Buffer) => T | Promise<T>
+	): Promise<T> {
+		const body = await this.#postJsonBuffer(path, payload);
+		try {
+			return await consume(body);
+		} finally {
+			body.fill(0);
+		}
+	}
+
+	async postJson(path: string, payload: unknown): Promise<unknown> {
+		return this.withJsonResponse(path, payload, (body) => {
+			try {
+				return JSON.parse(body.toString('utf8')) as unknown;
+			} catch {
+				throw new HmacClientError('New API returned an invalid response');
+			}
+		});
 	}
 }

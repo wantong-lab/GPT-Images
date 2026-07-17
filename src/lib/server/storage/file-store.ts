@@ -103,6 +103,12 @@ async function* iterateChunks(source: BinarySource): AsyncGenerator<Uint8Array> 
 }
 
 async function collectChunks(source: BinarySource, maximumBytes: number): Promise<Uint8Array> {
+	if (source instanceof Uint8Array) {
+		if (source.byteLength > maximumBytes) {
+			throw new StorageError('STORAGE_IMAGE_TOO_LARGE', 'Image file exceeds the size limit.');
+		}
+		return source;
+	}
 	const chunks: Uint8Array[] = [];
 	let total = 0;
 	for await (const chunk of iterateChunks(source)) {

@@ -2,12 +2,13 @@ import { resolve } from 'node:path';
 
 import type { Pool } from 'pg';
 
+import { getConfig } from '../src/lib/server/config.js';
 import { closeDbPool, createDbPool, runMigrations } from '../src/lib/server/db/index.js';
 
 let pool: Pool | undefined;
 
 try {
-	pool = createDbPool();
+	pool = createDbPool(getConfig());
 	const result = await runMigrations(pool, { migrationsDir: resolve(process.cwd(), 'migrations') });
 	console.info(`Database migrations complete: applied=${result.applied.length}, skipped=${result.skipped}`);
 } catch {

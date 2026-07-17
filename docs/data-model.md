@@ -175,7 +175,7 @@ HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
 | `request_fingerprint` | bytea | 规范化请求摘要 |
 | `last_request_id` | text nullable | 最近一次 attempt 的关联 ID，仅用于快速展示 |
 | `retry_of_job_id` | uuid nullable | 手动重试来源 |
-| `attempt_count` | smallint | 实际上游尝试次数 |
+| `attempt_count` | smallint | 领域 attempt 次数，包含分发前 Key 获取失败，不等同于上游已分发次数 |
 | `error_code` | text nullable | 稳定错误码 |
 | `error_message` | text nullable | 清洗后的用户提示 |
 | `cancel_requested_at` | timestamptz nullable | 尽力取消时间 |
@@ -210,7 +210,7 @@ COMMIT 返回错误后，新连接查到匹配幂等记录可确认提交；查�
 | `attempt_number` | smallint | 从 1 递增 |
 | `request_id` | text nullable unique | New API 请求 ID |
 | `status` | text | `started`、`not_forwarded`、`succeeded`、`failed` 或 `uncertain` |
-| `request_dispatched_at` | timestamptz nullable | New API 明确进入 relay 的时间 |
+| `request_dispatched_at` | timestamptz nullable | Worker 打开图片 transport 前已提交的本地 dispatch fence；可信 `not_forwarded` 后清空 |
 | `http_status` | integer nullable | 清洗后的状态码 |
 | `error_code` | text nullable | 稳定错误码 |
 | `started_at` | timestamptz | 开始时间 |

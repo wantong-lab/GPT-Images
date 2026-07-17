@@ -1,7 +1,25 @@
-import { describe, expect, it } from 'vitest';
-import { redactSensitiveText, redactSensitiveValue, serializeError } from '$lib/server/logger';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+	createLogger,
+	redactSensitiveText,
+	redactSensitiveValue,
+	serializeError
+} from '$lib/server/logger';
+
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
 
 describe('server logging redaction', () => {
+	it('uses an explicit level without parsing image-web configuration at import time', async () => {
+		expect(createLogger('silent').level).toBe('silent');
+		vi.stubEnv('APP_ORIGIN', 'not-an-origin');
+		vi.stubEnv('NEW_API_BOOTSTRAP_INTERNAL_URL', 'not-an-internal-url');
+		vi.resetModules();
+
+		await expect(import('$lib/server/logger')).resolves.toHaveProperty('logger');
+	});
+
 	it('redacts bearer credentials and ticket query parameters', () => {
 		const input = 'Authorization: Bearer secret-token https://example.test/callback?ticket=opaque';
 		const redacted = redactSensitiveText(input);

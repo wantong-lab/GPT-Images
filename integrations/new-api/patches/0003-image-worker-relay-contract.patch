@@ -1,0 +1,1986 @@
+diff --git a/common/constants.go b/common/constants.go
+index 87d212f9..937a7ea4 100644
+--- a/common/constants.go
++++ b/common/constants.go
+@@ -197,8 +197,24 @@ var CohereSafetySetting string
+ const (
+ 	RequestIdKey         = "X-Oneapi-Request-Id"
+ 	UpstreamRequestIdKey = "X-Upstream-Request-Id"
++
++	ImageWorkerJobIdHeader         = "X-Image-Job-Id"
++	ImageWorkerAttemptIdHeader     = "X-Image-Attempt-Id"
++	ImageWorkerRequestIdHeader     = "X-Image-Request-Id"
++	ImageRelayStateHeader          = "X-Image-Relay-State"
++	ImageRelayStateNotForwarded    = "not_forwarded"
++	ImageWorkerRelayContextKey     = "image_worker_relay"
++	ImageWorkerDispatchedKey       = "image_worker_relay_dispatched"
++	ImageWorkerBillingFinalizedKey = "image_worker_billing_finalized"
++	ImageWorkerBillingSummaryKey   = "image_worker_billing_summary"
+ )
+ 
++type ImageWorkerBillingSummary struct {
++	CompletedAt int64
++	ModelName   string
++	NetQuota    int64
++}
++
+ const (
+ 	RoleGuestUser  = 0
+ 	RoleCommonUser = 1
+diff --git a/controller/image_integration.go b/controller/image_integration.go
+index a3142c96..407caf4e 100644
+--- a/controller/image_integration.go
++++ b/controller/image_integration.go
+@@ -28,7 +28,6 @@ import (
+ 
+ 	"github.com/gin-contrib/sessions"
+ 	"github.com/gin-gonic/gin"
+-	"github.com/google/uuid"
+ 	"gorm.io/gorm"
+ )
+ 
+@@ -44,9 +43,11 @@ const (
+ )
+ 
+ var (
+-	imageOpaquePattern    = regexp.MustCompile(`^[A-Za-z0-9_-]{43,256}$`)
+-	imageStateHashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+-	imageRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,64}$`)
++	imageOpaquePattern              = regexp.MustCompile(`^[A-Za-z0-9_-]{43,256}$`)
++	imageStateHashPattern           = regexp.MustCompile(`^[a-f0-9]{64}$`)
++	imageRequestIDPattern           = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,64}$`)
++	registerImageWorkerRelayBinding = middleware.RegisterImageWorkerRelayBinding
++	loadImageWorkerBillingOutbox    = middleware.LoadImageWorkerBilling
+ )
+ 
+ const imageCreateRecordScript = `
+@@ -185,9 +186,11 @@ type imageTokenRequest struct {
+ }
+ 
+ type imageTokenKeyRequest struct {
+-	JobID   string `json:"job_id"`
+-	TokenID int    `json:"token_id"`
+-	UserID  int    `json:"user_id"`
++	AttemptID string `json:"attempt_id"`
++	JobID     string `json:"job_id"`
++	RequestID string `json:"request_id"`
++	TokenID   int    `json:"token_id"`
++	UserID    int    `json:"user_id"`
+ }
+ 
+ type imageLogLookupRequest struct {
+@@ -637,14 +640,19 @@ func ImageGetTokenKey(c *gin.Context) {
+ 		return
+ 	}
+ 	var request imageTokenKeyRequest
+-	if err := decodeImageJSON(c, &request, "job_id", "token_id", "user_id"); err != nil || request.UserID <= 0 || request.TokenID <= 0 {
++	binding := middleware.ImageWorkerRelayBinding{}
++	if err := decodeImageJSON(c, &request, "attempt_id", "job_id", "request_id", "token_id", "user_id"); err != nil {
+ 		imageControllerError(c, http.StatusBadRequest)
+ 		return
+ 	}
+-	parsedJobID, err := uuid.Parse(request.JobID)
+-	if err != nil || parsedJobID == uuid.Nil || parsedJobID.String() != request.JobID ||
+-		parsedJobID.Variant() != uuid.RFC4122 ||
+-		(parsedJobID.Version() != uuid.Version(4) && parsedJobID.Version() != uuid.Version(7)) {
++	binding = middleware.ImageWorkerRelayBinding{
++		AttemptID: request.AttemptID,
++		JobID:     request.JobID,
++		RequestID: request.RequestID,
++		TokenID:   request.TokenID,
++		UserID:    request.UserID,
++	}
++	if !middleware.IsValidImageWorkerRelayBinding(binding) {
+ 		imageControllerError(c, http.StatusBadRequest)
+ 		return
+ 	}
+@@ -680,7 +688,15 @@ func ImageGetTokenKey(c *gin.Context) {
+ 		c.Set(common.RequestIdKey, requestID)
+ 		c.Header(common.RequestIdKey, requestID)
+ 	}
+-	if err := model.RecordImageTokenKeyAccess(user.Id, token.Id, request.JobID, requestID, "worker"); err != nil {
++	if err := model.RecordImageTokenKeyAccess(
++		user.Id,
++		token.Id,
++		request.JobID,
++		request.AttemptID,
++		request.RequestID,
++		requestID,
++		"worker",
++	); err != nil {
+ 		imageControllerError(c, http.StatusServiceUnavailable)
+ 		return
+ 	}
+@@ -697,8 +713,21 @@ func ImageGetTokenKey(c *gin.Context) {
+ 		imageControllerCodeError(c, http.StatusForbidden, "token_ip_not_allowed")
+ 		return
+ 	}
++	registered, err := registerImageWorkerRelayBinding(c.Request.Context(), binding)
++	if err != nil {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
++	if !registered {
++		imageControllerError(c, http.StatusConflict)
++		return
++	}
+ 	c.Header("Cache-Control", "no-store")
+-	c.JSON(http.StatusOK, gin.H{"key": "sk-" + rawKey, "token_id": token.Id})
++	c.JSON(http.StatusOK, gin.H{
++		"key":        "sk-" + rawKey,
++		"request_id": request.RequestID,
++		"token_id":   token.Id,
++	})
+ }
+ 
+ func ImageLookupLogs(c *gin.Context) {
+@@ -717,6 +746,34 @@ func ImageLookupLogs(c *gin.Context) {
+ 		imageControllerError(c, http.StatusServiceUnavailable)
+ 		return
+ 	}
++	if !summary.Found {
++		recovered, found, recoverErr := loadImageWorkerBillingOutbox(
++			c.Request.Context(),
++			request.RequestID,
++			request.UserID,
++			request.TokenID,
++		)
++		if recoverErr != nil {
++			imageControllerError(c, http.StatusServiceUnavailable)
++			return
++		}
++		if found {
++			if err := model.RecordImageBillingCompletion(
++				request.RequestID,
++				request.UserID,
++				request.TokenID,
++				recovered,
++			); err != nil {
++				imageControllerError(c, http.StatusServiceUnavailable)
++				return
++			}
++			summary, err = model.LookupImageBilling(request.RequestID, request.UserID, request.TokenID)
++			if err != nil || !summary.Found {
++				imageControllerError(c, http.StatusServiceUnavailable)
++				return
++			}
++		}
++	}
+ 	status := imageBillingNotFound
+ 	if summary.Found {
+ 		status = imageBillingSettled
+diff --git a/controller/image_integration_test.go b/controller/image_integration_test.go
+index 513530ff..11ed5a01 100644
+--- a/controller/image_integration_test.go
++++ b/controller/image_integration_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"crypto/sha256"
++	"errors"
+ 	"fmt"
+ 	"net/http"
+ 	"net/http/httptest"
+@@ -44,7 +45,19 @@ func setupImageIntegrationTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
+ 	require.NoError(t, err)
+ 	model.DB = mainDB
+ 	model.LOG_DB = logDB
+-	require.NoError(t, mainDB.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}, &model.Option{}))
++	previousRegister := registerImageWorkerRelayBinding
++	previousLoadBilling := loadImageWorkerBillingOutbox
++	previousCompleteBilling := completeImageWorkerBillingOutbox
++	registerImageWorkerRelayBinding = func(context.Context, middleware.ImageWorkerRelayBinding) (bool, error) {
++		return true, nil
++	}
++	loadImageWorkerBillingOutbox = func(context.Context, string, int, int) (common.ImageWorkerBillingSummary, bool, error) {
++		return common.ImageWorkerBillingSummary{}, false, nil
++	}
++	completeImageWorkerBillingOutbox = func(context.Context, string, int, int, common.ImageWorkerBillingSummary) (bool, error) {
++		return true, nil
++	}
++	require.NoError(t, mainDB.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}, &model.Option{}, &model.ImageBillingCompletion{}))
+ 	require.NoError(t, logDB.AutoMigrate(&model.Log{}))
+ 	require.NoError(t, mainDB.Create(&model.User{
+ 		Id: 1, Username: "image-root", Password: "unused", AffCode: "aff-image-root",
+@@ -60,6 +73,9 @@ func setupImageIntegrationTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
+ 	}
+ 	common.OptionMapRWMutex.Unlock()
+ 	t.Cleanup(func() {
++		registerImageWorkerRelayBinding = previousRegister
++		loadImageWorkerBillingOutbox = previousLoadBilling
++		completeImageWorkerBillingOutbox = previousCompleteBilling
+ 		common.OptionMapRWMutex.Lock()
+ 		common.OptionMap = previousOptions
+ 		common.OptionMapRWMutex.Unlock()
+@@ -87,6 +103,12 @@ func imageJSONRequest(t *testing.T, method string, path string, payload interfac
+ 
+ func imageWorkerKeyRequest(t *testing.T, payload imageTokenKeyRequest) (*gin.Context, *httptest.ResponseRecorder) {
+ 	t.Helper()
++	if payload.AttemptID == "" {
++		payload.AttemptID = "0198b4cc-f390-7e10-8d4f-04ecf16f3d18"
++	}
++	if payload.RequestID == "" {
++		payload.RequestID = "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d19"
++	}
+ 	ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/tokens/key", payload)
+ 	ctx.Set(middleware.ImageServiceContextKey, "worker")
+ 	return ctx, recorder
+@@ -453,6 +475,14 @@ func TestImageWorkerKeyIsOwnerScopedAndNoStore(t *testing.T) {
+ 	require.Equal(t, http.StatusOK, recorder.Code)
+ 	assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
+ 	assert.Contains(t, recorder.Body.String(), `"key":"sk-`+rawKey+`"`)
++	var keyResponse struct {
++		RequestID string `json:"request_id"`
++		TokenID   int    `json:"token_id"`
++	}
++	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &keyResponse))
++	assert.Equal(t, "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d19", keyResponse.RequestID)
++	assert.Equal(t, 20, keyResponse.TokenID)
++	assert.NotEqual(t, recorder.Header().Get(common.RequestIdKey), keyResponse.RequestID)
+ 	var audit model.Log
+ 	require.NoError(t, model.LOG_DB.Where("request_id = ?", "image-key-request-12345678").First(&audit).Error)
+ 	assert.Equal(t, owner.Id, audit.UserId)
+@@ -465,6 +495,8 @@ func TestImageWorkerKeyIsOwnerScopedAndNoStore(t *testing.T) {
+ 		"user_id":103,
+ 		"token_id":20,
+ 		"job_id":"0198b4cc-f390-7e10-8d4f-04ecf16f3d17",
++		"attempt_id":"0198b4cc-f390-7e10-8d4f-04ecf16f3d18",
++		"relay_request_id":"img_0198b4cc-f390-7e10-8d4f-04ecf16f3d19",
+ 		"request_id":"image-key-request-12345678"
+ 	}`, audit.Other)
+ 
+@@ -479,6 +511,40 @@ func TestImageWorkerKeyIsOwnerScopedAndNoStore(t *testing.T) {
+ 	assert.Equal(t, int64(1), auditCount)
+ }
+ 
++func TestImageWorkerKeyRegistersAttemptBindingBeforeReturningSecret(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	client := setupImageIntegrationRedis(t)
++	owner := createActiveImageUser(t, mainDB, 110)
++	rawKey := "worker-registered-token-key-abcdefghijklmnopqrstuvwxyz"
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 30, UserId: owner.Id, Key: rawKey, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100,
++	}).Error)
++	registerImageWorkerRelayBinding = middleware.RegisterImageWorkerRelayBinding
++	payload := imageTokenKeyRequest{
++		AttemptID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d18",
++		JobID:     "0198b4cc-f390-7e10-8d4f-04ecf16f3d17",
++		RequestID: "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d19",
++		TokenID:   30,
++		UserID:    owner.Id,
++	}
++
++	ctx, recorder := imageWorkerKeyRequest(t, payload)
++	ImageGetTokenKey(ctx)
++	require.Equal(t, http.StatusOK, recorder.Code)
++	assert.Contains(t, recorder.Body.String(), rawKey)
++	keys, err := client.Keys(context.Background(), "image-worker:relay:*").Result()
++	require.NoError(t, err)
++	require.Len(t, keys, 1)
++	values, err := client.HGetAll(context.Background(), keys[0]).Result()
++	require.NoError(t, err)
++	assert.Equal(t, "ready", values["state"])
++	assert.Equal(t, strconv.Itoa(owner.Id), values["user_id"])
++	assert.Equal(t, strconv.Itoa(payload.TokenID), values["token_id"])
++	assert.Equal(t, payload.JobID, values["job_id"])
++	assert.Equal(t, payload.AttemptID, values["attempt_id"])
++	assert.Equal(t, payload.RequestID, values["request_id"])
++}
++
+ func TestImageWorkerKeyRequiresWorkerContextBeforeReadingKey(t *testing.T) {
+ 	mainDB, _ := setupImageIntegrationTestDB(t)
+ 	owner := createActiveImageUser(t, mainDB, 109)
+@@ -628,6 +694,56 @@ func TestImageWorkerKeyAcceptsOnlyCanonicalRFC4122V4OrV7JobIDs(t *testing.T) {
+ 	assert.Equal(t, int64(len(valid)), auditCount)
+ }
+ 
++func TestImageWorkerKeyRequiresCanonicalAttemptAndPreallocatedRequestIDs(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	owner := createActiveImageUser(t, mainDB, 108)
++	rawKey := "worker-attempt-token-key-abcdefghijklmnopqrstuvwxyz"
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 28, UserId: owner.Id, Key: rawKey, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100,
++	}).Error)
++
++	testCases := []imageTokenKeyRequest{
++		{JobID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d17", AttemptID: "0198b4cc-f390-1e10-8d4f-04ecf16f3d18", RequestID: "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d19", TokenID: 28, UserID: owner.Id},
++		{JobID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d17", AttemptID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d18", RequestID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d19", TokenID: 28, UserID: owner.Id},
++		{JobID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d17", AttemptID: "0198B4CC-F390-7E10-8D4F-04ECF16F3D18", RequestID: "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d19", TokenID: 28, UserID: owner.Id},
++	}
++	for _, payload := range testCases {
++		ctx, recorder := imageWorkerKeyRequest(t, payload)
++		ImageGetTokenKey(ctx)
++		assert.Equal(t, http.StatusBadRequest, recorder.Code)
++		assert.NotContains(t, recorder.Body.String(), rawKey)
++	}
++}
++
++func TestImageWorkerKeyFailsClosedWhenRelayBindingCannotBeRegistered(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	owner := createActiveImageUser(t, mainDB, 109)
++	rawKey := "worker-binding-token-key-abcdefghijklmnopqrstuvwxyz"
++	require.NoError(t, mainDB.Create(&model.Token{
++		Id: 29, UserId: owner.Id, Key: rawKey, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100,
++	}).Error)
++
++	previousRegister := registerImageWorkerRelayBinding
++	t.Cleanup(func() { registerImageWorkerRelayBinding = previousRegister })
++	for _, testCase := range []struct {
++		status int
++		stub   func(context.Context, middleware.ImageWorkerRelayBinding) (bool, error)
++	}{
++		{status: http.StatusConflict, stub: func(context.Context, middleware.ImageWorkerRelayBinding) (bool, error) { return false, nil }},
++		{status: http.StatusServiceUnavailable, stub: func(context.Context, middleware.ImageWorkerRelayBinding) (bool, error) {
++			return false, errors.New("redis unavailable")
++		}},
++	} {
++		registerImageWorkerRelayBinding = testCase.stub
++		ctx, recorder := imageWorkerKeyRequest(t, imageTokenKeyRequest{
++			JobID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d17", TokenID: 29, UserID: owner.Id,
++		})
++		ImageGetTokenKey(ctx)
++		assert.Equal(t, testCase.status, recorder.Code)
++		assert.NotContains(t, recorder.Body.String(), rawKey)
++	}
++}
++
+ func TestImageWorkerKeyEnforcesDirectIPAllowlist(t *testing.T) {
+ 	mainDB, _ := setupImageIntegrationTestDB(t)
+ 	owner := createActiveImageUser(t, mainDB, 106)
+@@ -679,6 +795,29 @@ func TestImageBillingLookupUsesIndependentLogDatabase(t *testing.T) {
+ 
+ 	ImageLookupLogs(ctx)
+ 
++	require.Equal(t, http.StatusOK, recorder.Code)
++	var pendingResponse struct {
++		ConsumeQuota int64   `json:"consume_quota"`
++		Model        *string `json:"model"`
++		NetQuota     int64   `json:"net_quota"`
++		RefundQuota  int64   `json:"refund_quota"`
++		Status       string  `json:"status"`
++	}
++	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &pendingResponse))
++	assert.Equal(t, imageBillingNotFound, pendingResponse.Status)
++	assert.Zero(t, pendingResponse.ConsumeQuota)
++	assert.Zero(t, pendingResponse.RefundQuota)
++	assert.Zero(t, pendingResponse.NetQuota)
++	assert.Nil(t, pendingResponse.Model)
++
++	require.NoError(t, model.RecordImageBillingCompletion(requestID, 200, 300, common.ImageWorkerBillingSummary{
++		CompletedAt: 1004,
++		ModelName:   "gpt-image-1",
++		NetQuota:    100,
++	}))
++	ctx, recorder = imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/logs/lookup", imageLogLookupRequest{RequestID: requestID, UserID: 200, TokenID: 300})
++	ImageLookupLogs(ctx)
++
+ 	require.Equal(t, http.StatusOK, recorder.Code)
+ 	var response struct {
+ 		ConsumeQuota int64  `json:"consume_quota"`
+@@ -696,6 +835,90 @@ func TestImageBillingLookupUsesIndependentLogDatabase(t *testing.T) {
+ 	assert.NotContains(t, recorder.Body.String(), "decoy")
+ }
+ 
++func TestImageBillingLookupCompletesWithoutBillingRows(t *testing.T) {
++	setupImageIntegrationTestDB(t)
++	requestID := "req_zero_12345678"
++	completion := common.ImageWorkerBillingSummary{CompletedAt: 2000}
++	require.NoError(t, model.RecordImageBillingCompletion(requestID, 201, 301, completion))
++	// Repeating the completion write is harmless and must not create another row.
++	require.NoError(t, model.RecordImageBillingCompletion(requestID, 201, 301, completion))
++
++	ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/logs/lookup", imageLogLookupRequest{RequestID: requestID, UserID: 201, TokenID: 301})
++	ImageLookupLogs(ctx)
++
++	require.Equal(t, http.StatusOK, recorder.Code)
++	var response struct {
++		ConsumeQuota int64   `json:"consume_quota"`
++		Model        *string `json:"model"`
++		NetQuota     int64   `json:"net_quota"`
++		RefundQuota  int64   `json:"refund_quota"`
++		RequestedAt  *string `json:"requested_at"`
++		Status       string  `json:"status"`
++	}
++	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
++	assert.Equal(t, imageBillingSettled, response.Status)
++	assert.Zero(t, response.ConsumeQuota)
++	assert.Zero(t, response.RefundQuota)
++	assert.Zero(t, response.NetQuota)
++	assert.Nil(t, response.Model)
++	assert.NotNil(t, response.RequestedAt)
++
++	var markerCount int64
++	require.NoError(t, model.DB.Model(&model.ImageBillingCompletion{}).
++		Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, 201, 301).
++		Count(&markerCount).Error)
++	assert.Equal(t, int64(1), markerCount)
++}
++
++func TestImageBillingLookupUsesCompletionSnapshotWhenLogPersistenceFailed(t *testing.T) {
++	setupImageIntegrationTestDB(t)
++	requestID := "req_snapshot_12345678"
++	require.NoError(t, model.RecordImageBillingCompletion(requestID, 202, 302, common.ImageWorkerBillingSummary{
++		CompletedAt: 2100,
++		ModelName:   "gpt-image-1",
++		NetQuota:    77,
++	}))
++
++	ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/logs/lookup", imageLogLookupRequest{RequestID: requestID, UserID: 202, TokenID: 302})
++	ImageLookupLogs(ctx)
++
++	require.Equal(t, http.StatusOK, recorder.Code)
++	assert.JSONEq(t, `{
++		"consume_quota":77,
++		"model":"gpt-image-1",
++		"net_quota":77,
++		"refund_quota":0,
++		"request_id":"req_snapshot_12345678",
++		"requested_at":"1970-01-01T00:35:00Z",
++		"status":"settled"
++	}`, recorder.Body.String())
++}
++
++func TestImageBillingLookupRepairsMarkerFromRedisOutbox(t *testing.T) {
++	setupImageIntegrationTestDB(t)
++	requestID := "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d29"
++	loadImageWorkerBillingOutbox = func(_ context.Context, loadedRequestID string, userID int, tokenID int) (common.ImageWorkerBillingSummary, bool, error) {
++		assert.Equal(t, requestID, loadedRequestID)
++		assert.Equal(t, 203, userID)
++		assert.Equal(t, 303, tokenID)
++		return common.ImageWorkerBillingSummary{
++			CompletedAt: 2200,
++			ModelName:   "gpt-image-1",
++			NetQuota:    88,
++		}, true, nil
++	}
++
++	ctx, recorder := imageJSONRequest(t, http.MethodPost, "/api/image-internal/v1/logs/lookup", imageLogLookupRequest{RequestID: requestID, UserID: 203, TokenID: 303})
++	ImageLookupLogs(ctx)
++
++	require.Equal(t, http.StatusOK, recorder.Code)
++	assert.Contains(t, recorder.Body.String(), `"net_quota":88`)
++	assert.Contains(t, recorder.Body.String(), `"status":"settled"`)
++	var marker model.ImageBillingCompletion
++	require.NoError(t, model.DB.Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, 203, 303).First(&marker).Error)
++	assert.Equal(t, int64(88), marker.NetQuota)
++}
++
+ func TestImageSSOTwoStageTicketIsSingleUse(t *testing.T) {
+ 	mainDB, _ := setupImageIntegrationTestDB(t)
+ 	user := createActiveImageUser(t, mainDB, 105)
+diff --git a/controller/image_worker_relay_test.go b/controller/image_worker_relay_test.go
+new file mode 100644
+index 00000000..b06104bf
+--- /dev/null
++++ b/controller/image_worker_relay_test.go
+@@ -0,0 +1,62 @@
++package controller
++
++import (
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/QuantumNous/new-api/types"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestImageWorkerRelayDisablesOnlyNewAPIImageRetries(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	previousRetryTimes := common.RetryTimes
++	common.RetryTimes = 4
++	t.Cleanup(func() { common.RetryTimes = previousRetryTimes })
++
++	worker, _ := gin.CreateTestContext(nil)
++	worker.Set(common.ImageWorkerRelayContextKey, true)
++	assert.Equal(t, 0, relayRetryTimes(worker, types.RelayFormatOpenAIImage))
++	assert.Equal(t, 4, relayRetryTimes(worker, types.RelayFormatOpenAI))
++
++	ordinary, _ := gin.CreateTestContext(nil)
++	assert.Equal(t, 4, relayRetryTimes(ordinary, types.RelayFormatOpenAIImage))
++}
++
++func TestImageWorkerBillingCompletionRequiresDispatch(t *testing.T) {
++	mainDB, _ := setupImageIntegrationTestDB(t)
++	worker, _ := gin.CreateTestContext(nil)
++	worker.Set(common.ImageWorkerRelayContextKey, true)
++	info := &relaycommon.RelayInfo{RequestId: "req_dispatch_12345678", UserId: 202, TokenId: 302}
++
++	completeImageWorkerBilling(worker, info)
++	var count int64
++	require.NoError(t, mainDB.Model(&model.ImageBillingCompletion{}).Count(&count).Error)
++	assert.Zero(t, count)
++
++	worker.Set(common.ImageWorkerDispatchedKey, true)
++	completeImageWorkerBilling(worker, info)
++	require.NoError(t, mainDB.Model(&model.ImageBillingCompletion{}).Count(&count).Error)
++	assert.Zero(t, count)
++
++	worker.Set(common.ImageWorkerBillingSummaryKey, common.ImageWorkerBillingSummary{ModelName: "gpt-image-1", NetQuota: 42})
++	worker.Set(common.ImageWorkerBillingFinalizedKey, true)
++	completeImageWorkerBilling(worker, info)
++	require.NoError(t, mainDB.Model(&model.ImageBillingCompletion{}).Count(&count).Error)
++	assert.Equal(t, int64(1), count)
++	var completion model.ImageBillingCompletion
++	require.NoError(t, mainDB.First(&completion).Error)
++	assert.Equal(t, int64(42), completion.NetQuota)
++	assert.Equal(t, "gpt-image-1", completion.ModelName)
++
++	ordinary, _ := gin.CreateTestContext(nil)
++	ordinary.Set(common.ImageWorkerDispatchedKey, true)
++	completeImageWorkerBilling(ordinary, &relaycommon.RelayInfo{RequestId: "req_ordinary_12345678", UserId: 203, TokenId: 303})
++	require.NoError(t, mainDB.Model(&model.ImageBillingCompletion{}).Count(&count).Error)
++	assert.Equal(t, int64(1), count)
++}
+diff --git a/controller/relay.go b/controller/relay.go
+index 6e91ccb6..84fc6b83 100644
+--- a/controller/relay.go
++++ b/controller/relay.go
+@@ -1,6 +1,7 @@
+ package controller
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+@@ -32,6 +33,8 @@ import (
+ 	"github.com/gorilla/websocket"
+ )
+ 
++var completeImageWorkerBillingOutbox = middleware.CompleteImageWorkerBilling
++
+ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+ 	var err *types.NewAPIError
+ 	switch info.RelayMode {
+@@ -122,6 +125,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+ 		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
+ 		return
+ 	}
++	// Register before the refund defer below. Go runs defers in LIFO order, so
++	// failed dispatched requests finish their refund before publishing this
++	// billing-completion fence.
++	defer completeImageWorkerBilling(c, relayInfo)
+ 
+ 	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
+ 	needCountToken := constant.CountToken
+@@ -171,10 +178,22 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+ 		// Only return quota if downstream failed and quota was actually pre-consumed
+ 		if newAPIError != nil {
+ 			newAPIError = service.NormalizeViolationFeeError(newAPIError)
++			refundSucceeded := true
+ 			if relayInfo.Billing != nil {
+-				relayInfo.Billing.Refund(c)
++				if err := relayInfo.Billing.Refund(c); err != nil {
++					refundSucceeded = false
++					logger.LogError(c, "failed to finish image billing refund: "+err.Error())
++				}
+ 			}
+ 			service.ChargeViolationFeeIfNeeded(c, relayInfo, newAPIError)
++			if c.GetBool(common.ImageWorkerRelayContextKey) && c.GetBool(common.ImageWorkerDispatchedKey) {
++				if !refundSucceeded {
++					c.Set(common.ImageWorkerBillingFinalizedKey, false)
++				} else if !c.GetBool(common.ImageWorkerBillingFinalizedKey) {
++					c.Set(common.ImageWorkerBillingSummaryKey, common.ImageWorkerBillingSummary{})
++					c.Set(common.ImageWorkerBillingFinalizedKey, true)
++				}
++			}
+ 		}
+ 	}()
+ 
+@@ -187,8 +206,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+ 	}
+ 	relayInfo.RetryIndex = 0
+ 	relayInfo.LastError = nil
++	maxRetryTimes := relayRetryTimes(c, relayFormat)
+ 
+-	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
++	for ; retryParam.GetRetry() <= maxRetryTimes; retryParam.IncreaseRetry() {
+ 		relayInfo.RetryIndex = retryParam.GetRetry()
+ 		channel, channelErr := getChannel(c, relayInfo, retryParam)
+ 		if channelErr != nil {
+@@ -231,7 +251,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+ 
+ 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
+ 
+-		if !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
++		if !shouldRetry(c, newAPIError, maxRetryTimes-retryParam.GetRetry()) {
+ 			break
+ 		}
+ 	}
+@@ -248,6 +268,48 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+ 	}
+ }
+ 
++func completeImageWorkerBilling(c *gin.Context, relayInfo *relaycommon.RelayInfo) {
++	if c == nil || relayInfo == nil || !c.GetBool(common.ImageWorkerRelayContextKey) ||
++		!c.GetBool(common.ImageWorkerDispatchedKey) || !c.GetBool(common.ImageWorkerBillingFinalizedKey) {
++		return
++	}
++	value, exists := c.Get(common.ImageWorkerBillingSummaryKey)
++	summary, ok := value.(common.ImageWorkerBillingSummary)
++	if !exists {
++		ok = false
++	}
++	if !ok || summary.NetQuota < 0 || len(summary.ModelName) > 255 {
++		logger.LogError(c, "image billing completion summary is unavailable")
++		return
++	}
++	summary.CompletedAt = common.GetTimestamp()
++	outboxed, outboxErr := completeImageWorkerBillingOutbox(
++		context.Background(),
++		relayInfo.RequestId,
++		relayInfo.UserId,
++		relayInfo.TokenId,
++		summary,
++	)
++	if outboxErr != nil || !outboxed {
++		logger.LogError(c, "failed to persist image billing completion outbox")
++	}
++	if err := model.RecordImageBillingCompletion(
++		relayInfo.RequestId,
++		relayInfo.UserId,
++		relayInfo.TokenId,
++		summary,
++	); err != nil {
++		logger.LogError(c, "failed to record image billing completion: "+err.Error())
++	}
++}
++
++func relayRetryTimes(c *gin.Context, relayFormat types.RelayFormat) int {
++	if relayFormat == types.RelayFormatOpenAIImage && c.GetBool(common.ImageWorkerRelayContextKey) {
++		return 0
++	}
++	return common.RetryTimes
++}
++
+ var upgrader = websocket.Upgrader{
+ 	Subprotocols: []string{"realtime"}, // WS 握手支持的协议，如果有使用 Sec-WebSocket-Protocol，则必须在此声明对应的 Protocol TODO add other protocol
+ 	CheckOrigin: func(r *http.Request) bool {
+diff --git a/middleware/image_integration.go b/middleware/image_integration.go
+index 754ea899..c78c308b 100644
+--- a/middleware/image_integration.go
++++ b/middleware/image_integration.go
+@@ -22,6 +22,7 @@ import (
+ 
+ 	"github.com/gin-contrib/sessions"
+ 	"github.com/gin-gonic/gin"
++	"github.com/google/uuid"
+ 	"gorm.io/gorm"
+ )
+ 
+@@ -32,12 +33,109 @@ const (
+ 	imageInternalNonceTTL        = 60 * time.Second
+ 	imageInternalRequestTimeout  = 2 * time.Second
+ 	imageInternalTimestampWindow = 30 * time.Second
++	imageWorkerRelayBindingTTL   = 35 * time.Minute
++	imageWorkerBillingOutboxTTL  = 7 * 24 * time.Hour
+ 	imageSecretMaxBytes          = 4096
+ 	imageSecretMinBytes          = 32
+ )
+ 
+ var imageNoncePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43,128}$`)
+ 
++const imageRegisterWorkerRelayBindingScript = `
++local state = redis.call('HGET', KEYS[1], 'state')
++if not state then
++  redis.call('HSET', KEYS[1],
++    'state', 'ready',
++    'user_id', ARGV[1],
++    'token_id', ARGV[2],
++    'job_id', ARGV[3],
++    'attempt_id', ARGV[4],
++    'request_id', ARGV[5])
++  redis.call('EXPIRE', KEYS[1], ARGV[6])
++  return 1
++end
++if state ~= 'ready' then
++  return 0
++end
++if redis.call('HGET', KEYS[1], 'user_id') ~= ARGV[1]
++  or redis.call('HGET', KEYS[1], 'token_id') ~= ARGV[2]
++  or redis.call('HGET', KEYS[1], 'job_id') ~= ARGV[3]
++  or redis.call('HGET', KEYS[1], 'attempt_id') ~= ARGV[4]
++  or redis.call('HGET', KEYS[1], 'request_id') ~= ARGV[5] then
++  return 0
++end
++redis.call('EXPIRE', KEYS[1], ARGV[6])
++return 1
++`
++
++const imageConsumeWorkerRelayBindingScript = `
++if redis.call('HGET', KEYS[1], 'state') ~= 'ready' then
++  return 0
++end
++if redis.call('HGET', KEYS[1], 'user_id') ~= ARGV[1]
++  or redis.call('HGET', KEYS[1], 'token_id') ~= ARGV[2]
++  or redis.call('HGET', KEYS[1], 'job_id') ~= ARGV[3]
++  or redis.call('HGET', KEYS[1], 'attempt_id') ~= ARGV[4]
++  or redis.call('HGET', KEYS[1], 'request_id') ~= ARGV[5] then
++  return 0
++end
++redis.call('HSET', KEYS[1], 'state', 'consumed')
++redis.call('EXPIRE', KEYS[1], ARGV[6])
++return 1
++`
++
++const imageCompleteWorkerBillingScript = `
++local state = redis.call('HGET', KEYS[1], 'state')
++if state ~= 'consumed' and state ~= 'completed' then
++  return 0
++end
++if redis.call('HGET', KEYS[1], 'user_id') ~= ARGV[1]
++  or redis.call('HGET', KEYS[1], 'token_id') ~= ARGV[2]
++  or redis.call('HGET', KEYS[1], 'request_id') ~= ARGV[3] then
++  return 0
++end
++if state == 'completed' then
++  if redis.call('HGET', KEYS[1], 'completed_at') ~= ARGV[4]
++    or redis.call('HGET', KEYS[1], 'net_quota') ~= ARGV[5]
++    or redis.call('HGET', KEYS[1], 'model_name') ~= ARGV[6] then
++    return 0
++  end
++else
++  redis.call('HSET', KEYS[1],
++    'state', 'completed',
++    'completed_at', ARGV[4],
++    'net_quota', ARGV[5],
++    'model_name', ARGV[6])
++end
++redis.call('EXPIRE', KEYS[1], ARGV[7])
++return 1
++`
++
++const imageLoadWorkerBillingScript = `
++if redis.call('HGET', KEYS[1], 'state') ~= 'completed' then
++  return {'missing'}
++end
++if redis.call('HGET', KEYS[1], 'user_id') ~= ARGV[1]
++  or redis.call('HGET', KEYS[1], 'token_id') ~= ARGV[2]
++  or redis.call('HGET', KEYS[1], 'request_id') ~= ARGV[3] then
++  return {'mismatch'}
++end
++return {
++  'ok',
++  redis.call('HGET', KEYS[1], 'completed_at'),
++  redis.call('HGET', KEYS[1], 'net_quota'),
++  redis.call('HGET', KEYS[1], 'model_name') or ''
++}
++`
++
++type ImageWorkerRelayBinding struct {
++	UserID    int
++	TokenID   int
++	JobID     string
++	AttemptID string
++	RequestID string
++}
++
+ var imageServicePaths = map[string]map[string]struct{}{
+ 	"web": {
+ 		"/api/image-internal/v1/sso/prepare":   {},
+@@ -192,6 +290,206 @@ func imageServiceAllowsPath(serviceName string, path string) bool {
+ 	return ok
+ }
+ 
++func validImageWorkerUUID(value string) bool {
++	parsed, err := uuid.Parse(value)
++	return err == nil && parsed != uuid.Nil && parsed.String() == value && parsed.Variant() == uuid.RFC4122 &&
++		(parsed.Version() == uuid.Version(4) || parsed.Version() == uuid.Version(7))
++}
++
++func validImageWorkerRequestID(value string) bool {
++	return strings.HasPrefix(value, "img_") && validImageWorkerUUID(strings.TrimPrefix(value, "img_"))
++}
++
++func IsValidImageWorkerRelayBinding(binding ImageWorkerRelayBinding) bool {
++	return binding.UserID > 0 && binding.TokenID > 0 && validImageWorkerUUID(binding.JobID) &&
++		validImageWorkerUUID(binding.AttemptID) && validImageWorkerRequestID(binding.RequestID)
++}
++
++func imageWorkerRelayRedisKey(requestID string) string {
++	digest := sha256.Sum256([]byte(requestID))
++	return "image-worker:relay:" + hex.EncodeToString(digest[:])
++}
++
++func evalImageWorkerRelayBinding(ctx context.Context, script string, binding ImageWorkerRelayBinding) (bool, error) {
++	if !common.RedisEnabled || common.RDB == nil || !IsValidImageWorkerRelayBinding(binding) {
++		return false, errors.New("image worker relay binding is unavailable")
++	}
++	requestContext, cancel := context.WithTimeout(ctx, imageInternalRequestTimeout)
++	defer cancel()
++	result, err := common.RDB.Eval(
++		requestContext,
++		script,
++		[]string{imageWorkerRelayRedisKey(binding.RequestID)},
++		strconv.Itoa(binding.UserID),
++		strconv.Itoa(binding.TokenID),
++		binding.JobID,
++		binding.AttemptID,
++		binding.RequestID,
++		int(imageWorkerRelayBindingTTL/time.Second),
++	).Int64()
++	if err != nil {
++		return false, err
++	}
++	return result == 1, nil
++}
++
++func RegisterImageWorkerRelayBinding(ctx context.Context, binding ImageWorkerRelayBinding) (bool, error) {
++	return evalImageWorkerRelayBinding(ctx, imageRegisterWorkerRelayBindingScript, binding)
++}
++
++func consumeImageWorkerRelayBinding(ctx context.Context, binding ImageWorkerRelayBinding) (bool, error) {
++	return evalImageWorkerRelayBinding(ctx, imageConsumeWorkerRelayBindingScript, binding)
++}
++
++func validImageWorkerBillingSummary(summary common.ImageWorkerBillingSummary) bool {
++	return summary.CompletedAt > 0 && summary.NetQuota >= 0 && len(summary.ModelName) <= 255
++}
++
++func CompleteImageWorkerBilling(
++	ctx context.Context,
++	requestID string,
++	userID int,
++	tokenID int,
++	summary common.ImageWorkerBillingSummary,
++) (bool, error) {
++	if !common.RedisEnabled || common.RDB == nil || !validImageWorkerRequestID(requestID) ||
++		userID <= 0 || tokenID <= 0 || !validImageWorkerBillingSummary(summary) {
++		return false, errors.New("image worker billing outbox is unavailable")
++	}
++	requestContext, cancel := context.WithTimeout(ctx, imageInternalRequestTimeout)
++	defer cancel()
++	result, err := common.RDB.Eval(
++		requestContext,
++		imageCompleteWorkerBillingScript,
++		[]string{imageWorkerRelayRedisKey(requestID)},
++		strconv.Itoa(userID),
++		strconv.Itoa(tokenID),
++		requestID,
++		strconv.FormatInt(summary.CompletedAt, 10),
++		strconv.FormatInt(summary.NetQuota, 10),
++		summary.ModelName,
++		int(imageWorkerBillingOutboxTTL/time.Second),
++	).Int64()
++	if err != nil {
++		return false, err
++	}
++	return result == 1, nil
++}
++
++func LoadImageWorkerBilling(
++	ctx context.Context,
++	requestID string,
++	userID int,
++	tokenID int,
++) (common.ImageWorkerBillingSummary, bool, error) {
++	if !common.RedisEnabled || common.RDB == nil || !validImageWorkerRequestID(requestID) || userID <= 0 || tokenID <= 0 {
++		return common.ImageWorkerBillingSummary{}, false, errors.New("image worker billing outbox is unavailable")
++	}
++	requestContext, cancel := context.WithTimeout(ctx, imageInternalRequestTimeout)
++	defer cancel()
++	values, err := common.RDB.Eval(
++		requestContext,
++		imageLoadWorkerBillingScript,
++		[]string{imageWorkerRelayRedisKey(requestID)},
++		strconv.Itoa(userID),
++		strconv.Itoa(tokenID),
++		requestID,
++	).StringSlice()
++	if err != nil {
++		return common.ImageWorkerBillingSummary{}, false, err
++	}
++	if len(values) == 1 && values[0] == "missing" {
++		return common.ImageWorkerBillingSummary{}, false, nil
++	}
++	if len(values) != 4 || values[0] != "ok" {
++		return common.ImageWorkerBillingSummary{}, false, errors.New("image worker billing outbox identity mismatch")
++	}
++	completedAt, completedAtErr := strconv.ParseInt(values[1], 10, 64)
++	netQuota, netQuotaErr := strconv.ParseInt(values[2], 10, 64)
++	summary := common.ImageWorkerBillingSummary{
++		CompletedAt: completedAt,
++		ModelName:   values[3],
++		NetQuota:    netQuota,
++	}
++	if completedAtErr != nil || netQuotaErr != nil || !validImageWorkerBillingSummary(summary) {
++		return common.ImageWorkerBillingSummary{}, false, errors.New("invalid image worker billing outbox")
++	}
++	return summary, true, nil
++}
++
++func imageWorkerRelayPath(path string) bool {
++	return path == "/v1/images/generations" || path == "/v1/images/edits"
++}
++
++func imageWorkerRelayHeaders(c *gin.Context) (ImageWorkerRelayBinding, bool) {
++	binding := ImageWorkerRelayBinding{
++		UserID:    c.GetInt("id"),
++		TokenID:   c.GetInt("token_id"),
++		JobID:     c.GetHeader(common.ImageWorkerJobIdHeader),
++		AttemptID: c.GetHeader(common.ImageWorkerAttemptIdHeader),
++		RequestID: c.GetHeader(common.ImageWorkerRequestIdHeader),
++	}
++	present := binding.JobID != "" || binding.AttemptID != "" || binding.RequestID != ""
++	return binding, present
++}
++
++func clearImageWorkerRelayHeaders(c *gin.Context) {
++	c.Request.Header.Del(common.ImageWorkerJobIdHeader)
++	c.Request.Header.Del(common.ImageWorkerAttemptIdHeader)
++	c.Request.Header.Del(common.ImageWorkerRequestIdHeader)
++}
++
++func abortImageWorkerRelay(c *gin.Context, status int) {
++	c.Header("Cache-Control", "no-store")
++	c.JSON(status, gin.H{"error": gin.H{
++		"code":    "image_worker_relay_rejected",
++		"message": "image worker relay request rejected",
++		"type":    "new_api_error",
++	}})
++	c.Abort()
++}
++
++// ImageWorkerRelayBinding consumes a pre-registered Worker attempt after
++// TokenAuth has established the authoritative user and Token identities.
++// Requests without the dedicated headers retain the ordinary image API path.
++func ImageWorkerRelayBindingAuth() gin.HandlerFunc {
++	return func(c *gin.Context) {
++		binding, present := imageWorkerRelayHeaders(c)
++		if !present {
++			c.Next()
++			return
++		}
++		if !imageWorkerRelayPath(c.Request.URL.Path) || !IsValidImageWorkerRelayBinding(binding) {
++			clearImageWorkerRelayHeaders(c)
++			abortImageWorkerRelay(c, http.StatusUnauthorized)
++			return
++		}
++		consumed, err := consumeImageWorkerRelayBinding(c.Request.Context(), binding)
++		if err != nil {
++			clearImageWorkerRelayHeaders(c)
++			abortImageWorkerRelay(c, http.StatusServiceUnavailable)
++			return
++		}
++		if !consumed {
++			clearImageWorkerRelayHeaders(c)
++			abortImageWorkerRelay(c, http.StatusUnauthorized)
++			return
++		}
++
++		clearImageWorkerRelayHeaders(c)
++		c.Set(common.ImageWorkerRelayContextKey, true)
++		c.Set(common.RequestIdKey, binding.RequestID)
++		requestContext := context.WithValue(c.Request.Context(), common.RequestIdKey, binding.RequestID)
++		c.Request = c.Request.WithContext(requestContext)
++		c.Header(common.RequestIdKey, binding.RequestID)
++		// Keep this marker on every controlled failure until ImageHelper enters
++		// adaptor.DoRequest. At that boundary the request may have reached an
++		// upstream and the marker is removed permanently.
++		c.Header(common.ImageRelayStateHeader, common.ImageRelayStateNotForwarded)
++		c.Next()
++	}
++}
++
+ func ImageInternalRateLimit() gin.HandlerFunc {
+ 	return func(c *gin.Context) {
+ 		if !common.RedisEnabled || common.RDB == nil {
+diff --git a/middleware/image_integration_test.go b/middleware/image_integration_test.go
+index 019e6d32..a7438075 100644
+--- a/middleware/image_integration_test.go
++++ b/middleware/image_integration_test.go
+@@ -412,3 +412,220 @@ func TestImageSessionAuthUsesLiveDatabaseWithoutUserHeader(t *testing.T) {
+ 	router.ServeHTTP(disabledRecorder, disabledRequest)
+ 	require.Equal(t, http.StatusForbidden, disabledRecorder.Code)
+ }
++
++func testImageWorkerRelayBinding() ImageWorkerRelayBinding {
++	return ImageWorkerRelayBinding{
++		UserID:    7,
++		TokenID:   42,
++		JobID:     "0198b4cc-f390-7e10-8d4f-04ecf16f3d17",
++		AttemptID: "0198b4cc-f390-7e10-8d4f-04ecf16f3d18",
++		RequestID: "img_0198b4cc-f390-7e10-8d4f-04ecf16f3d19",
++	}
++}
++
++func imageWorkerRelayRequest(path string, binding ImageWorkerRelayBinding) *http.Request {
++	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt-image-1"}`))
++	request.Header.Set(common.ImageWorkerJobIdHeader, binding.JobID)
++	request.Header.Set(common.ImageWorkerAttemptIdHeader, binding.AttemptID)
++	request.Header.Set(common.ImageWorkerRequestIdHeader, binding.RequestID)
++	return request
++}
++
++func imageWorkerRelayRouter(t *testing.T, handler gin.HandlerFunc) *gin.Engine {
++	t.Helper()
++	router := gin.New()
++	router.Use(RequestId())
++	router.Use(func(c *gin.Context) {
++		c.Set("id", 7)
++		c.Set("token_id", 42)
++		c.Next()
++	})
++	router.Use(ImageWorkerRelayBindingAuth())
++	router.POST("/v1/images/generations", handler)
++	router.POST("/v1/images/edits", handler)
++	router.POST("/v1/chat/completions", handler)
++	return router
++}
++
++func TestImageWorkerRelayBindingIsIdempotentBeforeUseAndConsumedOnce(t *testing.T) {
++	client, _, _ := setupImageHMACTest(t)
++	binding := testImageWorkerRelayBinding()
++
++	registered, err := RegisterImageWorkerRelayBinding(context.Background(), binding)
++	require.NoError(t, err)
++	require.True(t, registered)
++	registered, err = RegisterImageWorkerRelayBinding(context.Background(), binding)
++	require.NoError(t, err)
++	require.True(t, registered)
++
++	mismatched := binding
++	mismatched.AttemptID = "0198b4cc-f390-7e10-8d4f-04ecf16f3d20"
++	registered, err = RegisterImageWorkerRelayBinding(context.Background(), mismatched)
++	require.NoError(t, err)
++	assert.False(t, registered)
++
++	called := 0
++	router := imageWorkerRelayRouter(t, func(c *gin.Context) {
++		called++
++		assert.True(t, c.GetBool(common.ImageWorkerRelayContextKey))
++		assert.Equal(t, binding.RequestID, c.GetString(common.RequestIdKey))
++		assert.Equal(t, binding.RequestID, c.Request.Context().Value(common.RequestIdKey))
++		assert.Empty(t, c.GetHeader(common.ImageWorkerJobIdHeader))
++		assert.Empty(t, c.GetHeader(common.ImageWorkerAttemptIdHeader))
++		assert.Empty(t, c.GetHeader(common.ImageWorkerRequestIdHeader))
++		assert.Equal(t, common.ImageRelayStateNotForwarded, c.Writer.Header().Get(common.ImageRelayStateHeader))
++		c.Status(http.StatusNoContent)
++	})
++
++	first := httptest.NewRecorder()
++	router.ServeHTTP(first, imageWorkerRelayRequest("/v1/images/generations", binding))
++	require.Equal(t, http.StatusNoContent, first.Code)
++	assert.Equal(t, binding.RequestID, first.Header().Get(common.RequestIdKey))
++	assert.Equal(t, common.ImageRelayStateNotForwarded, first.Header().Get(common.ImageRelayStateHeader))
++	assert.Equal(t, 1, called)
++
++	second := httptest.NewRecorder()
++	router.ServeHTTP(second, imageWorkerRelayRequest("/v1/images/generations", binding))
++	require.Equal(t, http.StatusUnauthorized, second.Code)
++	assert.NotEqual(t, binding.RequestID, second.Header().Get(common.RequestIdKey))
++	assert.Empty(t, second.Header().Get(common.ImageRelayStateHeader))
++	assert.Equal(t, 1, called)
++
++	keys, err := client.Keys(context.Background(), "image-worker:relay:*").Result()
++	require.NoError(t, err)
++	require.Len(t, keys, 1)
++	assert.Equal(t, "consumed", client.HGet(context.Background(), keys[0], "state").Val())
++}
++
++func TestImageWorkerBillingOutboxIsRecoverableAndImmutable(t *testing.T) {
++	client, _, _ := setupImageHMACTest(t)
++	binding := testImageWorkerRelayBinding()
++	registered, err := RegisterImageWorkerRelayBinding(context.Background(), binding)
++	require.NoError(t, err)
++	require.True(t, registered)
++	consumed, err := consumeImageWorkerRelayBinding(context.Background(), binding)
++	require.NoError(t, err)
++	require.True(t, consumed)
++
++	summary := common.ImageWorkerBillingSummary{
++		CompletedAt: 1_700_000_000,
++		ModelName:   "gpt-image-1",
++		NetQuota:    123,
++	}
++	completed, err := CompleteImageWorkerBilling(
++		context.Background(),
++		binding.RequestID,
++		binding.UserID,
++		binding.TokenID,
++		summary,
++	)
++	require.NoError(t, err)
++	require.True(t, completed)
++
++	loaded, found, err := LoadImageWorkerBilling(
++		context.Background(),
++		binding.RequestID,
++		binding.UserID,
++		binding.TokenID,
++	)
++	require.NoError(t, err)
++	require.True(t, found)
++	assert.Equal(t, summary, loaded)
++	key := imageWorkerRelayRedisKey(binding.RequestID)
++	assert.Greater(t, client.TTL(context.Background(), key).Val(), 6*24*time.Hour)
++
++	completed, err = CompleteImageWorkerBilling(
++		context.Background(),
++		binding.RequestID,
++		binding.UserID,
++		binding.TokenID,
++		summary,
++	)
++	require.NoError(t, err)
++	assert.True(t, completed)
++	changed := summary
++	changed.NetQuota++
++	completed, err = CompleteImageWorkerBilling(
++		context.Background(),
++		binding.RequestID,
++		binding.UserID,
++		binding.TokenID,
++		changed,
++	)
++	require.NoError(t, err)
++	assert.False(t, completed)
++
++	_, _, err = LoadImageWorkerBilling(
++		context.Background(),
++		binding.RequestID,
++		binding.UserID+1,
++		binding.TokenID,
++	)
++	require.Error(t, err)
++}
++
++func TestImageWorkerRelayBindingRejectsPartialAndWrongPathWithoutConsuming(t *testing.T) {
++	setupImageHMACTest(t)
++	binding := testImageWorkerRelayBinding()
++	registered, err := RegisterImageWorkerRelayBinding(context.Background(), binding)
++	require.NoError(t, err)
++	require.True(t, registered)
++
++	router := imageWorkerRelayRouter(t, func(c *gin.Context) { c.Status(http.StatusNoContent) })
++	wrongPath := httptest.NewRecorder()
++	router.ServeHTTP(wrongPath, imageWorkerRelayRequest("/v1/chat/completions", binding))
++	require.Equal(t, http.StatusUnauthorized, wrongPath.Code)
++
++	partialRequest := httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
++	partialRequest.Header.Set(common.ImageWorkerRequestIdHeader, binding.RequestID)
++	partial := httptest.NewRecorder()
++	router.ServeHTTP(partial, partialRequest)
++	require.Equal(t, http.StatusUnauthorized, partial.Code)
++
++	valid := httptest.NewRecorder()
++	router.ServeHTTP(valid, imageWorkerRelayRequest("/v1/images/edits", binding))
++	require.Equal(t, http.StatusNoContent, valid.Code)
++}
++
++func TestOrdinaryImageRelayDoesNotRequireWorkerBinding(t *testing.T) {
++	setupImageHMACTest(t)
++	router := imageWorkerRelayRouter(t, func(c *gin.Context) {
++		assert.False(t, c.GetBool(common.ImageWorkerRelayContextKey))
++		assert.Empty(t, c.Writer.Header().Get(common.ImageRelayStateHeader))
++		c.Status(http.StatusNoContent)
++	})
++	recorder := httptest.NewRecorder()
++	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil))
++	require.Equal(t, http.StatusNoContent, recorder.Code)
++	assert.NotEmpty(t, recorder.Header().Get(common.RequestIdKey))
++	assert.Empty(t, recorder.Header().Get(common.ImageRelayStateHeader))
++}
++
++func TestImageWorkerPreDispatchMarkerIsIndependentOfErrorStatus(t *testing.T) {
++	statuses := []int{
++		http.StatusRequestTimeout,
++		http.StatusTooManyRequests,
++		http.StatusBadGateway,
++		http.StatusServiceUnavailable,
++	}
++	for index, status := range statuses {
++		t.Run(strconv.Itoa(status), func(t *testing.T) {
++			setupImageHMACTest(t)
++			binding := testImageWorkerRelayBinding()
++			binding.AttemptID = fmt.Sprintf("0198b4cc-f390-7e10-8d4f-04ecf16f3d%02x", 32+index)
++			binding.RequestID = "img_" + binding.AttemptID
++			registered, err := RegisterImageWorkerRelayBinding(context.Background(), binding)
++			require.NoError(t, err)
++			require.True(t, registered)
++
++			router := imageWorkerRelayRouter(t, func(c *gin.Context) {
++				c.JSON(status, gin.H{"error": "controlled pre-dispatch failure"})
++			})
++			recorder := httptest.NewRecorder()
++			router.ServeHTTP(recorder, imageWorkerRelayRequest("/v1/images/generations", binding))
++			require.Equal(t, status, recorder.Code)
++			assert.Equal(t, common.ImageRelayStateNotForwarded, recorder.Header().Get(common.ImageRelayStateHeader))
++			assert.Equal(t, binding.RequestID, recorder.Header().Get(common.RequestIdKey))
++		})
++	}
++}
+diff --git a/model/image_integration.go b/model/image_integration.go
+index d076bb76..f38b25a1 100644
+--- a/model/image_integration.go
++++ b/model/image_integration.go
+@@ -26,6 +26,18 @@ type ImageBillingSummary struct {
+ 	RefundQuota  int64
+ }
+ 
++// ImageBillingCompletion is a durable fence written only after a bound image
++// relay has finished all synchronous billing work. The composite primary key
++// also makes the completion write idempotent.
++type ImageBillingCompletion struct {
++	RequestID   string `gorm:"column:request_id;type:varchar(64);primaryKey"`
++	UserID      int    `gorm:"column:user_id;primaryKey;autoIncrement:false"`
++	TokenID     int    `gorm:"column:token_id;primaryKey;autoIncrement:false"`
++	CompletedAt int64  `gorm:"column:completed_at;bigint;not null;index"`
++	ModelName   string `gorm:"column:model_name;type:varchar(255);not null"`
++	NetQuota    int64  `gorm:"column:net_quota;bigint;not null"`
++}
++
+ type ImageTokenMetadataRow struct {
+ 	ID             int    `json:"id"`
+ 	Name           string `json:"name"`
+@@ -124,21 +136,23 @@ func GetImageIntegrationTokenKey(userID int, tokenID int, now int64) (string, er
+ 	return row.Key, err
+ }
+ 
+-func RecordImageTokenKeyAccess(userID int, tokenID int, jobID string, requestID string, service string) error {
+-	if userID <= 0 || tokenID <= 0 || jobID == "" || requestID == "" || service == "" {
++func RecordImageTokenKeyAccess(userID int, tokenID int, jobID string, attemptID string, relayRequestID string, requestID string, service string) error {
++	if userID <= 0 || tokenID <= 0 || jobID == "" || attemptID == "" || relayRequestID == "" || requestID == "" || service == "" {
+ 		return errors.New("invalid image token key audit")
+ 	}
+ 	if LOG_DB == nil {
+ 		return errors.New("log database is unavailable")
+ 	}
+ 	other, err := common.Marshal(map[string]interface{}{
+-		"action":     "image.token_key.access",
+-		"event":      "security_audit",
+-		"job_id":     jobID,
+-		"request_id": requestID,
+-		"service":    service,
+-		"token_id":   tokenID,
+-		"user_id":    userID,
++		"action":           "image.token_key.access",
++		"attempt_id":       attemptID,
++		"event":            "security_audit",
++		"job_id":           jobID,
++		"relay_request_id": relayRequestID,
++		"request_id":       requestID,
++		"service":          service,
++		"token_id":         tokenID,
++		"user_id":          userID,
+ 	})
+ 	if err != nil {
+ 		return err
+@@ -316,10 +330,60 @@ func ImageTokenEffectiveStatus(token *Token, now int64) string {
+ 	}
+ }
+ 
++func RecordImageBillingCompletion(
++	requestID string,
++	userID int,
++	tokenID int,
++	summary common.ImageWorkerBillingSummary,
++) error {
++	if requestID == "" || userID <= 0 || tokenID <= 0 || summary.CompletedAt <= 0 ||
++		summary.NetQuota < 0 || len(summary.ModelName) > 255 {
++		return errors.New("invalid billing completion identity")
++	}
++	if DB == nil {
++		return errors.New("database is unavailable")
++	}
++	completion := ImageBillingCompletion{
++		RequestID:   requestID,
++		UserID:      userID,
++		TokenID:     tokenID,
++		CompletedAt: summary.CompletedAt,
++		ModelName:   summary.ModelName,
++		NetQuota:    summary.NetQuota,
++	}
++	if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&completion).Error; err != nil {
++		return err
++	}
++	var stored ImageBillingCompletion
++	if err := DB.Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
++		First(&stored).Error; err != nil {
++		return err
++	}
++	if stored.CompletedAt != completion.CompletedAt || stored.ModelName != completion.ModelName ||
++		stored.NetQuota != completion.NetQuota {
++		return errors.New("billing completion already has different values")
++	}
++	return nil
++}
++
+ func LookupImageBilling(requestID string, userID int, tokenID int) (ImageBillingSummary, error) {
+ 	if requestID == "" || userID <= 0 || tokenID <= 0 {
+ 		return ImageBillingSummary{}, errors.New("invalid billing lookup identity")
+ 	}
++	if DB == nil {
++		return ImageBillingSummary{}, errors.New("database is unavailable")
++	}
++	var completions []ImageBillingCompletion
++	err := DB.Select("completed_at", "model_name", "net_quota").
++		Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
++		Limit(1).
++		Find(&completions).Error
++	if err != nil {
++		return ImageBillingSummary{}, err
++	}
++	if len(completions) == 0 {
++		return ImageBillingSummary{}, nil
++	}
+ 	if LOG_DB == nil {
+ 		return ImageBillingSummary{}, errors.New("log database is unavailable")
+ 	}
+@@ -331,7 +395,7 @@ func LookupImageBilling(requestID string, userID int, tokenID int) (ImageBilling
+ 		Type      int
+ 	}
+ 	var rows []billingRow
+-	err := LOG_DB.Model(&Log{}).
++	err = LOG_DB.Model(&Log{}).
+ 		Select("type", "quota", "model_name", "created_at").
+ 		Where("request_id = ? AND user_id = ? AND token_id = ?", requestID, userID, tokenID).
+ 		Where("type IN ?", []int{LogTypeConsume, LogTypeRefund}).
+@@ -345,39 +409,52 @@ func LookupImageBilling(requestID string, userID int, tokenID int) (ImageBilling
+ 		return ImageBillingSummary{}, errors.New("too many billing rows for request")
+ 	}
+ 
+-	summary := ImageBillingSummary{}
++	completion := completions[0]
++	summary := ImageBillingSummary{
++		ConsumeQuota: completion.NetQuota,
++		CreatedAt:    completion.CompletedAt,
++		Found:        true,
++		ModelName:    completion.ModelName,
++		NetQuota:     completion.NetQuota,
++	}
++	if len(rows) == 0 {
++		return summary, nil
++	}
++	logged := ImageBillingSummary{CreatedAt: completion.CompletedAt, Found: true}
+ 	for _, row := range rows {
+ 		if row.Quota < 0 {
+ 			return ImageBillingSummary{}, errors.New("negative billing quota")
+ 		}
+ 		if row.ModelName != "" {
+-			if summary.ModelName != "" && summary.ModelName != row.ModelName {
++			if logged.ModelName != "" && logged.ModelName != row.ModelName {
+ 				return ImageBillingSummary{}, errors.New("inconsistent billing models")
+ 			}
+-			summary.ModelName = row.ModelName
++			logged.ModelName = row.ModelName
+ 		}
+-		if summary.CreatedAt == 0 || row.CreatedAt < summary.CreatedAt {
+-			summary.CreatedAt = row.CreatedAt
++		if logged.CreatedAt == 0 || row.CreatedAt < logged.CreatedAt {
++			logged.CreatedAt = row.CreatedAt
+ 		}
+ 		switch row.Type {
+ 		case LogTypeConsume:
+-			if row.Quota > math.MaxInt64-summary.ConsumeQuota {
++			if row.Quota > math.MaxInt64-logged.ConsumeQuota {
+ 				return ImageBillingSummary{}, fmt.Errorf("consume quota overflow")
+ 			}
+-			summary.ConsumeQuota += row.Quota
++			logged.ConsumeQuota += row.Quota
+ 		case LogTypeRefund:
+-			if row.Quota > math.MaxInt64-summary.RefundQuota {
++			if row.Quota > math.MaxInt64-logged.RefundQuota {
+ 				return ImageBillingSummary{}, fmt.Errorf("refund quota overflow")
+ 			}
+-			summary.RefundQuota += row.Quota
++			logged.RefundQuota += row.Quota
+ 		}
+ 	}
+ 
+-	summary.Found = len(rows) > 0
+-	if summary.ConsumeQuota > summary.RefundQuota {
+-		summary.NetQuota = summary.ConsumeQuota - summary.RefundQuota
++	if logged.ConsumeQuota > logged.RefundQuota {
++		logged.NetQuota = logged.ConsumeQuota - logged.RefundQuota
++	}
++	if logged.NetQuota != completion.NetQuota {
++		return ImageBillingSummary{}, errors.New("billing logs do not match completion")
+ 	}
+-	return summary, nil
++	return logged, nil
+ }
+ 
+ func ImageBillingTime(createdAt int64) *time.Time {
+diff --git a/model/main.go b/model/main.go
+index 76f98a59..fd5908c1 100644
+--- a/model/main.go
++++ b/model/main.go
+@@ -297,6 +297,7 @@ func migrateDB() error {
+ 		&SystemInstance{},
+ 		&SystemTask{},
+ 		&SystemTaskLock{},
++		&ImageBillingCompletion{},
+ 		&CasbinRule{},
+ 		&AuthzRole{},
+ 	)
+@@ -351,6 +352,7 @@ func migrateDBFast() error {
+ 		{&SystemInstance{}, "SystemInstance"},
+ 		{&SystemTask{}, "SystemTask"},
+ 		{&SystemTaskLock{}, "SystemTaskLock"},
++		{&ImageBillingCompletion{}, "ImageBillingCompletion"},
+ 	}
+ 	// 动态计算migration数量，确保errChan缓冲区足够大
+ 	errChan := make(chan error, len(migrations))
+diff --git a/relay/channel/api_request.go b/relay/channel/api_request.go
+index f2601600..3d36f593 100644
+--- a/relay/channel/api_request.go
++++ b/relay/channel/api_request.go
+@@ -474,7 +474,16 @@ func sendPingData(c *gin.Context, mutex *sync.Mutex) error {
+ func DoRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
+ 	return doRequest(c, req, info)
+ }
++
++func bindImageWorkerRequestContext(c *gin.Context, req *http.Request) *http.Request {
++	if c.GetBool(common2.ImageWorkerRelayContextKey) {
++		return req.WithContext(c.Request.Context())
++	}
++	return req
++}
++
+ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
++	req = bindImageWorkerRequestContext(c, req)
+ 	var client *http.Client
+ 	var err error
+ 	if info.ChannelSetting.Proxy != "" {
+diff --git a/relay/channel/image_worker_request_test.go b/relay/channel/image_worker_request_test.go
+new file mode 100644
+index 00000000..ea3f72f4
+--- /dev/null
++++ b/relay/channel/image_worker_request_test.go
+@@ -0,0 +1,43 @@
++package channel
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	common2 "github.com/QuantumNous/new-api/common"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestImageWorkerOutboundRequestFollowsGinCancellation(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	parent, cancel := context.WithCancel(context.Background())
++	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
++	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil).WithContext(parent)
++	ctx.Set(common2.ImageWorkerRelayContextKey, true)
++
++	request, err := http.NewRequest(http.MethodPost, "https://upstream.example/v1/images/generations", strings.NewReader(`{}`))
++	require.NoError(t, err)
++	request = bindImageWorkerRequestContext(ctx, request)
++	cancel()
++	assert.True(t, errors.Is(request.Context().Err(), context.Canceled))
++}
++
++func TestOrdinaryRelayRequestKeepsExistingContextBehavior(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	parent, cancel := context.WithCancel(context.Background())
++	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
++	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(parent)
++
++	request, err := http.NewRequest(http.MethodPost, "https://upstream.example/v1/chat/completions", strings.NewReader(`{}`))
++	require.NoError(t, err)
++	request = bindImageWorkerRequestContext(ctx, request)
++	cancel()
++	assert.NoError(t, request.Context().Err())
++}
+diff --git a/relay/common/billing.go b/relay/common/billing.go
+index 3971426b..c7eacdd4 100644
+--- a/relay/common/billing.go
++++ b/relay/common/billing.go
+@@ -10,8 +10,9 @@ type BillingSettler interface {
+ 	Settle(actualQuota int) error
+ 
+ 	// Refund 退还所有预扣费额度（资金来源 + 令牌），幂等安全。
+-	// 通过 gopool 异步执行。如果已经结算或退款则不做任何操作。
+-	Refund(c *gin.Context)
++	// 普通请求通过 gopool 异步执行；受控图片请求在分发后同步执行，确保
++	// completion marker 不会先于退款落库。如果已经结算或退款则不做任何操作。
++	Refund(c *gin.Context) error
+ 
+ 	// NeedsRefund 返回会话是否存在需要退还的预扣状态（未结算且未退款）。
+ 	NeedsRefund() bool
+diff --git a/relay/image_handler.go b/relay/image_handler.go
+index 52aa3e78..fada97df 100644
+--- a/relay/image_handler.go
++++ b/relay/image_handler.go
+@@ -2,6 +2,7 @@ package relay
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -20,6 +21,60 @@ import (
+ 	"github.com/gin-gonic/gin"
+ )
+ 
++// A 160 MiB JSON envelope accommodates one maximally allowed 100 MiB output
++// after base64 expansion while keeping a malicious aggregate response bounded.
++const imageWorkerMaxResponseBytes int64 = 160 * 1024 * 1024
++
++type imageWorkerResponseBody struct {
++	body      io.ReadCloser
++	limit     int64
++	remaining int64
++}
++
++func (body *imageWorkerResponseBody) Read(target []byte) (int, error) {
++	if body.remaining == 0 {
++		var probe [1]byte
++		count, err := body.body.Read(probe[:])
++		if count > 0 {
++			return 0, &http.MaxBytesError{Limit: body.limit}
++		}
++		return 0, err
++	}
++	if int64(len(target)) > body.remaining+1 {
++		target = target[:body.remaining+1]
++	}
++	count, err := body.body.Read(target)
++	if int64(count) > body.remaining {
++		allowed := int(body.remaining)
++		body.remaining = 0
++		return allowed, &http.MaxBytesError{Limit: body.limit}
++	}
++	body.remaining -= int64(count)
++	return count, err
++}
++
++func (body *imageWorkerResponseBody) Close() error {
++	return body.body.Close()
++}
++
++func protectImageWorkerResponse(c *gin.Context, info *relaycommon.RelayInfo, response *http.Response) error {
++	if !c.GetBool(common.ImageWorkerRelayContextKey) || info.IsStream {
++		return nil
++	}
++	if response == nil || response.Body == nil {
++		return errors.New("image worker response is unavailable")
++	}
++	if response.ContentLength > imageWorkerMaxResponseBytes {
++		return &http.MaxBytesError{Limit: imageWorkerMaxResponseBytes}
++	}
++	response.Body = &imageWorkerResponseBody{
++		body:      response.Body,
++		limit:     imageWorkerMaxResponseBytes,
++		remaining: imageWorkerMaxResponseBytes,
++	}
++	return nil
++}
++
+ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
+ 	info.InitChannelMeta(c)
+ 
+@@ -90,6 +145,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
+ 
+ 	statusCodeMappingStr := c.GetString("status_code_mapping")
+ 
++	markImageWorkerRelayDispatched(c)
+ 	resp, err := adaptor.DoRequest(c, info, requestBody)
+ 	if err != nil {
+ 		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+@@ -98,6 +154,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
+ 	if resp != nil {
+ 		httpResp = resp.(*http.Response)
+ 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
++		if err := protectImageWorkerResponse(c, info, httpResp); err != nil {
++			service.CloseResponseBodyGracefully(httpResp)
++			return types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
++		}
+ 		if httpResp.StatusCode != http.StatusOK {
+ 			if httpResp.StatusCode == http.StatusCreated && info.ApiType == constant.APITypeReplicate {
+ 				// replicate channel returns 201 Created when using Prefer: wait, treat it as success.
+@@ -160,3 +220,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
+ 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
+ 	return nil
+ }
++
++func markImageWorkerRelayDispatched(c *gin.Context) {
++	if c.GetBool(common.ImageWorkerRelayContextKey) {
++		c.Set(common.ImageWorkerDispatchedKey, true)
++		c.Writer.Header().Del(common.ImageRelayStateHeader)
++	}
++}
+diff --git a/relay/image_worker_relay_test.go b/relay/image_worker_relay_test.go
+new file mode 100644
+index 00000000..e58bd0dd
+--- /dev/null
++++ b/relay/image_worker_relay_test.go
+@@ -0,0 +1,69 @@
++package relay
++
++import (
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestImageWorkerRelayDropsNotForwardedMarkerAtDispatchBoundary(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	recorder := httptest.NewRecorder()
++	ctx, _ := gin.CreateTestContext(recorder)
++	ctx.Set(common.ImageWorkerRelayContextKey, true)
++	ctx.Header(common.ImageRelayStateHeader, common.ImageRelayStateNotForwarded)
++
++	markImageWorkerRelayDispatched(ctx)
++
++	assert.Empty(t, recorder.Header().Get(common.ImageRelayStateHeader))
++	assert.True(t, ctx.GetBool(common.ImageWorkerDispatchedKey))
++}
++
++func TestOrdinaryImageRelayCannotMutateRelayStateHeader(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	recorder := httptest.NewRecorder()
++	ctx, _ := gin.CreateTestContext(recorder)
++	ctx.Header(common.ImageRelayStateHeader, "ordinary-value")
++
++	markImageWorkerRelayDispatched(ctx)
++
++	assert.Equal(t, "ordinary-value", recorder.Header().Get(common.ImageRelayStateHeader))
++	assert.False(t, ctx.GetBool(common.ImageWorkerDispatchedKey))
++}
++
++func TestImageWorkerResponseBodyFailsAtHardLimit(t *testing.T) {
++	body := &imageWorkerResponseBody{
++		body:      io.NopCloser(strings.NewReader("12345")),
++		limit:     3,
++		remaining: 3,
++	}
++	data, err := io.ReadAll(body)
++	var maximumError *http.MaxBytesError
++	require.True(t, errors.As(err, &maximumError))
++	assert.Equal(t, []byte("123"), data)
++	assert.Equal(t, int64(3), maximumError.Limit)
++}
++
++func TestImageWorkerResponseRejectsOversizedContentLengthBeforeRead(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
++	ctx.Set(common.ImageWorkerRelayContextKey, true)
++	response := &http.Response{
++		Body:          io.NopCloser(strings.NewReader("unused")),
++		ContentLength: imageWorkerMaxResponseBytes + 1,
++	}
++	err := protectImageWorkerResponse(ctx, &relaycommon.RelayInfo{}, response)
++	var maximumError *http.MaxBytesError
++	require.True(t, errors.As(err, &maximumError))
++	assert.Equal(t, imageWorkerMaxResponseBytes, maximumError.Limit)
++}
+diff --git a/router/relay-router.go b/router/relay-router.go
+index 17a13cad..45c866b5 100644
+--- a/router/relay-router.go
++++ b/router/relay-router.go
+@@ -70,6 +70,7 @@ func SetRelayRouter(router *gin.Engine) {
+ 	relayV1Router.Use(middleware.RouteTag("relay"))
+ 	relayV1Router.Use(middleware.SystemPerformanceCheck())
+ 	relayV1Router.Use(middleware.TokenAuth())
++	relayV1Router.Use(middleware.ImageWorkerRelayBindingAuth())
+ 	relayV1Router.Use(middleware.ModelRequestRateLimit())
+ 	{
+ 		// WebSocket 路由（统一到 Relay）
+diff --git a/service/billing_session.go b/service/billing_session.go
+index 32344eaf..6d7f8c92 100644
+--- a/service/billing_session.go
++++ b/service/billing_session.go
+@@ -1,6 +1,7 @@
+ package service
+ 
+ import (
++	"errors"
+ 	"fmt"
+ 	"net/http"
+ 	"strings"
+@@ -78,12 +79,13 @@ func (s *BillingSession) Settle(actualQuota int) error {
+ 	return tokenErr
+ }
+ 
+-// Refund 退还所有预扣费，幂等安全，异步执行。
+-func (s *BillingSession) Refund(c *gin.Context) {
++// Refund 退还所有预扣费，幂等安全。普通请求异步执行；已经进入上游
++// DoRequest 的受控图片请求同步执行，以便请求完成标记晚于退款落库。
++func (s *BillingSession) Refund(c *gin.Context) error {
+ 	s.mu.Lock()
+ 	if s.settled || s.refunded || !s.needsRefundLocked() {
+ 		s.mu.Unlock()
+-		return
++		return nil
+ 	}
+ 	s.refunded = true
+ 	s.mu.Unlock()
+@@ -103,23 +105,33 @@ func (s *BillingSession) Refund(c *gin.Context) {
+ 	subscriptionId := s.relayInfo.SubscriptionId
+ 	funding := s.funding
+ 
+-	gopool.Go(func() {
++	refund := func() error {
++		var refundErrors []error
+ 		// 1) 退还资金来源
+ 		if err := funding.Refund(); err != nil {
+ 			common.SysLog("error refunding billing source: " + err.Error())
++			refundErrors = append(refundErrors, err)
+ 		}
+ 		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
+ 			if err := model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved)); err != nil {
+ 				common.SysLog("error refunding subscription extra reserved quota: " + err.Error())
++				refundErrors = append(refundErrors, err)
+ 			}
+ 		}
+ 		// 2) 退还令牌额度
+ 		if tokenConsumed > 0 && !isPlayground {
+ 			if err := model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed); err != nil {
+ 				common.SysLog("error refunding token quota: " + err.Error())
++				refundErrors = append(refundErrors, err)
+ 			}
+ 		}
+-	})
++		return errors.Join(refundErrors...)
++	}
++	if c != nil && c.GetBool(common.ImageWorkerRelayContextKey) && c.GetBool(common.ImageWorkerDispatchedKey) {
++		return refund()
++	}
++	gopool.Go(func() { _ = refund() })
++	return nil
+ }
+ 
+ // NeedsRefund 返回是否存在需要退还的预扣状态。
+diff --git a/service/billing_session_image_test.go b/service/billing_session_image_test.go
+new file mode 100644
+index 00000000..403adc63
+--- /dev/null
++++ b/service/billing_session_image_test.go
+@@ -0,0 +1,111 @@
++package service
++
++import (
++	"errors"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++type imageRefundFunding struct {
++	refunded atomic.Bool
++}
++
++type blockingImageRefundFunding struct {
++	release <-chan struct{}
++	started chan<- struct{}
++}
++
++type failingImageRefundFunding struct{}
++
++func (*failingImageRefundFunding) Source() string       { return BillingSourceWallet }
++func (*failingImageRefundFunding) PreConsume(int) error { return nil }
++func (*failingImageRefundFunding) Settle(int) error     { return nil }
++func (*failingImageRefundFunding) Refund() error        { return errors.New("refund failed") }
++
++func (*blockingImageRefundFunding) Source() string       { return BillingSourceWallet }
++func (*blockingImageRefundFunding) PreConsume(int) error { return nil }
++func (*blockingImageRefundFunding) Settle(int) error     { return nil }
++func (f *blockingImageRefundFunding) Refund() error {
++	f.started <- struct{}{}
++	<-f.release
++	return nil
++}
++
++func (*imageRefundFunding) Source() string       { return BillingSourceWallet }
++func (*imageRefundFunding) PreConsume(int) error { return nil }
++func (*imageRefundFunding) Settle(int) error     { return nil }
++func (f *imageRefundFunding) Refund() error {
++	f.refunded.Store(true)
++	return nil
++}
++
++func TestDispatchedImageWorkerRefundCompletesBeforeReturn(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	funding := &imageRefundFunding{}
++	session := &BillingSession{
++		relayInfo:     &relaycommon.RelayInfo{UserId: 204, IsPlayground: true},
++		funding:       funding,
++		tokenConsumed: 1,
++	}
++	ctx, _ := gin.CreateTestContext(nil)
++	ctx.Set(common.ImageWorkerRelayContextKey, true)
++	ctx.Set(common.ImageWorkerDispatchedKey, true)
++
++	require.NoError(t, session.Refund(ctx))
++
++	assert.True(t, funding.refunded.Load())
++}
++
++func TestDispatchedImageWorkerRefundFailureIsReturned(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	session := &BillingSession{
++		relayInfo:     &relaycommon.RelayInfo{UserId: 206, IsPlayground: true},
++		funding:       &failingImageRefundFunding{},
++		tokenConsumed: 1,
++	}
++	ctx, _ := gin.CreateTestContext(nil)
++	ctx.Set(common.ImageWorkerRelayContextKey, true)
++	ctx.Set(common.ImageWorkerDispatchedKey, true)
++
++	require.Error(t, session.Refund(ctx))
++}
++
++func TestOrdinaryRefundRemainsAsynchronous(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	started := make(chan struct{}, 1)
++	release := make(chan struct{})
++	defer close(release)
++	session := &BillingSession{
++		relayInfo: &relaycommon.RelayInfo{UserId: 205, IsPlayground: true},
++		funding: &blockingImageRefundFunding{
++			started: started,
++			release: release,
++		},
++		tokenConsumed: 1,
++	}
++	ctx, _ := gin.CreateTestContext(nil)
++	returned := make(chan struct{})
++	go func() {
++		_ = session.Refund(ctx)
++		close(returned)
++	}()
++
++	select {
++	case <-returned:
++	case <-time.After(2 * time.Second):
++		t.Fatal("ordinary refund blocked the request path")
++	}
++	select {
++	case <-started:
++	case <-time.After(2 * time.Second):
++		t.Fatal("ordinary refund was not scheduled")
++	}
++}
+diff --git a/service/http.go b/service/http.go
+index d9818cfe..26ce560b 100644
+--- a/service/http.go
++++ b/service/http.go
+@@ -38,6 +38,9 @@ func ShouldCopyUpstreamHeader(c *gin.Context, k string, v []string) bool {
+ 		}
+ 		return false
+ 	}
++	if strings.EqualFold(k, common.ImageRelayStateHeader) {
++		return false
++	}
+ 	return true
+ }
+ 
+diff --git a/service/image_worker_header_test.go b/service/image_worker_header_test.go
+new file mode 100644
+index 00000000..62ab71af
+--- /dev/null
++++ b/service/image_worker_header_test.go
+@@ -0,0 +1,22 @@
++package service
++
++import (
++	"testing"
++
++	"github.com/QuantumNous/new-api/common"
++
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestImageRelayStateHeaderIsNeverCopiedFromUpstream(t *testing.T) {
++	assert.False(t, ShouldCopyUpstreamHeader(nil, common.ImageRelayStateHeader, []string{common.ImageRelayStateNotForwarded}))
++	assert.False(t, ShouldCopyUpstreamHeader(nil, "x-image-relay-state", []string{common.ImageRelayStateNotForwarded}))
++	assert.True(t, ShouldCopyUpstreamHeader(nil, "X-Test-Header", []string{"safe"}))
++}
++
++func TestUpstreamRequestIDStillUsesDedicatedContextField(t *testing.T) {
++	ctx, _ := gin.CreateTestContext(nil)
++	assert.False(t, ShouldCopyUpstreamHeader(ctx, common.RequestIdKey, []string{"upstream-id"}))
++	assert.Equal(t, "upstream-id", ctx.GetString(common.UpstreamRequestIdKey))
++}
+diff --git a/service/text_quota.go b/service/text_quota.go
+index 42385ca8..d89422c7 100644
+--- a/service/text_quota.go
++++ b/service/text_quota.go
+@@ -333,6 +333,18 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage)
+ 	return "openai"
+ }
+ 
++func finalizeImageWorkerBilling(ctx *gin.Context, netQuota int, modelName string) {
++	if ctx == nil || !ctx.GetBool(common.ImageWorkerRelayContextKey) ||
++		!ctx.GetBool(common.ImageWorkerDispatchedKey) || netQuota < 0 || len(modelName) > 255 {
++		return
++	}
++	ctx.Set(common.ImageWorkerBillingSummaryKey, common.ImageWorkerBillingSummary{
++		ModelName: modelName,
++		NetQuota:  int64(netQuota),
++	})
++	ctx.Set(common.ImageWorkerBillingFinalizedKey, true)
++}
++
+ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
+ 	originUsage := usage
+ 	if usage == nil {
+@@ -384,8 +396,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
+ 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
+ 	}
+ 
+-	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
+-		logger.LogError(ctx, "error settling billing: "+err.Error())
++	settlementErr := SettleBilling(ctx, relayInfo, summary.Quota)
++	if settlementErr != nil {
++		logger.LogError(ctx, "error settling billing: "+settlementErr.Error())
+ 	}
+ 
+ 	logModel := summary.ModelName
+@@ -489,6 +502,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
+ 		Group:            relayInfo.UsingGroup,
+ 		Other:            other,
+ 	})
++	if settlementErr == nil {
++		finalizeImageWorkerBilling(ctx, summary.Quota, logModel)
++	}
+ 	gopool.Go(func() {
+ 		perfmetrics.RecordRelaySample(relayInfo, true, int64(summary.CompletionTokens))
+ 	})
+diff --git a/service/violation_fee.go b/service/violation_fee.go
+index 45508856..8b12bf5c 100644
+--- a/service/violation_fee.go
++++ b/service/violation_fee.go
+@@ -159,6 +159,7 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
+ 		Group:          relayInfo.UsingGroup,
+ 		Other:          other,
+ 	})
++	finalizeImageWorkerBilling(ctx, feeQuota, relayInfo.OriginModelName)
+ 
+ 	return true
+ }

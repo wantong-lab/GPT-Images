@@ -232,7 +232,7 @@ describe('PostgreSQL integration', () => {
 		const userId = randomUUID();
 		const jobId = randomUUID();
 		const attemptId = randomUUID();
-		const requestId = `request-${randomUUID()}`;
+		const requestId = `img_${randomUUID()}`;
 		try {
 			await pool.query(
 				`INSERT INTO user_profiles
