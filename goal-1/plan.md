@@ -14,6 +14,8 @@
 - 首期不包含 1Panel 专属配置和异地备份实现。
 - 仓库只有 `bun.lock`，包管理器固定为 Bun；`package.json` 目标版本为 Bun 1.3.13。
 - 本机 Bun 1.1.38、Node 22.4.1 低于项目目标工具链，依赖更新和正式发布验证使用固定版本容器；本机构建只作为迁移前基线证据。
+- 独立部署规格只保存在 `.scratch/standalone-image-platform-integration/spec.md`，明确禁止创建或更新任何上游 Issue。
+- 当前部署基线已改为：平台先独立启动并生成初始化令牌/隔离服务密钥；New API 通过 durable candidate offer 与 `prepare -> commit -> ack` 配对。此前外部共享网络、bootstrap URL 和宿主机密钥文件仅是历史实现证据，不是目标契约。
 
 ## 开发团队
 
@@ -87,7 +89,7 @@
 | SSRF | URL schema、DNS/IP 校验、禁重定向、精确 origin |
 | New API 版本漂移 | 固定 commit，构建前校验，overlay 契约测试 |
 | 共享工作树冲突 | 目录所有权、一次一个根任务、每轮集成检查 |
-| SSO 首次配置闭环 | 必填 bootstrap 内网地址，两阶段 state 握手，错误配置仍可恢复 |
+| SSO 首次配置闭环 | 独立初始化令牌、候选 offer、版本化 `prepare -> commit -> ack`、受限 setup/recovery 会话和崩溃对账 |
 | New API Redis 缺失 | 集成路由 fail closed，不降级到进程内票据或 nonce |
 | 多次 attempt 计费不清 | attempt 独立 request_id，consume/refund 按 LOG_DB 汇总净值 |
 
@@ -97,6 +99,7 @@
 - PostgreSQL/Redis 集成测试和迁移往返验证。
 - New API Go 测试、前端 typecheck/build 和 overlay commit 校验。
 - Docker Compose config、镜像构建、健康检查和服务隔离检查。
+- `bun run test:acceptance` 从空卷构建固定 rc.20、两套独立数据库/Redis、确定性上游/计费和 Playwright 全流程。
 - Playwright 桌面/移动端截图和关键用户流程。
 - 关键安全扫描：Key、Authorization、内部路径、越权、CSRF、SSRF 和上传恶意样本。
 

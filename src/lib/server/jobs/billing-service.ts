@@ -39,7 +39,7 @@ export interface BillingSyncServiceOptions {
 	leaseId?: () => string;
 	logger: BillingSyncLogger;
 	repository: BillingRepository;
-	workerClientFor(baseUrl: string): BillingWorkerClient;
+	workerClientFor(baseUrl: string, integrationRevision: number): BillingWorkerClient;
 }
 
 export interface BillingSyncCycleResult {
@@ -193,21 +193,32 @@ export class BillingSyncService {
 		}
 	}
 
-	async #loadCurrentBaseUrl(): Promise<string | null> {
-		const result = await this.#database.query<{ value: unknown }>(
-			"SELECT value FROM app_settings WHERE key = 'new_api_internal_url'"
+	async #loadCurrentConfiguration(): Promise<Readonly<{ baseUrl: string; revision: number }> | null> {
+		const result = await this.#database.query<{ revision: unknown; value: unknown }>(
+			`SELECT revision::text, worker_url AS value
+			 FROM current_integration_configuration
+			 WHERE availability = 'available'`
 		);
-		if (result.rows.length !== 1 || typeof result.rows[0]?.value !== 'string') return null;
+		const row = result.rows[0];
+		const revision = typeof row?.revision === 'string' ? Number(row.revision) : Number.NaN;
+		if (
+			result.rows.length !== 1 ||
+			typeof row?.value !== 'string' ||
+			!Number.isSafeInteger(revision) ||
+			revision <= 0
+		) {
+			return null;
+		}
 		try {
-			return validateInternalBaseUrl(result.rows[0].value);
+			return { baseUrl: validateInternalBaseUrl(row.value), revision };
 		} catch {
 			return null;
 		}
 	}
 
 	async #executeCycle(): Promise<BillingSyncCycleResult> {
-		const baseUrl = await this.#loadCurrentBaseUrl();
-		if (!baseUrl) {
+		const configured = await this.#loadCurrentConfiguration();
+		if (!configured) {
 			this.#logger.warn(
 				{ component: 'billing-sync', event: 'billing.configuration_unavailable' },
 				'Billing synchronization is waiting for a valid internal endpoint'
@@ -231,7 +242,12 @@ export class BillingSyncService {
 				cursor += 1;
 				const claim = claims[index];
 				if (!claim) return;
-				outcomes[index] = await this.#processRecord(baseUrl, leaseId, claim);
+					outcomes[index] = await this.#processRecord(
+						configured.baseUrl,
+						configured.revision,
+						leaseId,
+						claim
+					);
 			}
 		};
 		await Promise.all(
@@ -248,12 +264,13 @@ export class BillingSyncService {
 
 	async #processRecord(
 		baseUrl: string,
+		integrationRevision: number,
 		leaseId: string,
 		claim: BillingClaim
 	): Promise<BillingRecordOutcome> {
 		let lookup;
 		try {
-			lookup = await this.#workerClientFor(baseUrl).lookupBilling({
+			lookup = await this.#workerClientFor(baseUrl, integrationRevision).lookupBilling({
 				requestId: claim.requestId,
 				tokenId: claim.tokenId,
 				userId: claim.newApiUserId

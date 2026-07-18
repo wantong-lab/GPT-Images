@@ -7,24 +7,16 @@ export const ADMIN_SETTING_KEYS = [
 	'per_user_queued_limit',
 	'worker_concurrency',
 	'max_outputs_per_job',
-	'generation_service_paused',
-	'new_api_public_url',
-	'new_api_internal_url'
+	'generation_service_paused'
 ] as const;
 
 export type AdminSettingKey = (typeof ADMIN_SETTING_KEYS)[number];
-export type PublicAdminSettingKey = Exclude<
-	AdminSettingKey,
-	'new_api_public_url' | 'new_api_internal_url'
->;
-export type NewApiSettingKey = 'new_api_public_url' | 'new_api_internal_url';
+export type PublicAdminSettingKey = AdminSettingKey;
 
 export interface AdminSettings {
 	default_quota_bytes: number;
 	generation_service_paused: boolean;
 	max_outputs_per_job: number;
-	new_api_internal_url?: string | null;
-	new_api_public_url?: string | null;
 	per_user_queued_limit: number;
 	per_user_running_limit: number;
 	retention_days: number;
@@ -34,6 +26,16 @@ export interface AdminSettings {
 export interface AdminSettingsResponse {
 	settings: AdminSettings;
 	sso?: { hmac_configured: boolean };
+}
+
+export interface AdminIntegrationAddressesResponse {
+	availability: 'available' | 'unavailable' | 'unknown';
+	candidate_phase: 'awaiting_ack' | 'committing' | 'draft' | 'failed' | 'none' | 'prepared' | 'probing';
+	candidate_version: number;
+	current_revision: number | null;
+	new_api_public_url: string | null;
+	new_api_web_url: string | null;
+	new_api_worker_url: string | null;
 }
 
 export interface AdminModel {

@@ -17,15 +17,15 @@ describe('server config', () => {
 		expect(() => parseConfig({ APP_ORIGIN: 'http://images.example', NODE_ENV: 'production' })).toThrow();
 	});
 
-	it('normalizes safe origins and rejects dangerous bootstrap URLs', () => {
+	it('normalizes safe origins and rejects dangerous pairing agent URLs', () => {
 		expect(
 			parseConfig({
 				APP_ORIGIN: 'https://Images.Example:443',
-				NEW_API_BOOTSTRAP_INTERNAL_URL: 'http://new-api:3000'
+				IMAGE_PAIRING_AGENT_URL: 'http://pairing-agent:3100'
 			})
 		).toMatchObject({
 			appOrigin: 'https://images.example',
-			newApiBootstrapInternalUrl: 'http://new-api:3000'
+			imagePairingAgentUrl: 'http://pairing-agent:3100'
 		});
 
 		for (const value of [
@@ -35,7 +35,7 @@ describe('server config', () => {
 			'http://169.254.169.254:3000',
 			'https://new-api:3000/path?query=1'
 		]) {
-			expect(() => parseConfig({ NEW_API_BOOTSTRAP_INTERNAL_URL: value }), value).toThrow();
+			expect(() => parseConfig({ IMAGE_PAIRING_AGENT_URL: value }), value).toThrow();
 		}
 	});
 

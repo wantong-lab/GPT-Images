@@ -77,6 +77,7 @@ describe('New API HMAC client', () => {
 			fixture.path ?? '',
 			timestamp,
 			fixture.nonce ?? '',
+			fixture.revision ?? '',
 			body
 		);
 
@@ -101,6 +102,7 @@ describe('New API HMAC client', () => {
 			nonce: () => nonce,
 			now: () => 1_700_000_000_999,
 			resolver,
+			revision: 7,
 			secretFile: secret.path,
 			service: 'web',
 			transport
@@ -115,12 +117,22 @@ describe('New API HMAC client', () => {
 			serverName: 'new-api'
 		});
 		expect(captured?.headers['X-Image-Service']).toBe('web');
+		expect(captured?.headers['X-Image-Integration-Revision']).toBe('7');
 		expect(captured?.headers['X-Image-Timestamp']).toBe('1700000000');
 		expect(captured?.headers['X-Image-Nonce']).toBe(nonce);
 
 		const body = Buffer.from('{"user_id":7}');
 		const expectedSignature = createHmac('sha256', secret.value)
-			.update(canonicalHmacRequest('POST', '/api/image-internal/v1/users/verify', 1_700_000_000, nonce, body))
+				.update(
+					canonicalHmacRequest(
+						'POST',
+						'/api/image-internal/v1/users/verify',
+						1_700_000_000,
+						nonce,
+						7,
+						body
+					)
+				)
 			.digest('hex');
 		expect(captured?.body).toEqual(body);
 		expect(captured?.headers['X-Image-Signature']).toBe(expectedSignature);
@@ -134,6 +146,7 @@ describe('New API HMAC client', () => {
 			nonce: () => nonce,
 			now: () => 1_700_000_000_000,
 			resolver,
+			revision: 7,
 			secretFile: secret.path,
 			service: 'worker',
 			transport: async (request) => {
@@ -158,6 +171,7 @@ describe('New API HMAC client', () => {
 				{ address: '10.0.0.2', family: 4 },
 				{ address: '203.0.113.2', family: 4 }
 			],
+			revision: 7,
 			secretFile: secret.path,
 			service: 'web',
 			transport
@@ -172,6 +186,7 @@ describe('New API HMAC client', () => {
 		const web = new NewApiHmacClient({
 			baseUrl: 'http://new-api:3000',
 			resolver,
+			revision: 7,
 			secretFile: secret.path,
 			service: 'web',
 			transport
@@ -179,6 +194,7 @@ describe('New API HMAC client', () => {
 		const worker = new NewApiHmacClient({
 			baseUrl: 'http://new-api:3000',
 			resolver,
+			revision: 7,
 			secretFile: secret.path,
 			service: 'worker',
 			transport
@@ -197,6 +213,7 @@ describe('New API HMAC client', () => {
 		const worker = new NewApiHmacClient({
 			baseUrl: 'http://new-api:3000',
 			resolver,
+			revision: 7,
 			secretFile: secret.path,
 			service: 'worker',
 			transport: async () => ({
@@ -222,6 +239,7 @@ describe('New API HMAC client', () => {
 		const unknownCode = new NewApiHmacClient({
 			baseUrl: 'http://new-api:3000',
 			resolver,
+			revision: 7,
 			secretFile: secret.path,
 			service: 'worker',
 			transport: async () => ({
@@ -241,6 +259,7 @@ describe('New API HMAC client', () => {
 		const client = new NewApiHmacClient({
 			baseUrl: 'http://new-api:3000',
 			resolver,
+			revision: 7,
 			secretFile: secret.path,
 			service: 'web',
 			transport: async () => ({ body: Buffer.from('sk-secret-response'), status: 302 })
@@ -259,6 +278,7 @@ describe('New API HMAC client', () => {
 			baseUrl: 'http://new-api:3000',
 			maxResponseBytes: 4,
 			resolver,
+			revision: 7,
 			secretFile: secret.path,
 			service: 'web',
 			transport: async () => ({ body: Buffer.from('12345'), status: 200 })
@@ -270,6 +290,7 @@ describe('New API HMAC client', () => {
 		const stalled = new NewApiHmacClient({
 			baseUrl: 'http://new-api:3000',
 			resolver,
+			revision: 7,
 			secretFile: secret.path,
 			service: 'web',
 			timeoutMs: 5,
@@ -285,6 +306,7 @@ describe('New API HMAC client', () => {
 		const stalledDns = new NewApiHmacClient({
 			baseUrl: 'http://new-api:3000',
 			resolver: () => new Promise(() => undefined),
+			revision: 7,
 			secretFile: '/unused-secret',
 			service: 'web',
 			timeoutMs: 5,
@@ -302,6 +324,7 @@ describe('New API HMAC client', () => {
 		const stalledSecret = new NewApiHmacClient({
 			baseUrl: 'http://new-api:3000',
 			resolver,
+			revision: 7,
 			secretFile: '/late-secret',
 			secretReader: () => {
 				markSecretStarted();
@@ -329,6 +352,7 @@ describe('New API HMAC client', () => {
 		const client = new NewApiHmacClient({
 			baseUrl: 'http://new-api:3000',
 			resolver,
+			revision: 7,
 			secretFile: secret.path,
 			service: 'worker',
 			timeoutMs: 50,
@@ -356,6 +380,7 @@ describe('New API HMAC client', () => {
 		const client = new NewApiHmacClient({
 			baseUrl: 'http://new-api:3000',
 			resolver,
+			revision: 7,
 			secretFile: '/missing-secret',
 			service: 'web'
 		});

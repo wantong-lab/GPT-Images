@@ -65,6 +65,8 @@ New API 后端交付：
 - session-only authorize 鉴权、两阶段 state 握手和 Redis fail-closed。
 - 文生图模块开关与 Svelte URL 的专用 Root 原子设置接口。
 - 独立于浏览器 API 的内部接口限流。
+- 首次配对只写服务密钥、候选 probe allowlist、`prepare/commit/status/ack` 持久化协议，以及配对后 `SERVICE_KEY_ROTATION_UNSUPPORTED` 拒绝。
+- New API candidate-offer outbox、Svelte 端 HMAC manifest 接收、平台地址变更的 current-manifest 固定和双方候选摘要握手。
 
 New API 前端交付：
 
@@ -79,6 +81,8 @@ Svelte 交付：
 - SSO callback。
 - 独立 session、CSRF 和角色授权。
 - 5 分钟用户状态重验。
+- 独立启动初始化令牌、三个地址候选、五维集成状态、Worker 持久化探测和 promotion 崩溃恢复。
+- setup/recovery 的一次令牌交换、短期 Cookie/CSRF、fragment recovery URL、commit 后 setup 410 和严格字段范围。
 
 完成标准：
 
@@ -86,6 +90,8 @@ Svelte 交付：
 - 攻击者账户的票据不能注入其他浏览器建立会话。
 - URL 被篡改、签名重放、跨服务密钥混用均失败。
 - 用户禁用和降权在要求时间内生效。
+- `prepare/commit/ack` 任一响应丢失或容器重启后都收敛到同一 revision；配对后密钥写入稳定返回 409。
+- New API candidate offer 投递失败后可恢复，且 Svelte 只接受精确 origin、指纹和 manifest 摘要匹配的 offer。
 
 ## 阶段四：接入 Token 元数据和动态模型
 
@@ -151,7 +157,7 @@ Svelte 交付：
 交付内容：
 
 - ADMIN 可用的模型、并发、保留时间和配额界面。
-- SUPER_ADMIN 专属的两个 New API 地址及连接测试。
+- SUPER_ADMIN 专属的三个 New API 地址及连接测试。
 - 单用户配额继承、固定和无限制切换。
 - 全站任务元数据查询。
 - 管理员图片排障二次确认和审计。
@@ -170,15 +176,19 @@ Svelte 交付：
 - `image-web`、`image-worker` 和迁移任务镜像。
 - 独立 PostgreSQL、Redis 和文件卷的通用 Compose。
 - New API rc.20 自定义镜像构建。
-- 环境变量和 Secret 文件示例。
+- 平台首次启动自动生成隔离服务密钥，不要求宿主机 Secret 文件；保留非敏感环境变量示例。
 - 启动、升级、回滚、配额对账和故障恢复说明。
+- `recovery` profile 下 `restart: "no"` 的显式 one-shot 恢复服务。
+- 唯一 `bun run test:acceptance` profile/harness、确定性图片/计费上游和角色/Token/模型种子。
 - 不包含 1Panel 面板点击步骤。
 
 完成标准：
 
-- 一条标准 Compose 流程可以在干净环境启动全部依赖。
+- 一条标准 Compose 流程可以从空卷独立启动文生图平台，且不要求 New API、地址、共享网络或宿主机服务密钥文件。
 - New API 数据库/Redis 与文生图数据库/Redis 使用不同凭据和网络。
-- 只有 Web、Worker 和 New API 加入共享内部网络。
+- 文生图平台和 New API 保留各自 Compose 网络；Web/Worker 通过配置的 IP/端口访问 New API，并执行地址安全与 HMAC 探测。Docker IP 变化时通过集成配置草稿或 `image-recovery` 手动更新。
+- 普通 Compose 启动不会创建恢复容器或令牌；显式 recovery profile 只执行一次。
+- `bun run test:acceptance` 从空卷构建固定 rc.20 并通过完整浏览器工作流。
 
 ## 按风险建立自动化测试
 
@@ -186,6 +196,7 @@ Svelte 交付：
 
 - URL 规范化和 SSRF 阻止。
 - HMAC 规范化、时间窗口和 nonce 重放。
+- promotion revision/digest/TTL、幂等 receipt 和密钥替换拒绝。
 - 图片参数 schema 和模型能力交集。
 - 文件签名、尺寸和像素限制。
 - 错误分类和日志脱敏。
@@ -196,6 +207,8 @@ Svelte 交付：
 - 并发任务预留和用户队列限制。
 - 幂等键竞争。
 - Worker 原子领取和状态条件更新。
+- availability epoch、claim/transport 竞态、非预算 `not_forwarded` 和 queue-wakeup outbox。
+- 过期 `processing` 按 dispatch fence 回队或进入 `uncertain`，不得一律把未发送任务标为不确定。
 - Redis 丢失后的重新投递。
 - 删除重试和配额结算。
 - session 滑动续期和撤销。
@@ -208,10 +221,14 @@ Svelte 交付：
 - Token 所有权和 Key 不泄露。
 - 角色值与 New API 常量一致。
 - 侧边栏选项保存后可以正确读取。
+- 候选身份不能访问正常接口，`prepare/commit/ack` 可恢复且 revision mismatch fail closed。
+- candidate offer、key freeze/high-water、setup/recovery token/session/CSRF/replay 和 model readiness TTL 的负向契约。
 
 ### 浏览器端到端测试
 
 - New API 到 Svelte 的完整 SSO。
+- 公网入口探测不冒充完整 SSO；真实 state/一次性 ticket/fresh verify 由浏览器覆盖。
+- 初始化、候选 offer、key bundle 一次 view、recovery fragment token、模型 preview/apply/readiness 各自的授权和错误状态。
 - Key 选择、模型刷新、提交和轮询。
 - 文生图、参考图编辑和蒙版编辑。
 - 配额不足、队列已满、Key 失效和上游拒绝。
@@ -226,6 +243,7 @@ Svelte 交付：
 - PostgreSQL 暂时不可用。
 - Redis 清空或重启。
 - 文件卷只读、空间不足和删除失败。
+- promotion 各阶段和 availability claim/dispatch 各阶段退出后可恢复。
 
 ## 在发布前执行安全审查
 

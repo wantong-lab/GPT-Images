@@ -1,7 +1,8 @@
-import type { Handle, HandleServerError } from '@sveltejs/kit';
+import type { Handle, HandleServerError, ServerInit } from '@sveltejs/kit';
 import { clearSessionCookie, SESSION_COOKIE, setSessionCookie } from '$lib/server/auth/cookies';
 import { getAuthRuntime } from '$lib/server/auth/runtime';
 import type { RequestAuth } from '$lib/server/auth/types';
+import { initializeIntegrationOnWebStartup } from '$lib/server/integration/startup';
 import { logger, serializeError } from '$lib/server/logger';
 import { safeRequestId } from '$lib/server/security/sensitive-text';
 
@@ -21,6 +22,7 @@ function applySecurityHeaders(response: Response, requestId: string): void {
 }
 
 export type AuthLoader = (sessionToken: string | undefined) => Promise<RequestAuth>;
+export type IntegrationStartup = () => Promise<unknown>;
 
 const defaultAuthLoader: AuthLoader = (sessionToken) =>
 	sessionToken
@@ -62,6 +64,15 @@ export function createHandle(authLoader: AuthLoader = defaultAuthLoader): Handle
 	};
 }
 
+export function createServerInit(
+	startup: IntegrationStartup = initializeIntegrationOnWebStartup
+): ServerInit {
+	return async () => {
+		await startup();
+	};
+}
+
+export const init: ServerInit = createServerInit();
 export const handle: Handle = createHandle();
 
 export const handleError: HandleServerError = ({ error, event, status }) => {

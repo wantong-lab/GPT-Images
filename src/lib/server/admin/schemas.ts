@@ -10,8 +10,6 @@ export const settingsPatchSchema = z
 		default_quota_bytes: safeBytes,
 		generation_service_paused: z.boolean(),
 		max_outputs_per_job: z.number().int().min(1).max(10),
-		new_api_internal_url: z.string().trim().min(1).nullable(),
-		new_api_public_url: z.string().trim().min(1).nullable(),
 		per_user_queued_limit: z.number().int().nonnegative().safe(),
 		per_user_running_limit: z.number().int().nonnegative().safe(),
 		retention_days: z.number().int().min(0).max(36500),
@@ -35,6 +33,13 @@ export const modelIdParamSchema = modelIdSchema;
 export const quotaUpdateSchema = z.strictObject({
 	mode: z.enum(['fixed', 'inherit', 'unlimited']),
 	quota_bytes: safeBytes.optional()
+});
+
+export const integrationAddressesAdminSchema = z.strictObject({
+	expected_candidate_version: z.number().int().nonnegative().safe(),
+	new_api_public_url: z.string().trim().min(1).max(2048),
+	new_api_web_url: z.string().trim().min(1).max(2048),
+	new_api_worker_url: z.string().trim().min(1).max(2048)
 });
 
 export type ModelPatch = z.infer<typeof modelPatchSchema>;

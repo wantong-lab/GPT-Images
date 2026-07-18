@@ -10,6 +10,7 @@ import {
 	type SubmitImageJobInput,
 	type SubmissionInputFile
 } from '$lib/server/jobs/submission-repository';
+import { setTestIntegrationAvailable } from './integration-gate-fixture';
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 const MODEL_ID = 'submission-integration-model';
@@ -274,7 +275,41 @@ describe('image job submission repository', () => {
 		for (const [key, value] of Object.entries(SETTING_DEFAULTS)) {
 			await setSetting(key as keyof typeof SETTING_DEFAULTS, value);
 		}
+		await setTestIntegrationAvailable(pool);
 		await configureModel(100);
+	});
+
+	it('cannot commit a new job after an unavailable transition wins the integration row lock', async () => {
+		const userId = await createUser();
+		const input = submissionInput(userId);
+		const blocker = await pool.connect();
+		let transactionOpen = false;
+		try {
+			await blocker.query('BEGIN');
+			transactionOpen = true;
+			await blocker.query(
+				`SELECT singleton
+				 FROM integration_control
+				 WHERE singleton = true
+				 FOR UPDATE`
+			);
+			const submission = repository.submit(input);
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			await blocker.query(
+				`UPDATE integration_control
+				 SET availability = 'unavailable', availability_epoch = availability_epoch + 1
+				 WHERE singleton = true`
+			);
+			await blocker.query('COMMIT');
+			transactionOpen = false;
+
+			await expect(submission).rejects.toMatchObject({ code: 'INTEGRATION_UNAVAILABLE' });
+			const jobs = await pool.query('SELECT 1 FROM image_jobs WHERE id = $1', [input.jobId]);
+			expect(jobs.rowCount).toBe(0);
+		} finally {
+			if (transactionOpen) await blocker.query('ROLLBACK');
+			blocker.release();
+		}
 	});
 
 	afterAll(async () => {

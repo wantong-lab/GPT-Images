@@ -9,6 +9,7 @@ import {
 	UrlSecurityError,
 	validateApplicationOrigin,
 	validateInternalBaseUrl,
+	validateNewApiPublicOrigin,
 	validatePublicOrigin
 } from '$lib/server/security/urls';
 
@@ -17,6 +18,17 @@ describe('New API URL security', () => {
 		expect(validatePublicOrigin('https://Example.COM:443')).toBe('https://example.com');
 		expect(() => validatePublicOrigin('http://example.com')).toThrow(UrlSecurityError);
 		expect(() => validatePublicOrigin('ftp://example.com')).toThrow(UrlSecurityError);
+	});
+
+	it('allows private literal HTTP only for a configured New API browser origin', () => {
+		expect(validateNewApiPublicOrigin('http://10.20.30.40:3000')).toBe(
+			'http://10.20.30.40:3000'
+		);
+		expect(validateNewApiPublicOrigin('http://127.0.0.1:3000')).toBe(
+			'http://127.0.0.1:3000'
+		);
+		expect(() => validateNewApiPublicOrigin('http://example.com')).toThrow(UrlSecurityError);
+		expect(() => validateNewApiPublicOrigin('http://8.8.8.8')).toThrow(UrlSecurityError);
 	});
 
 	it.each([

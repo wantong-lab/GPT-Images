@@ -99,14 +99,107 @@ per_user_running_limit
 per_user_queued_limit
 worker_concurrency
 max_outputs_per_job
-new_api_public_url
-new_api_internal_url
-generation_service_paused
 ```
 
 `max_outputs_per_job` 只能配置为 1 到 10；请求 schema、模型能力和数据库任务行都使用相同的绝对上限。
 
-HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
+HMAC 密钥不属于 `app_settings`。文生图平台使用互相隔离的 Web/Worker 持久卷保存运行时明文，并使用初始化期临时配对卷提供一次性副本；New API 使用自己的持久化 Secret 卷保存配对后的明文。业务数据库只允许保存配置状态和不可逆指纹。
+
+三个 New API 地址、集成状态和生成暂停不再使用独立的松散设置键；它们进入下面的单例控制行和版本表，以便 admission、Worker claim、availability 变化和候选提升使用同一锁与 revision。升级时旧设置只作为一次性迁移来源。
+
+## 用版本化状态恢复跨系统配置提升
+
+### `integration_control`
+
+单例行保存已确认状态和五个正交维度：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `singleton` | boolean PK | 固定为 true |
+| `lifecycle` | text | `unconfigured` 或 `paired` |
+| `current_revision` | bigint nullable | 双方已完成 ACK 的唯一当前 revision |
+| `candidate_phase` | text | `none`、`draft`、`probing`、`prepared`、`committing`、`awaiting_ack` 或 `failed` |
+| `availability` | text | `unknown`、`available` 或 `unavailable` |
+| `availability_epoch` | bigint | 每次可用性变化递增，用于 admission/dispatch fence |
+| `generation_service_paused` | boolean | 管理员主动暂停，自动恢复不得清除 |
+| `break_glass_phase` | text | `inactive`、`issued`、`authenticated`、`consumed` 或 `expired` |
+| `updated_at` | timestamptz | 最近状态变化时间 |
+
+`lifecycle = paired` 时 `current_revision` 必须非空；`unconfigured` 时 normal SSO、提交和 Worker dispatch 必须关闭。候选失败只改变候选阶段，不能改 current revision、availability 或 pause。submission admission、Worker claim 和 availability 转换按统一锁顺序锁定该行。
+
+### `integration_revisions`
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `revision` | bigint PK | `image-web` 分配、双方共同持久化的严格递增 integration revision |
+| `promotion_id` | uuid unique | 跨系统幂等事务标识 |
+| `expected_current_revision` | bigint nullable | prepare 的 CAS 前置条件 |
+| `remote_offer_id` | uuid nullable unique | 驱动本次 promotion 的已接收 New API offer；平台本地地址更新可为空 |
+| `new_api_candidate_version` | bigint | New API 对应 candidate/current manifest 版本 |
+| `svelte_public_url` | text | New API 端提供的规范化 Svelte URL 快照 |
+| `public_url` | text | New API 公网候选地址 |
+| `web_url` | text | New API Web 候选地址 |
+| `worker_url` | text | New API Worker 候选地址 |
+| `candidate_digest` | bytea | 规范化候选快照摘要 |
+| `promotion_nonce` | bytea | 32 字节非秘密幂等盐；双方持久化原值以便重启后恢复同一 promotion |
+| `web_key_fingerprint` | bytea | Web 密钥不可逆指纹 |
+| `worker_key_fingerprint` | bytea | Worker 密钥不可逆指纹 |
+| `phase` | text | `draft`、`probing`、`prepared`、`commit_decided`、`committed`、`acked`、`failed` 或 `expired` |
+| `prepare_receipt` | jsonb nullable | 不含秘密的不可变 prepare 回执 |
+| `commit_receipt` | jsonb nullable | 不含秘密的不可变 commit 回执 |
+| `commit_decided_at` | timestamptz nullable | 一旦存在只允许向前恢复 |
+| `expires_at` | timestamptz | 未 commit promotion 的十分钟租约 |
+| `created_at` | timestamptz | 创建时间 |
+| `updated_at` | timestamptz | 最近推进时间 |
+
+同一时刻最多一个未决 promotion。promotion nonce 不是凭据，必须进入 candidate digest 和 HMAC body；数据库泄漏该值不能绕过服务密钥签名。candidate digest 覆盖协议版本、双方 installation ID、shared integration revision、expected acknowledged revision、双方本地 candidate row version、三个 New API 地址、Svelte URL 和两个密钥指纹；候选变化必须分配新 promotion identity。New API 维护同一 revision 高水位但不独立分配。commit decision 后即使租约过期也不能回滚或被更高 revision 覆盖。
+
+### `integration_remote_offers`
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `offer_id` | uuid PK | New API durable outbox 的幂等投递 ID |
+| `new_api_installation_id` | text | 远端固定安装标识，使用严格 UUID 格式校验 |
+| `new_api_candidate_version` | bigint | 远端候选版本 |
+| `expected_current_revision` | bigint nullable | 远端创建候选时观察到的当前 revision |
+| `svelte_public_url` | text | 规范化远端候选 URL |
+| `web_key_fingerprint` | bytea | 不可逆 Web 指纹 |
+| `worker_key_fingerprint` | bytea | 不可逆 Worker 指纹 |
+| `manifest_digest` | bytea | 规范化 offer 摘要 |
+| `phase` | text | `received`、`consumed`、`superseded` 或 `expired` |
+| `expires_at` | timestamptz | 远端 offer 有效期 |
+| `received_at` | timestamptz | 首次接收时间 |
+
+Svelte 的 candidate-offer 接口按 `offer_id + manifest_digest` 幂等。相同 offer 重投返回同一接收回执；相同 ID 不同摘要或低于已见远端版本必须拒绝。该表不保存 HMAC 明文、用户信息或 Ticket。
+
+### `integration_probe_requests`
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | uuid PK | probe 请求 ID |
+| `revision` | bigint FK | 精确候选 revision |
+| `kind` | text | `public`、`web` 或 `worker` |
+| `state` | text | `pending`、`leased`、`succeeded`、`failed` 或 `expired` |
+| `candidate_digest` | bytea | 防止旧结果验证新候选 |
+| `lease_owner` | text nullable | Worker probe 租约持有者 |
+| `lease_expires_at` | timestamptz nullable | 可恢复租约 |
+| `result_code` | text nullable | 清洗后的稳定结果 |
+| `finished_at` | timestamptz nullable | 终结时间 |
+
+同一 revision/kind 只有一个有效结果。`image-web` 不能读取 Worker runtime key，只能创建 Worker probe 并轮询本表的持久化结果。
+
+### `initialization_credentials`, `setup_sessions`, `recovery_credentials` 和 `recovery_sessions`
+
+- credential 表只保存随机 token digest、epoch、状态、过期/消费/废止时间和审计时间；session 表只保存随机 Cookie token digest、CSRF digest、关联 credential/epoch、过期/撤销时间。
+- `initialization_credentials` 还保存 `pairing_bundle_viewed_at`。同一 epoch 只能原子设置一次；commit decision 前 Web 重启创建新 epoch 并允许一次新的 view，但不重新生成 runtime key。
+- 初始化 token 交换在同一事务把 credential 改为 consumed 并创建 30 分钟 `setup_sessions`；replay 不能创建第二个 session。
+- 初始化凭据只在 lifecycle `unconfigured` 且尚无 commit decision 时可用；首次 commit decision 必须在同一事务撤销所有初始化凭据/session 并写入永久关闭标记。此后的 `committing/awaiting_ack` 重启只能对账，不能轮换或重新签发。
+- `recovery_credentials` 使用发行 epoch/CAS 让新 token supersede 全部旧 token。原子消费只创建一个 15 分钟 `recovery_sessions`；ACK 成功在同一事务撤销 session 并把 break-glass 状态置为 consumed。
+- 四张表都不保存 token/CSRF/Cookie 明文；setup/recovery session 不能关联 `user_sessions` 或继承用户角色。
+
+### `queue_wakeup_outbox`
+
+availability 变为可用时，在同一事务中递增 epoch 并插入唯一 (`availability_epoch`) 的 wake-up 行。协调器使用租约和完成时间幂等消费；Redis 通知丢失后仍能从本表和 PostgreSQL queued keyset 全量恢复。
 
 ### `model_capabilities`
 
@@ -121,6 +214,44 @@ HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
 | `updated_at` | timestamptz | 更新时间 |
 
 `capabilities` 必须通过版本化 schema 校验，不能把任意 JSON 直接传给上游。
+
+### `model_catalog_state`
+
+单例行保存 `catalog_version`、`enabled_model_count` 和 `updated_at`。模型新增、能力修改和启停事务先 `FOR UPDATE` 此行并检查 expected version；成功后递增一次版本、重新计算启用数并在同一事务写 readiness outbox。
+
+### `model_sync_previews`
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | uuid PK | preview ID |
+| `actor_user_id` | uuid FK | 发起 ADMIN/SUPER_ADMIN |
+| `token_id` | bigint | 该管理员自己的 New API Token |
+| `base_catalog_version` | bigint | preview 时 catalog CAS 基线 |
+| `source_model_ids` | jsonb | 排序去重后的模型 ID 数组，不含 Key |
+| `source_digest` | bytea | 规范化模型集合摘要 |
+| `idempotency_key` | uuid | actor 范围幂等键 |
+| `state` | text | `ready`、`applied`、`expired` 或 `superseded` |
+| `expires_at` | timestamptz | 十分钟过期 |
+| `applied_catalog_version` | bigint nullable | 成功 apply 后的版本 |
+| `created_at` | timestamptz | 创建时间 |
+
+unique(`actor_user_id`, `idempotency_key`)。apply 前重新验证 Token 归属/状态及 source digest；只把新 ID 插入为 pending/disabled，现有和 not-returned 模型不改。
+
+### `model_readiness_outbox`
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `event_id` | uuid PK | 发送幂等 ID |
+| `integration_revision` | bigint | 发送时已确认 revision |
+| `catalog_version` | bigint | 单调模型目录版本 |
+| `enabled_model_count` | integer | 当前启用模型数 |
+| `ready` | boolean | 必须等于 `enabled_model_count > 0` |
+| `valid_until` | timestamptz | New API USER 门禁最多十分钟租约 |
+| `attempt_count` | integer | 投递次数 |
+| `next_attempt_at` | timestamptz | 退避时间 |
+| `delivered_at` | timestamptz nullable | 已确认时间 |
+
+模型事务和每五分钟心跳都 durable 写 outbox。单例投递器与周期扫描共同保证重启恢复；New API 缺失或过期 readiness 时只隐藏 USER 入口，不隐藏 ADMIN/SUPER_ADMIN 修复入口。
 
 ## 单独维护配额策略和实时账户
 
@@ -153,7 +284,7 @@ HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
 
 所有容量字段必须大于等于零。定期核对任务和文件元数据的计算值，发现差异时告警，不能静默覆盖。
 
-新任务 admission 先取用户级 advisory transaction lock，然后按固定顺序读取有效用户、幂等记录、`storage_accounts FOR UPDATE`、可选的 `user_storage_quotas FOR SHARE`、`app_settings FOR SHARE` 和 `model_capabilities FOR SHARE`。所有 Web 提交都遵守同一顺序，使用数据库 bigint 算术检查配额，不依赖 session 中的旧快照。
+新任务 admission 使用固定锁顺序：`integration_control FOR SHARE` → 用户级 advisory transaction lock → 有效用户 → 幂等记录 → `storage_accounts FOR UPDATE` → 可选的 `user_storage_quotas FOR SHARE` → `app_settings FOR SHARE` → `model_capabilities FOR SHARE`。先在控制行检查 lifecycle、acknowledged revision、availability epoch 和管理员暂停。availability 转换只以该行 `FOR UPDATE` 开始且不获取用户锁；Worker claim 和 transport 前复验也先锁控制行，再锁任务/attempt。所有 Web/Worker 路径必须遵守这一个顺序。
 
 ## 明确保存任务核心字段
 
@@ -175,7 +306,8 @@ HMAC 密钥不属于 `app_settings`，只能从容器密钥文件读取。
 | `request_fingerprint` | bytea | 规范化请求摘要 |
 | `last_request_id` | text nullable | 最近一次 attempt 的关联 ID，仅用于快速展示 |
 | `retry_of_job_id` | uuid nullable | 手动重试来源 |
-| `attempt_count` | smallint | 领域 attempt 次数，包含分发前 Key 获取失败，不等同于上游已分发次数 |
+| `attempt_count` | smallint | `retry_budget_consumed = true` 的业务 attempt 数，最多 3 |
+| `deferred_reason` | text nullable | 例如 `integration_unavailable`；保持 queued 时的非失败原因 |
 | `error_code` | text nullable | 稳定错误码 |
 | `error_message` | text nullable | 清洗后的用户提示 |
 | `cancel_requested_at` | timestamptz nullable | 尽力取消时间 |
@@ -210,13 +342,18 @@ COMMIT 返回错误后，新连接查到匹配幂等记录可确认提交；查�
 | `attempt_number` | smallint | 从 1 递增 |
 | `request_id` | text nullable unique | New API 请求 ID |
 | `status` | text | `started`、`not_forwarded`、`succeeded`、`failed` 或 `uncertain` |
+| `integration_revision` | bigint | 领取时的已确认集成 revision |
+| `availability_epoch` | bigint | 领取时的可用性 epoch |
+| `retry_budget_consumed` | boolean | 是否计入任务最多 3 次业务 attempt |
 | `request_dispatched_at` | timestamptz nullable | Worker 打开图片 transport 前已提交的本地 dispatch fence；可信 `not_forwarded` 后清空 |
 | `http_status` | integer nullable | 清洗后的状态码 |
 | `error_code` | text nullable | 稳定错误码 |
 | `started_at` | timestamptz | 开始时间 |
 | `finished_at` | timestamptz nullable | 结束时间 |
 
-约束：unique(`job_id`, `attempt_number`)。该表不保存 Key、Authorization、请求体或原始错误。
+约束：unique(`job_id`, `attempt_number`)。availability 门禁在 attempt 创建前关闭时不插入本表；创建后但 transport 可证明未打开的竞态允许 `not_forwarded` 且 `retry_budget_consumed = false`。一旦 transport 被调用，该值必须为 true，即使 New API 随后返回可信 `not_forwarded` marker。该表不保存 Key、Authorization、请求体或原始错误。
+
+过期 `processing` 的恢复按 fence 判定，而不是按 job 状态一律转 `uncertain`：无 attempt/fence 时在 relay binding 过期或撤销后回到 `queued`；存在无 fence attempt 时将其终结为非预算 `not_forwarded` 后回队；存在 `request_dispatched_at` 时才进入 `uncertain`。恢复更新必须同时匹配旧 lease owner/expiry，避免仍存活 Worker 与恢复器并发执行。
 
 ## 把输入文件和生成结果分开管理
 

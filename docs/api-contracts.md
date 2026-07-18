@@ -79,17 +79,23 @@ New API Redis 未启用或不可用时，两阶段 authorize 都返回 503。
 
 权限：New API `RootAuth`。
 
-返回 `image_generation_enabled` 和 `image_generation_public_url`。普通 status 接口最多暴露模块是否启用，不能暴露 Svelte URL。
+返回模块开关、已确认当前 revision、当前 Svelte URL、候选 URL、候选阶段、三项探测状态、Web/Worker 密钥是否已配置及不可逆指纹。任何响应都不能包含密钥值，必须设置 `Cache-Control: no-store`。普通 status 接口最多暴露模块是否启用和入口是否就绪，不能暴露 URL、指纹或候选状态。
 
 ### `PUT /api/image-integration/settings`
 
 权限：New API `RootAuth`。
 
-在一个数据库事务中原子更新 `SidebarModulesAdmin.chat.image_generation` 和 `ImageGenerationPublicUrl`。URL 校验失败或任一选项保存失败时整体回滚，不能出现模块开启但 URL 未保存的中间状态。
+请求以 `expected_current_revision` 和 `expected_candidate_version` 绑定当前配置，并把 Svelte URL 保存为候选。只有 `key_pairing_state = empty|draft`、key high-water/current key revision 均不存在、且没有 `prepared/commit_decided/committed/awaiting_ack` promotion 时，才接受同时提供的只写 Web/Worker 服务密钥。New API 先完成不同值、长度/熵、路径和权限校验，再把明文原子写入自己专用 Secret 卷的新版本化候选位置，数据库只保存 candidate version 和指纹；旧 draft Secret 在新候选 fsync 成功后清除。保存候选不修改 `ImageGenerationPublicUrl` 当前值，也不使侧边栏就绪。
+
+首次候选达到 `prepared` 后密钥候选永久冻结；即使尚无 acknowledged current revision，任何密钥字段都返回 `409 PAIRING_CANDIDATE_FROZEN`。一旦 key high-water、commit decision 或 current key revision 存在，任何密钥字段，包括空值、原值或单独一把，都返回 `409 SERVICE_KEY_ROTATION_UNSUPPORTED`。两类拒绝都不能改变候选阶段、当前配置、Secret 或指纹。配对后请求只能修改模块开关或候选 Svelte URL。
+
+模块开关仍通过专用 Root 事务更新 `SidebarModulesAdmin.chat.image_generation`。Svelte URL 只有完成对应 promotion ACK 后才原子更新 `ImageGenerationPublicUrl` 当前值。URL 校验失败、revision 冲突或 Secret 写入失败时，本次候选整体不生效。
+
+候选保存成功必须在 New API 自己的数据库同事务创建 candidate-offer outbox，并返回 `202`、candidate version、offer ID 和 `delivery_state: pending|delivered`。配置页轮询同一 GET 查看投递/探测/promotion 状态；投递失败不能把候选当作已验证，也不能阻塞 New API 其他模块。
 
 通用 `/api/option/` 保存 `SidebarModulesAdmin` 时必须在服务端保留当前 `chat.image_generation`，并与专用更新使用同一把事务锁；前端缓存刷新只能改善体验，不能作为防止专用开关被旧表单覆盖的唯一保障。
 
-两套 New API 前端只在 `chat.enabled` 和 `chat.image_generation` 都是布尔值 `true` 时显示文生图入口；损坏或类型错误的管理员配置必须 fail closed。用户侧的 `false`、`"false"` 或 `"0"` 都只能进一步隐藏入口。入口只接受 New API 的有效登录角色 `1/10/100`，配置界面则必须精确匹配 `SUPER_ADMIN = 100`。
+两套 New API 前端只有在 `chat.enabled` 和 `chat.image_generation` 都是布尔值 `true`、已确认当前 Svelte 公网地址有效、当前 Web/Worker 服务密钥已保存且同一 revision 的三项探测及 ACK 均完成时才考虑显示文生图入口；损坏、缺失或类型错误的配置必须 fail closed。候选、prepared 和 committed-but-unacknowledged revision 不参与入口计算，验证失败也不能覆盖当前配置。有效角色 `10/100` 在配对完成后始终可见入口，以便维护模型；角色 `1` 还必须满足模型能力目录至少有一个已启用模型。用户侧的 `false`、`"false"` 或 `"0"` 都只能进一步隐藏入口。配置界面必须精确匹配 `SUPER_ADMIN = 100`；首次未完成配对时只有配置界面显示待处理状态。
 
 ## New API 内部接口使用 HMAC 服务身份
 
@@ -103,6 +109,7 @@ New API Redis 未启用或不可用时，两阶段 authorize 都返回 503。
 X-Image-Service: web | worker
 X-Image-Timestamp: Unix 秒
 X-Image-Nonce: 随机值
+X-Image-Integration-Revision: 已确认当前 revision、候选 promotion revision，或 `candidate-offer:<version>`
 X-Image-Signature: hex(HMAC-SHA256(secret, canonical_request))
 ```
 
@@ -113,6 +120,7 @@ METHOD\n
 PATH\n
 TIMESTAMP\n
 NONCE\n
+INTEGRATION_REVISION\n
 SHA256_HEX(BODY)
 ```
 
@@ -125,10 +133,78 @@ SHA256_HEX(BODY)
 - 两个密钥文件不能是同一路径、同一 inode 或相同内容；任一条件不满足时两种服务身份都返回 503。
 - 签名失败只返回通用 401，不说明具体失败字段。
 - New API Redis 不可用时返回 503，nonce 防重放不能降级到进程内存。
+- 正常接口只接受已确认当前 revision。revision 不一致返回 `409 INTEGRATION_REVISION_MISMATCH`，不能回退到旧版本、候选或另一把密钥。
+- 首次配对候选 Web 密钥只授权 candidate offer、Web probe、`prepare`、`commit`、`status` 和 `ack`；候选 Worker 密钥只授权 Worker probe。候选身份访问任何正常 SSO、用户、Token、Key、模型、图片或计费接口统一返回 403。
+
+### 配对 probe、prepare、commit、status 和 ack
+
+配对与地址提升接口位于 `/api/image-internal/v1/integration/`。首次配对只接受上面的候选 HMAC 权限；配对后的地址/Svelte URL promotion 必须使用已确认当前 revision 的 Web/Worker 密钥，并保持相同的操作级权限划分，不创建候选密钥身份。`image-web` 在本地锁下分配唯一递增的 shared integration revision，New API 只校验并持久化该值，不自行分配。所有请求必须绑定 `promotion_id`、该 integration revision、expected acknowledged revision、双方本地 candidate row version、规范化候选摘要、Web/Worker 指纹、32 字节 promotion nonce 和过期时间。promotion nonce 是双方持久化的非秘密幂等盐，不是认证凭据；每次 HTTP 重试必须保留它但使用新的 HMAC request nonce。promotion 租约为 10 分钟，低于高水位的 revision、摘要变化、过期或同一 revision 的不同 promotion identity 返回稳定冲突/过期错误。
+
+- Web/Worker probe 只验证对应候选服务身份和版本，不返回用户或配置数据。Worker probe 结果由文生图 PostgreSQL 的持久化请求/租约/结果驱动。
+- `prepare` 只在三项探测属于同一未过期候选时写入 `prepared` 和不可变 prepare receipt，不修改当前指针。
+- `commit` 只接受匹配的 prepare receipt，把候选原子安装为 committed-but-unacknowledged revision，并持久化 immutable commit receipt；重复相同请求返回同一 receipt。
+- `status` 返回指定 promotion 的持久化阶段和 receipt 摘要，用于超时、响应丢失和重启后的对账，不返回密钥明文。
+- `ack` 只接受 `image-web` 已完成本地提交与首次配对清理后的同一 promotion。它原子推进 New API 已确认当前指针和侧边栏门禁；重复相同请求返回同一 acknowledgement。
+- `image-web` 是唯一协调方。任一侧 commit 后只能向前完成原 promotion；未决期间拒绝新 promotion，禁止单侧回滚或用更高 revision 覆盖。
+- 首次配对 commit decision 与初始化令牌/会话撤销在文生图 PostgreSQL 同一事务完成。此后所有 setup 接口返回 410，Web 重启只能恢复 promotion，不得生成新初始化令牌。
+- ACK 响应丢失时允许双方 acknowledged pointer 在 `awaiting_ack` 窗口短暂不同。携带该 promotion revision 的正常调用先触发持久化 status 对账；未完成前返回 `503 INTEGRATION_CONVERGING`，不能回退旧 revision 或接受新 promotion。
+
+### Candidate offer discovery
+
+New API 在保存 Svelte/key candidate 的同一业务事务中创建自己的 durable offer outbox。投递 worker 仅向候选 Svelte URL 的精确 origin 发起：
+
+```text
+POST /api/v1/integration/candidate-offers
+X-Image-Service: web
+X-Image-Integration-Revision: candidate-offer:<new_api_candidate_version>
+```
+
+请求使用候选 Web key（首次）或已确认当前 Web key（后续地址/Svelte URL修改）签名，且只包含：`offer_id`、`new_api_installation_id`、`new_api_candidate_version`、`expected_current_revision`、`svelte_public_url`、Web/Worker 指纹、候选 phase、expiry 和 `protocol_version`。接收端根据完整规范 JSON 自行计算 manifest digest；请求不携带自声明 digest，也不包含 service key、用户、Token、ticket、Cookie 或图片数据。
+
+Svelte 接收端在 HMAC 校验后，使用可信反向代理解析出的 canonical public origin 校验 `svelte_public_url` 精确匹配；按 `offer_id + manifest_digest` 持久化并返回 `202` 接收回执。相同 offer 重投返回同一回执；相同 ID 不同摘要、过期 offer、低于已见远端 candidate version 或不匹配 origin 返回稳定 409/410，New API outbox 只对可恢复错误退避重试。接收 offer 不会启用 SSO、sidebar 或生成。
+
+`GET /api/image-internal/v1/integration/current-manifest` 只允许已确认当前 revision 的 Web 身份，返回 New API installation ID、当前/候选版本、候选 phase、当前 Svelte URL、服务密钥指纹和 acknowledged revision，不返回任何明文密钥。image-web 只在 New API 报告没有未决 remote candidate 时创建平台本地地址候选并固定远端快照；若存在 remote candidate，它必须等待该 offer/reconciliation，不能绕过或覆盖。随后 `prepare` 仍必须验证双方 candidate version 和摘要。
+
+## 初始化和恢复使用各自的受限会话
+
+初始化、恢复和正常用户使用三种互不兼容的 Cookie/session 类型。setup/recovery endpoint 不接受 New API/Svelte 用户 session 代替专用凭据；它们使用 `HttpOnly`、`SameSite=Strict`、HTTPS 时 `Secure`、无 `Domain` 的短期 Cookie，所有响应设置 `Cache-Control: no-store` 和 `Referrer-Policy: no-referrer`。除首次令牌交换外，所有写操作同时要求精确同源检查和 session 绑定的 `X-CSRF-Token`。数据库只保存随机 session/token digest。
+
+### `POST /api/v1/setup/session`
+
+仅在 lifecycle `unconfigured` 且不存在 commit decision 时存在。请求体只含日志中取得的初始化 token；服务端按部署/IP 限速、常量时间验证，并在一个事务中原子消费当前 token、创建 30 分钟 setup session 和 CSRF digest。成功返回 201、CSRF 原值及过期时间并设置 setup Cookie；token 重放统一返回 401。若 session 丢失，只有在 commit decision 前显式重启 `image-web` 才会轮换新 token/epoch，地址 draft 和 remote offer 保留。
+
+### `GET /api/v1/setup/state`
+
+返回 lifecycle、setup-open 标志、三个本地地址 draft/版本、remote offer 的非秘密状态、三项 probe、promotion phase 和 key 指纹。它不返回 service key、token digest、内部错误、用户或任务数据。
+
+### `PUT /api/v1/setup/addresses`
+
+请求包含三个 New API 地址和 `expected_candidate_version`。仅更新本地 draft，执行 URL/SSRF 校验并返回新版本；候选值不承载流量。
+
+### `POST /api/v1/setup/pairing-bundle/view`
+
+每个初始化 epoch 只允许成功一次，并只在 key candidate 尚未冻结且 pairing copy 存在时返回 Web/Worker service key 及指纹。响应不被日志记录并使用 `no-store`；同一 epoch 重放返回 `410 PAIRING_BUNDLE_ALREADY_VIEWED`。若响应丢失，操作者可在 commit decision 前重启 Web，以新初始化 epoch 和 session 获得一次新的 view；运行时 key 不因此重新生成。
+
+### `POST /api/v1/setup/promotions`
+
+请求绑定 `expected_candidate_version`、已接收 `offer_id`、`new_api_candidate_version` 和 manifest digest。只有 local draft 与 remote offer 均有效且指纹匹配才创建 promotion；相同输入幂等返回同一 `202 {promotion_id, integration_revision, phase}`。另有只读 `GET /api/v1/setup/promotions/{promotion_id}`，但 commit decision 一旦持久化，所有 setup session 和 endpoint 立即失效并统一返回 410。未认证首页只能读取不含 URL、指纹或错误细节的 `GET /api/v1/integration/bootstrap-status`，值为 `setup_required|reconciling|ready`。
+
+### `POST /api/v1/recovery/session`
+
+`image-recovery` 日志输出 `${svelte_public_url}/recovery#token=<opaque>`，token 位于 URL fragment，不进入 HTTP 请求、访问日志或 Referer。页面用 POST body 提交 token 后立即清除 fragment。服务端原子消费仍有效且未被新发行 supersede 的 token，创建 15 分钟 recovery session/CSRF 并设置独立 Cookie；无效、过期、已用或重放统一返回 401。
+
+### Recovery state, address and promotion endpoints
+
+- `GET /api/v1/recovery/state` 只返回三个当前/候选 New API 地址、版本、可用性和清洗后的 probe/promotion 状态。
+- `PUT /api/v1/recovery/addresses` 只接受三个地址及 `expected_candidate_version`；任何 Svelte URL、service key、模型、用户、任务、配额或普通设置字段返回 403。
+- `POST /api/v1/recovery/promotions` 和 `GET /api/v1/recovery/promotions/{promotion_id}` 复用当前 Web/Worker key、candidate digest 和正常 promotion 协议；相同请求幂等。
+- promotion ACK 成功后在同一事务撤销 recovery session 并把 break-glass 状态置为 consumed。失败 draft 可以在 session TTL 内修正；过期后必须由部署操作者显式再次运行 one-shot recovery profile。
+
+setup/recovery token 交换、失败限速、bundle view、地址变更、probe、commit decision、ACK、token supersede 和 session 撤销全部写不含秘密的审计记录。普通页面、用户 API 和错误响应不暴露这些入口是否存在之外的内部状态。
 
 ### `POST /api/image-internal/v1/sso/prepare`
 
-权限：`web`，通过 `NEW_API_BOOTSTRAP_INTERNAL_URL` 调用。
+权限：已确认当前 revision 的 `web`，通过配置并验证过的 New API Web 服务地址调用。
 
 请求包含 login-init `request`、Svelte 生成的原始 `state` 和 `state_hash`。New API 必须验证 `SHA-256(state) == state_hash`，再确认 request 尚未过期并把 state 摘要绑定到该登录请求。返回的固定 New API 公网 authorize URL 携带原始 `state`，其 origin 来自服务端 `ServerAddress` 配置，不接受浏览器传入 origin。
 
@@ -248,7 +324,7 @@ marker 出现后，接口汇总该 request 下全部日志：`consume_quota` 为
 
 ## Worker 图片请求使用一次性中继绑定
 
-Worker 只向配置并重新解析固定的 New API Docker 内网 origin 发送 `/v1/images/generations` 或 `/v1/images/edits`，不经过公网域名，不自动跟随重定向。每次领域 attempt 总数最多 3 次，并使用新的 `attempt_id` 和 `request_id`。图片请求除标准 OpenAI 字段外必须携带：
+Worker 只向已确认当前 revision 中配置并重新解析的 New API Docker 内网 origin 发送 `/v1/images/generations` 或 `/v1/images/edits`，不经过公网域名，不自动跟随重定向。每个任务最多 3 个 `retry_budget_consumed = true` 的领域 attempt，并为每次 transport 调用使用新的 `attempt_id` 和 `request_id`。图片请求除标准 OpenAI 字段外必须携带：
 
 ```text
 X-Image-Job-Id: canonical UUID v4/v7
@@ -264,7 +340,9 @@ New API 对受绑定请求把 `X-Oneapi-Request-Id` 固定为同一个 `request_
 X-Image-Relay-State: not_forwarded
 ```
 
-只有 `429`、`502` 或 `503` 与该精确 marker 同时出现时，Worker 才能自动开始下一 attempt；总 attempt 数仍不得超过 3。DNS、配置或本地明确未连接错误不能根据错误文本推断该 marker，也不自动重试；它们原子清除本地 fence、把 attempt 终结为 `not_forwarded`，且不创建计费查询。`408`、无 marker 的 `429/502/503`、已连接后断线、总超时、响应中断及缺失/错误 request ID 都进入 `uncertain`。每次打开 transport 前先在 PostgreSQL 提交本地 dispatch fence；只有确认未转发时才清除该 attempt 的 fence。
+Worker 在 claim/attempt 前和 transport 前分别校验已确认 revision 与 availability epoch。门禁关闭时 job 保持 `queued/deferred`，不创建或消耗业务 attempt。claim 后但 transport 前发现 epoch 变化时，只能在相同 lease、无 dispatch fence 的条件更新下回队；若已创建审计 attempt，则结束为 `not_forwarded`、`retry_budget_consumed=false` 且不建计费查询。
+
+调用 transport 后 `retry_budget_consumed` 必须为 true。只有 `429`、`502` 或 `503` 与 New API 的精确 marker 同时出现时，Worker 才能自动开始下一业务 attempt；总数仍不得超过 3。DNS、配置或本地连接异常不能根据错误文本伪造 marker；只有受控 transport 阶段能证明零字节发送时才可按非预算 `not_forwarded` 回队，无法证明时进入 `uncertain`。`408`、无 marker 的 `429/502/503`、已连接后断线、总超时、响应中断及缺失/错误 request ID 都进入 `uncertain`。每次打开 transport 前先在 PostgreSQL 提交本地 dispatch fence；只有确认未转发时才清除该 attempt 的 fence。
 
 单个生成结果和任意单个存储对象仍以 100 MiB 为硬上限；整个编码后的 JSON 响应 envelope 以 160 MiB 为聚合硬上限，并由 New API 与 Worker 使用同一数值。每任务最多 10 张不表示 10 张都可各自达到 100 MiB；超过聚合 envelope 的响应不得继续缓冲或自动重试。
 
@@ -272,11 +350,11 @@ X-Image-Relay-State: not_forwarded
 
 ### `GET /auth/start?request=...`
 
-使用 `NEW_API_BOOTSTRAP_INTERNAL_URL` 调用 prepare，生成 state，并设置短期 `HttpOnly + Secure + SameSite=Lax` state Cookie，然后 `303` 到 New API 返回的固定 authorize URL。
+使用已确认当前配置中的 New API Web 服务地址调用 prepare，生成 state，并设置短期 `HttpOnly + Secure + SameSite=Lax` state Cookie，然后 `303` 到 New API 返回的固定 authorize URL。生命周期未配对、revision 不一致或当前 Web 地址不可用时返回稳定的集成不可用错误，不能回退到环境变量、候选或公网地址。
 
 ### `GET /auth/callback?ticket=...&state=...`
 
-先常量时间验证 state Cookie，再通过 bootstrap 内网地址兑换票据。兑换结果不能直接作为落库身份：Svelte 必须使用返回的 `user_id + session_binding` 再调用一次 `users/verify`，以 fresh verify 结果建立本地会话，然后清除 state Cookie 并返回 `303 /`。失败时不保留 ticket，也不把内部错误显示给浏览器。
+先常量时间验证 state Cookie，再通过同一已确认 revision 的 New API Web 服务地址兑换票据。兑换结果不能直接作为落库身份：Svelte 必须使用返回的 `user_id + session_binding` 再调用一次 `users/verify`，以 fresh verify 结果建立本地会话，然后清除 state Cookie 并返回 `303 /`。失败时不保留 ticket，也不把内部错误显示给浏览器。
 
 创建会话时，Svelte 先读取用户的 `auth_version` 作为 fence；fresh verify 返回后，在同一用户级事务锁下同时要求版本未变化、binding 撤销 tombstone 不存在，才更新用户镜像并插入会话。提交会推进 `auth_version`。若并发复验或撤销使 CAS 失败，只允许重新读取 fence 并完整 fresh verify 一次；再次冲突按服务不可用处理，不能提交旧身份。
 
@@ -446,7 +524,7 @@ COMMIT 响应丢失后，一次查询未找到任务不足以证明回滚。无�
 
 ### `GET /api/v1/admin/settings`
 
-ADMIN 可以读取模型、配额、保留时间和并发配置。只有 SUPER_ADMIN 的响应包含 New API 公网/内网地址和 SSO 状态。
+ADMIN 可以读取模型、配额、保留时间和并发配置。只有 SUPER_ADMIN 的响应包含三个 New API 地址和 SSO 状态。
 
 ### `PATCH /api/v1/admin/settings`
 
@@ -463,21 +541,71 @@ ADMIN 可以读取模型、配额、保留时间和并发配置。只有 SUPER_A
   "worker_concurrency": 4,
   "max_outputs_per_job": 10,
   "new_api_public_url": "https://api.example.com",
-  "new_api_internal_url": "http://new-api-internal:3000"
+  "new_api_web_url": "http://new-api-web:3000",
+  "new_api_worker_url": "http://new-api-worker:3000"
 }
 ```
 
-最后两个字段只允许 SUPER_ADMIN。所有变更写入设置审计日志，包含旧值、新值、操作者和请求 ID；密钥字段永不进入该接口。
+最后三个字段只允许 SUPER_ADMIN，并先保存为独立候选 revision；它们不直接覆盖已确认当前地址。所有变更写入设置审计日志，包含旧值、新值、操作者和请求 ID；密钥字段永不进入该接口。
 
-该界面只显示 SSO/Worker 密钥是否通过文件配置，不能读取或写入密钥值。
+Svelte 管理接口只显示 Web/Worker 服务密钥的配对状态和不可逆指纹，不能读取密钥值。密钥明文只允许在受限初始化配对流程中从文生图平台展示一次，并通过 New API 的 SUPER_ADMIN 专用只写配置接口提交；New API 保存响应和后续读取接口不得回显明文。
 
 ### `POST /api/v1/admin/settings/test-new-api`
 
-SUPER_ADMIN 测试公网和内网地址。结果按地址分别返回，不泄露 DNS 解析细节或内部响应体。失败时把生成服务标记为不可用，但不自动改写已保存配置。
+SUPER_ADMIN 为指定 candidate revision 请求公网入口、Web 服务和 Worker 服务探测。公网入口只验证 URL/TLS/固定 authorize 路径和重定向形状，不携带登录会话；Worker 结果通过持久化 probe request/result 返回。结果按地址分别返回，不泄露 DNS 解析细节或内部响应体。失败的候选地址保留为集成配置草稿，不自动改写已确认当前配置。
 
 ### `GET /api/v1/admin/models` 和 `PATCH /api/v1/admin/models/{model_id}`
 
 ADMIN 和 SUPER_ADMIN 可以启停模型，配置参数能力和每张输出预留字节。模型 ID 必须来自 New API 可见模型或明确的管理员录入流程。
+
+每次模型能力写事务锁定 `model_catalog_state`，使用 `expected_catalog_version` 做 CAS，成功后递增 catalog version，并在同一事务写入 model-readiness outbox。冲突返回 `409 MODEL_CATALOG_VERSION_CONFLICT`；不能用 last-write-wins 覆盖另一管理员的设置。
+
+### `POST /api/v1/admin/model-sync/previews`
+
+权限：当前 Svelte session 的 ADMIN 或 SUPER_ADMIN，精确 Origin + CSRF。浏览器请求只包含自己的 `token_id` 和 `Idempotency-Key` UUID；服务端从 session 取得 `user_id`，通过当前 Web HMAC 调用 New API `tokens/models`。New API 重新验证 Token 归属、状态和可见模型，不返回 raw Key。
+
+成功返回：
+
+```json
+{
+  "preview_id": "019...",
+  "token_id": 42,
+  "base_catalog_version": 7,
+  "source_digest": "sha256:...",
+  "expires_at": "2026-07-18T10:10:00Z",
+  "new": ["gpt-image-2"],
+  "existing": ["gpt-image-1"],
+  "not_returned": ["legacy-image-model"]
+}
+```
+
+preview 只保存规范化模型 ID 集合、摘要、操作者、Token ID、base catalog version、十分钟过期和幂等状态，不保存 Key。相同 actor/idempotency key/请求返回同一 preview；相同 key 不同请求返回 409。
+
+### `POST /api/v1/admin/model-sync/previews/{preview_id}/apply`
+
+请求包含 `expected_catalog_version` 和新的 `Idempotency-Key`。服务端要求 preview 属于当前管理员、未过期、未被 supersede，并再次调用 New API 校验 Token 归属/状态和模型 source digest；变化时返回 `409 MODEL_SYNC_SOURCE_CHANGED`，要求重新 preview。
+
+apply 在一个事务中 CAS catalog version，只插入 `new` 模型为 `pending + disabled`；已有模型的 display name、capabilities、enabled 和 reservation 均不改；`not_returned` 不删除、不停用。相同 apply 幂等返回同一结果，成功递增一次 catalog version、写审计和 readiness outbox。过期返回 `410 MODEL_SYNC_PREVIEW_EXPIRED`。
+
+### `PUT /api/image-internal/v1/integration/model-readiness`
+
+权限：已确认当前 integration revision 的 `web`。请求：
+
+```json
+{
+  "event_id": "019...",
+  "integration_revision": 3,
+  "catalog_version": 8,
+  "enabled_model_count": 1,
+  "ready": true,
+  "generated_at": "2026-07-18T10:00:00Z",
+  "valid_until": "2026-07-18T10:10:00Z"
+}
+```
+
+New API 验证 `ready == (enabled_model_count > 0)`、integration revision 精确匹配、`valid_until` 不超过十分钟，并按 `event_id + body digest` 幂等保存单调 catalog version。同一 event 不同 body 或同一 catalog version 不同 readiness 返回 409；较旧但已被更新覆盖的幂等重试返回当前状态，不回退。
+
+文生图平台在每次模型事务中 durable 写 outbox，并至少每五分钟为当前 catalog version 写一次心跳；投递失败指数退避并由周期扫描恢复。New API 普通 USER 入口要求 readiness integration revision 匹配、`ready=true` 且未过 `valid_until`；缺失、过期、冲突或 revision 不匹配全部隐藏 USER 入口。ADMIN/SUPER_ADMIN 入口不依赖该 ready 布尔值，以便修复模型。
 
 ### `GET /api/v1/admin/users/{user_id}/quota`
 
@@ -514,6 +642,24 @@ INVALID_PARAMETER_COMBINATION
 QUEUE_LIMIT_REACHED
 QUOTA_EXCEEDED
 SERVICE_PAUSED
+INTEGRATION_UNCONFIGURED
+INTEGRATION_UNAVAILABLE
+INTEGRATION_CONVERGING
+INTEGRATION_REVISION_MISMATCH
+PAIRING_REVISION_CONFLICT
+PAIRING_EXPIRED
+PAIRING_CANDIDATE_FROZEN
+CANDIDATE_OFFER_CONFLICT
+CANDIDATE_OFFER_EXPIRED
+SERVICE_KEY_ROTATION_UNSUPPORTED
+SETUP_CLOSED
+SETUP_TOKEN_INVALID
+PAIRING_BUNDLE_ALREADY_VIEWED
+RECOVERY_TOKEN_INVALID
+RECOVERY_SESSION_EXPIRED
+MODEL_CATALOG_VERSION_CONFLICT
+MODEL_SYNC_SOURCE_CHANGED
+MODEL_SYNC_PREVIEW_EXPIRED
 UPSTREAM_POLICY_REJECTED
 UPSTREAM_RATE_LIMITED
 UPSTREAM_UNCERTAIN

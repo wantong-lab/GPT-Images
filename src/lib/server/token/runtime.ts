@@ -27,11 +27,16 @@ class ManagedTokenClientProvider implements TokenClientProvider {
 
 	async create(): Promise<NewApiTokenClient> {
 		try {
-			const configuredUrl = await this.repository.getNewApiInternalUrl();
-			if (!configuredUrl) throw new NewApiTokenUnavailableError();
-			const baseUrl = validateInternalBaseUrl(configuredUrl);
+			const configured = await this.repository.getNewApiWebConfiguration();
+			if (!configured) throw new NewApiTokenUnavailableError();
+			const baseUrl = validateInternalBaseUrl(configured.url);
 			return new NewApiTokenClient(
-				new NewApiHmacClient({ baseUrl, secretFile: this.secretFile, service: 'web' })
+				new NewApiHmacClient({
+					baseUrl,
+					revision: configured.revision,
+					secretFile: this.secretFile,
+					service: 'web'
+				})
 			);
 		} catch (error) {
 			if (error instanceof NewApiTokenUnavailableError) throw error;

@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import { getConfig, type AppConfig } from '../config';
 import { getDbPool } from '../db';
 import { AppError } from '../errors';
+import { createIntegrationRuntime } from '../integration/runtime';
 import { AdminRepository } from './repository';
 import { AdminService } from './service';
 
@@ -23,7 +24,11 @@ let cachedRuntime: AdminRuntime | undefined;
 export function createAdminRuntime(config: AppConfig, pool: Pool): AdminRuntime {
 	if (!config.databaseUrl) throw new AdminRuntimeConfigurationError();
 	const repository = new AdminRepository(pool);
-	return { repository, service: new AdminService(repository, config) };
+	const integrationCoordinator = createIntegrationRuntime(config, pool).coordinator;
+	return {
+		repository,
+		service: new AdminService(repository, config, integrationCoordinator)
+	};
 }
 
 export function getAdminRuntime(): AdminRuntime {

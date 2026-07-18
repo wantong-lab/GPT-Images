@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
 	createVersionedImageProcessor,
 	ImageWorkerRuntime,
+	IntegrationWorkerProbeScheduler,
 	installWorkerSignalHandlers,
 	preflightWorkerResources,
 	recoverExpiredExecutionJobs,
@@ -67,6 +68,16 @@ function runtimeFixture() {
 		execution: {
 			abortAll: vi.fn(() => calls.push('execution.abort'))
 		},
+		integrationProbe: {
+			runOnce: vi.fn(async () => {
+				calls.push('integration-probe.run');
+				return false;
+			}),
+			start: vi.fn(() => calls.push('integration-probe.start')),
+			stop: vi.fn(async () => {
+				calls.push('integration-probe.stop');
+			})
+		},
 		logger,
 		preflight: vi.fn(async () => {
 			calls.push('resources.preflight');
@@ -93,11 +104,13 @@ describe('ImageWorkerRuntime', () => {
 
 		expect(current.calls).toEqual([
 			'resources.preflight',
+			'integration-probe.run',
 			'coordinator.recover',
 			'worker.start',
 			'coordinator.start',
 			'billing.start',
-			'cleanup.start'
+			'cleanup.start',
+			'integration-probe.start'
 		]);
 		await current.runtime.stop();
 	});
@@ -114,6 +127,29 @@ describe('ImageWorkerRuntime', () => {
 		expect(current.components.coordinator.runOnce).not.toHaveBeenCalled();
 		expect(current.components.cleanup.runOnce).not.toHaveBeenCalled();
 		expect(current.components.worker.start).not.toHaveBeenCalled();
+		expect(current.components.integrationProbe.runOnce).not.toHaveBeenCalled();
+	});
+
+	it('records a failed startup probe without blocking existing generation work', async () => {
+		const current = runtimeFixture();
+		current.components.integrationProbe.runOnce = vi.fn(async () => {
+			throw new Error('https://worker-secret@new-api.internal');
+		});
+		current.runtime = new ImageWorkerRuntime(current.components);
+
+		await expect(current.runtime.start()).resolves.toBeUndefined();
+
+		expect(current.components.worker.start).toHaveBeenCalledOnce();
+		expect(current.components.integrationProbe.start).toHaveBeenCalledOnce();
+		expect(current.logger.warn).toHaveBeenCalledWith(
+			{
+				component: 'image-worker',
+				event: 'worker.integration_probe_failed'
+			},
+			expect.any(String)
+		);
+		expect(JSON.stringify(current.logger.warn.mock.calls)).not.toContain('worker-secret');
+		await current.runtime.stop();
 	});
 
 	it('preflights a private storage directory and reads the Worker secret without retaining it', async () => {
@@ -301,6 +337,7 @@ describe('ImageWorkerRuntime', () => {
 
 		expect(current.calls).toEqual([
 			'worker.stop',
+			'integration-probe.stop',
 			'execution.abort',
 			'coordinator.stop',
 			'billing.stop',
@@ -344,5 +381,83 @@ describe('ImageWorkerRuntime', () => {
 		expect(current.components.worker.stop).toHaveBeenCalledOnce();
 		expect(target.exitCode).toBeUndefined();
 		signals.dispose();
+	});
+});
+
+describe('IntegrationWorkerProbeScheduler', () => {
+	it('runs periodically without overlapping and waits for the active probe during shutdown', async () => {
+		vi.useFakeTimers();
+		let finishProbe!: () => void;
+		const probe = new Promise<void>((resolve) => {
+			finishProbe = resolve;
+		});
+		const runner = {
+			runOnce: vi.fn(async () => {
+				await probe;
+				return true;
+			})
+		};
+		const scheduler = new IntegrationWorkerProbeScheduler({
+			intervalMs: 50,
+			runner
+		});
+
+		try {
+			scheduler.start();
+			await vi.advanceTimersByTimeAsync(50);
+			expect(runner.runOnce).toHaveBeenCalledOnce();
+
+			await vi.advanceTimersByTimeAsync(500);
+			expect(runner.runOnce).toHaveBeenCalledOnce();
+
+			let stopped = false;
+			const stopping = scheduler.stop().then(() => {
+				stopped = true;
+			});
+			await Promise.resolve();
+			expect(stopped).toBe(false);
+
+			finishProbe();
+			await stopping;
+			expect(stopped).toBe(true);
+			await vi.advanceTimersByTimeAsync(500);
+			expect(runner.runOnce).toHaveBeenCalledOnce();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps polling after a failed probe without logging its raw error', async () => {
+		vi.useFakeTimers();
+		const logger = { warn: vi.fn() };
+		const runner = {
+			runOnce: vi
+				.fn()
+				.mockRejectedValueOnce(new Error('worker-key-material'))
+				.mockResolvedValue(false)
+		};
+		const scheduler = new IntegrationWorkerProbeScheduler({
+			intervalMs: 25,
+			logger,
+			runner
+		});
+
+		try {
+			scheduler.start();
+			await vi.advanceTimersByTimeAsync(50);
+
+			expect(runner.runOnce).toHaveBeenCalledTimes(2);
+			expect(logger.warn).toHaveBeenCalledWith(
+				{
+					component: 'image-worker',
+					event: 'worker.integration_probe_failed'
+				},
+				expect.any(String)
+			);
+			expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('worker-key-material');
+			await scheduler.stop();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

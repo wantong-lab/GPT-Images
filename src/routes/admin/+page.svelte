@@ -21,17 +21,24 @@
 		user: { id: string; role: Role; username: string };
 	};
 	type Settings = {
-		default_quota_bytes: number;
-		generation_service_paused: boolean;
-		max_outputs_per_job: number;
-		new_api_internal_url?: string | null;
-		new_api_public_url?: string | null;
+			default_quota_bytes: number;
+			generation_service_paused: boolean;
+			max_outputs_per_job: number;
 		per_user_queued_limit: number;
 		per_user_running_limit: number;
 		retention_days: number;
 		worker_concurrency: number;
 	};
-	type SettingsResponse = { settings: Settings; sso?: { hmac_configured: boolean } };
+		type SettingsResponse = { settings: Settings; sso?: { hmac_configured: boolean } };
+		type IntegrationAddresses = {
+			availability: 'available' | 'unavailable' | 'unknown';
+			candidate_phase: string;
+			candidate_version: number;
+			current_revision: number | null;
+			new_api_public_url: string | null;
+			new_api_web_url: string | null;
+			new_api_worker_url: string | null;
+		};
 	type Model = {
 		capabilities: Record<string, unknown>;
 		display_name: string;
@@ -71,7 +78,16 @@
 	};
 
 	let me: MeResponse | null = $state(null);
-	let settings: Settings = $state({ ...EMPTY_SETTINGS });
+		let settings: Settings = $state({ ...EMPTY_SETTINGS });
+		let integrationAddresses: IntegrationAddresses = $state({
+			availability: 'unknown',
+			candidate_phase: 'none',
+			candidate_version: 0,
+			current_revision: null,
+			new_api_public_url: '',
+			new_api_web_url: '',
+			new_api_worker_url: ''
+		});
 	let ssoConfigured = $state(false);
 	let models: Model[] = $state([]);
 	let modelDrafts: Record<string, ModelDraft> = $state({});
@@ -80,7 +96,8 @@
 	let quotaBytes = $state(0);
 	let quotaResult: QuotaResponse | null = $state(null);
 	let loading = $state(true);
-	let savingSettings = $state(false);
+		let savingSettings = $state(false);
+		let savingIntegration = $state(false);
 	let savingModel = $state<string | null>(null);
 	let loadingQuota = $state(false);
 	let savingQuota = $state(false);
@@ -160,8 +177,13 @@
 				requestJson<{ models: Model[] }>('/api/v1/admin/models')
 			]);
 			settings = { ...EMPTY_SETTINGS, ...settingsResponse.settings };
-			ssoConfigured = settingsResponse.sso?.hmac_configured ?? false;
-			models = modelsResponse.models;
+				ssoConfigured = settingsResponse.sso?.hmac_configured ?? false;
+				models = modelsResponse.models;
+				if (currentUser?.role === 100) {
+					integrationAddresses = await requestJson<IntegrationAddresses>(
+						'/api/v1/admin/integration/addresses'
+					);
+				}
 			modelDrafts = Object.fromEntries(
 				models.map((model) => [
 					model.model_id,
@@ -198,10 +220,6 @@
 				retention_days: settings.retention_days,
 				worker_concurrency: settings.worker_concurrency
 			};
-			if (isSuperAdmin) {
-				patch.new_api_public_url = settings.new_api_public_url ?? null;
-				patch.new_api_internal_url = settings.new_api_internal_url ?? null;
-			}
 			const result = await requestJson<SettingsResponse>('/api/v1/admin/settings', {
 				body: JSON.stringify(patch),
 				headers: headers(),
@@ -214,6 +232,32 @@
 			error = caught instanceof Error ? caught.message : '基础设置保存失败。';
 		} finally {
 			savingSettings = false;
+		}
+	}
+
+	async function saveIntegrationAddresses(): Promise<void> {
+		if (!me || !isSuperAdmin || savingIntegration) return;
+		resetNotice();
+		savingIntegration = true;
+		try {
+			integrationAddresses = await requestJson<IntegrationAddresses>(
+				'/api/v1/admin/integration/addresses',
+				{
+					body: JSON.stringify({
+						expected_candidate_version: integrationAddresses.candidate_version,
+						new_api_public_url: integrationAddresses.new_api_public_url,
+						new_api_web_url: integrationAddresses.new_api_web_url,
+						new_api_worker_url: integrationAddresses.new_api_worker_url
+					}),
+					headers: headers(),
+					method: 'PUT'
+				}
+			);
+			success = 'New API 地址草稿已保存。';
+		} catch (caught) {
+			error = caught instanceof Error ? caught.message : 'New API 地址保存失败。';
+		} finally {
+			savingIntegration = false;
 		}
 	}
 
@@ -340,11 +384,12 @@
 				<label class="admin-toggle" for="service-paused"><input id="service-paused" type="checkbox" bind:checked={settings.generation_service_paused} /><span><strong>暂停新生成任务</strong><small>暂停时保留登录、历史和管理能力。</small></span></label>
 			</div>
 
-			{#if isSuperAdmin}
-				<div class="admin-subsection" aria-labelledby="new-api-title">
-					<div class="admin-subsection-heading"><Server aria-hidden="true" size={17} /><div><h3 id="new-api-title">New API 地址</h3><p>公网地址供浏览器登录，内网地址供服务端调用。</p></div><span class:admin-status-ok={ssoConfigured} class="admin-status"><span class="status-dot" class:status-ready={ssoConfigured}></span>{ssoConfigured ? 'SSO 密钥已配置' : 'SSO 密钥未配置'}</span></div>
-					<div class="admin-form-grid admin-form-grid-two"><div class="admin-field"><label for="public-url">New API 公网地址</label><input id="public-url" type="url" placeholder="https://api.example.com" bind:value={settings.new_api_public_url} /></div><div class="admin-field"><label for="internal-url">New API Docker 内网地址</label><input id="internal-url" type="url" placeholder="http://new-api:3000" bind:value={settings.new_api_internal_url} /></div></div>
-				</div>
+				{#if isSuperAdmin}
+					<div class="admin-subsection" aria-labelledby="new-api-title">
+						<div class="admin-subsection-heading"><Server aria-hidden="true" size={17} /><div><h3 id="new-api-title">New API 地址</h3><p>候选版本 {integrationAddresses.candidate_version} · 当前 revision {integrationAddresses.current_revision ?? '无'}</p></div><span class:admin-status-ok={ssoConfigured} class="admin-status"><span class="status-dot" class:status-ready={ssoConfigured}></span>{integrationAddresses.availability}</span></div>
+						<div class="admin-form-grid"><div class="admin-field"><label for="public-url">New API 公网地址</label><input id="public-url" type="url" placeholder="https://api.example.com" bind:value={integrationAddresses.new_api_public_url} /></div><div class="admin-field"><label for="web-url">New API Web 服务地址</label><input id="web-url" type="url" placeholder="http://172.18.0.2:3000" bind:value={integrationAddresses.new_api_web_url} /></div><div class="admin-field"><label for="worker-url">New API Worker 服务地址</label><input id="worker-url" type="url" placeholder="http://172.18.0.2:3000" bind:value={integrationAddresses.new_api_worker_url} /></div></div>
+						<div class="model-row-actions"><button class="secondary-button" type="button" onclick={() => void saveIntegrationAddresses()} disabled={savingIntegration}><Save aria-hidden="true" size={15} />{savingIntegration ? '保存中…' : '保存地址草稿'}</button></div>
+					</div>
 			{/if}
 		</section>
 

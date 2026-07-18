@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
-import type { NewApiWebClient } from '../new-api/web-client';
+import type { NewApiSsoIdentity } from '../new-api/web-client';
 import { constantTimeTokenEqual } from './csrf';
 import type { SessionService } from './session-service';
 import type { CreatedSession } from './types';
@@ -14,6 +14,11 @@ export class SsoInputError extends Error {
 	}
 }
 
+export interface NewApiSsoClient {
+	exchangeSso(ticket: string, state: string): Promise<NewApiSsoIdentity>;
+	prepareSso(request: string, state: string): Promise<string>;
+}
+
 function requireOpaque(value: string | null): string {
 	if (!value || !OPAQUE_VALUE.test(value)) throw new SsoInputError();
 	return value;
@@ -21,7 +26,7 @@ function requireOpaque(value: string | null): string {
 
 export class SsoService {
 	constructor(
-		private readonly newApi: NewApiWebClient,
+		private readonly newApi: NewApiSsoClient,
 		private readonly sessions: SessionService,
 		private readonly stateFactory: () => string = () => randomBytes(32).toString('base64url')
 	) {}

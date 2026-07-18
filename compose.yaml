@@ -50,6 +50,45 @@ services:
       - image-files:/data/images
     networks: [image-private]
 
+  image-key-init:
+    build:
+      context: .
+      target: key-init
+    environment:
+      KEY_OWNER_UID: "1000"
+      KEY_OWNER_GID: "1000"
+      WEB_KEY_DIR: /keys/web
+      WORKER_KEY_DIR: /keys/worker
+      PAIRING_KEY_DIR: /keys/pairing
+    volumes:
+      - image-service-key-web:/keys/web
+      - image-service-key-worker:/keys/worker
+      - image-service-key-pairing:/keys/pairing
+    network_mode: none
+    restart: "no"
+
+  image-pairing-agent:
+    build:
+      context: .
+      target: pairing-agent
+    environment:
+      PAIRING_AGENT_PORT: "3100"
+      PAIRING_KEY_DIR: /keys/pairing
+      WEB_KEY_FILE: /keys/web/image_sso_hmac
+    volumes:
+      - image-service-key-web:/keys/web:ro
+      - image-service-key-pairing:/keys/pairing
+    depends_on:
+      image-key-init:
+        condition: service_completed_successfully
+    networks: [image-private]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
   image-web:
     build:
       context: .
@@ -60,23 +99,23 @@ services:
       DATABASE_URL: postgres://${IMAGE_POSTGRES_USER:-image_app}:${IMAGE_POSTGRES_PASSWORD:?set IMAGE_POSTGRES_PASSWORD}@image-postgres:5432/${IMAGE_POSTGRES_DB:-image_platform}
       REDIS_URL: redis://image-redis:6379/0
       IMAGE_STORAGE_ROOT: /data/images
-      NEW_API_BOOTSTRAP_INTERNAL_URL: ${NEW_API_BOOTSTRAP_INTERNAL_URL:?set bootstrap URL}
-      IMAGE_SSO_HMAC_FILE: /run/secrets/image_sso_hmac
+      IMAGE_SSO_HMAC_FILE: /run/image-keys/web/image_sso_hmac
+      IMAGE_PAIRING_AGENT_URL: http://image-pairing-agent:3100
     volumes:
       - image-files:/data/images
-    # Standalone Compose mounts file secrets as root:0600. Keep the service
-    # root-owned until deployment switches to uid/gid-aware Docker secrets;
-    # otherwise the application cannot read its HMAC file.
-    user: "0:0"
-    secrets: [image_sso_hmac]
+      - image-service-key-web:/run/image-keys/web:ro
     depends_on:
       image-migrate:
         condition: service_completed_successfully
       image-storage-init:
         condition: service_completed_successfully
+      image-key-init:
+        condition: service_completed_successfully
+      image-pairing-agent:
+        condition: service_healthy
       image-redis:
         condition: service_healthy
-    networks: [image-private, new-api-private]
+    networks: [image-private, image-egress]
     ports:
       - "${IMAGE_BIND_ADDRESS:-127.0.0.1}:${IMAGE_PORT:-3000}:3000"
     healthcheck:
@@ -94,35 +133,51 @@ services:
       DATABASE_URL: postgres://${IMAGE_POSTGRES_USER:-image_app}:${IMAGE_POSTGRES_PASSWORD:?set IMAGE_POSTGRES_PASSWORD}@image-postgres:5432/${IMAGE_POSTGRES_DB:-image_platform}
       REDIS_URL: redis://image-redis:6379/0
       IMAGE_STORAGE_ROOT: /data/images
-      IMAGE_WORKER_HMAC_FILE: /run/secrets/image_worker_hmac
+      IMAGE_WORKER_HMAC_FILE: /run/image-keys/worker/image_worker_hmac
     volumes:
       - image-files:/data/images
-    # See image-web: standalone Compose secret bind mounts are root:0600.
-    user: "0:0"
-    secrets: [image_worker_hmac]
+      - image-service-key-worker:/run/image-keys/worker:ro
     depends_on:
       image-migrate:
         condition: service_completed_successfully
       image-storage-init:
         condition: service_completed_successfully
+      image-key-init:
+        condition: service_completed_successfully
       image-redis:
         condition: service_healthy
-    networks: [image-private, new-api-private]
+    networks: [image-private, image-egress]
     restart: unless-stopped
+
+  image-recovery:
+    build:
+      context: .
+      target: migrate
+    profiles: [recovery]
+    command: ["bun", "run", "scripts/issue-recovery-token.ts"]
+    environment:
+      NODE_ENV: production
+      APP_ORIGIN: ${IMAGE_PUBLIC_ORIGIN:?set IMAGE_PUBLIC_ORIGIN}
+      DATABASE_URL: postgres://${IMAGE_POSTGRES_USER:-image_app}:${IMAGE_POSTGRES_PASSWORD:?set IMAGE_POSTGRES_PASSWORD}@image-postgres:5432/${IMAGE_POSTGRES_DB:-image_platform}
+    depends_on:
+      image-migrate:
+        condition: service_completed_successfully
+    networks: [image-private]
+    restart: "no"
 
 networks:
   image-private:
     internal: true
-  new-api-private:
-    external: true
+  # This Compose-created network gives Web and Worker outbound reachability
+  # to the separately deployed New API Docker IPs. It is not shared by name.
+  image-egress:
 
 volumes:
   image-postgres-data:
   image-redis-data:
   image-files:
-
-secrets:
-  image_sso_hmac:
-    file: ${IMAGE_SSO_HMAC_FILE:?set IMAGE_SSO_HMAC_FILE}
-  image_worker_hmac:
-    file: ${IMAGE_WORKER_HMAC_FILE:?set IMAGE_WORKER_HMAC_FILE}
+  image-service-key-web:
+  image-service-key-worker:
+  # The one-time pairing copies are intentionally not mounted into a normal
+  # runtime service. A dedicated setup helper must consume them exactly once.
+  image-service-key-pairing:

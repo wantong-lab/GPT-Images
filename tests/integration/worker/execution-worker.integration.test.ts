@@ -33,6 +33,7 @@ import {
 } from '$lib/server/queue/worker';
 import { FileStorage } from '$lib/server/storage';
 import { createVersionedImageProcessor } from '$lib/server/worker/runtime';
+import { setTestIntegrationAvailable } from '../jobs/integration-gate-fixture';
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 const testRedisUrl = process.env.TEST_REDIS_URL;
@@ -178,6 +179,7 @@ describe('BullMQ processor integration with dedicated PostgreSQL and Redis', () 
 		await setSetting('per_user_running_limit', 1);
 		await setSetting('retention_days', 0);
 		await setSetting('worker_concurrency', 4);
+		await setTestIntegrationAvailable(pool);
 
 		storageRoot = await mkdtemp(join(tmpdir(), 'gpt-images-worker-integration-'));
 		await chmod(storageRoot, 0o700);

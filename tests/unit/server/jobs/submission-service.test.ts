@@ -330,6 +330,12 @@ describe('JobSubmissionService', () => {
 
 	it.each([
 		{
+			code: 'INTEGRATION_UNAVAILABLE' as const,
+			details: {},
+			expectedCode: 'INTEGRATION_UNAVAILABLE',
+			status: 503
+		},
+		{
 			code: 'SERVICE_PAUSED' as const,
 			details: {},
 			expectedCode: 'SERVICE_PAUSED',

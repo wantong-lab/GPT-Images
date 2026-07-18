@@ -42,13 +42,20 @@ function reservationBytes(value: string): number {
 export class TokenRepository {
 	constructor(private readonly pool: Pool) {}
 
-	async getNewApiInternalUrl(): Promise<string | undefined> {
+	async getNewApiWebConfiguration(): Promise<
+		Readonly<{ revision: number; url: string }> | undefined
+	> {
 		try {
-			const result = await this.pool.query<{ value: unknown }>(
-				"SELECT value FROM app_settings WHERE key = 'new_api_internal_url'"
+			const result = await this.pool.query<{ revision: unknown; url: unknown }>(
+				`SELECT revision::text, web_url AS url
+				 FROM current_integration_configuration
+				 WHERE availability = 'available'`
 			);
-			const value = result.rows[0]?.value;
-			return typeof value === 'string' ? value : undefined;
+			const row = result.rows[0];
+			const revision = typeof row?.revision === 'string' ? Number(row.revision) : Number.NaN;
+			return typeof row?.url === 'string' && Number.isSafeInteger(revision) && revision > 0
+				? { revision, url: row.url }
+				: undefined;
 		} catch {
 			throw new TokenRepositoryUnavailableError();
 		}

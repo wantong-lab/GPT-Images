@@ -46,11 +46,16 @@ describe('model capability schema', () => {
 
 describe('TokenRepository', () => {
 	it('loads the managed internal URL without accepting a caller-selected setting key', async () => {
-		const { query, repository } = repositoryWith([{ value: 'http://new-api:3000' }]);
+		const { query, repository } = repositoryWith([
+			{ revision: '9', url: 'http://new-api:3000' }
+		]);
 
-		await expect(repository.getNewApiInternalUrl()).resolves.toBe('http://new-api:3000');
+		await expect(repository.getNewApiWebConfiguration()).resolves.toEqual({
+			revision: 9,
+			url: 'http://new-api:3000'
+		});
 		expect(query).toHaveBeenCalledWith(
-			"SELECT value FROM app_settings WHERE key = 'new_api_internal_url'"
+			expect.stringContaining('current_integration_configuration')
 		);
 	});
 

@@ -11,9 +11,9 @@ const configSchema = z.object({
 	APP_ORIGIN: optionalNonEmptyString,
 	DATABASE_URL: optionalNonEmptyString,
 	IMAGE_SSO_HMAC_FILE: optionalNonEmptyString,
+	IMAGE_PAIRING_AGENT_URL: optionalNonEmptyString,
 	IMAGE_STORAGE_ROOT: optionalNonEmptyString,
 	LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
-	NEW_API_BOOTSTRAP_INTERNAL_URL: optionalNonEmptyString,
 	NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
 	REDIS_URL: optionalNonEmptyString
 });
@@ -22,10 +22,10 @@ export type AppConfig = Readonly<{
 	appOrigin?: string;
 	databaseUrl?: string;
 	imageSsoHmacFile?: string;
+	imagePairingAgentUrl?: string;
 	imageStorageRoot: string;
 	imageStorageRootConfigured: boolean;
 	logLevel: z.infer<typeof configSchema>['LOG_LEVEL'];
-	newApiBootstrapInternalUrl?: string;
 	nodeEnv: z.infer<typeof configSchema>['NODE_ENV'];
 	redisUrl?: string;
 }>;
@@ -37,18 +37,18 @@ export function parseConfig(source: NodeJS.ProcessEnv = process.env): AppConfig 
 	const appOrigin = parsed.APP_ORIGIN
 		? validateApplicationOrigin(parsed.APP_ORIGIN, parsed.NODE_ENV === 'production')
 		: undefined;
-	const newApiBootstrapInternalUrl = parsed.NEW_API_BOOTSTRAP_INTERNAL_URL
-		? validateInternalBaseUrl(parsed.NEW_API_BOOTSTRAP_INTERNAL_URL)
+	const imagePairingAgentUrl = parsed.IMAGE_PAIRING_AGENT_URL
+		? validateInternalBaseUrl(parsed.IMAGE_PAIRING_AGENT_URL)
 		: undefined;
 
 	return Object.freeze({
 		appOrigin,
 		databaseUrl: parsed.DATABASE_URL,
 		imageSsoHmacFile: parsed.IMAGE_SSO_HMAC_FILE,
+		imagePairingAgentUrl,
 		imageStorageRoot: parsed.IMAGE_STORAGE_ROOT ?? './data/images',
 		imageStorageRootConfigured: parsed.IMAGE_STORAGE_ROOT !== undefined,
 		logLevel: parsed.LOG_LEVEL,
-		newApiBootstrapInternalUrl,
 		nodeEnv: parsed.NODE_ENV,
 		redisUrl: parsed.REDIS_URL
 	});

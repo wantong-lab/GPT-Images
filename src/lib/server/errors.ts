@@ -68,6 +68,9 @@ const PUBLIC_ERRORS = {
 	},
 	FORBIDDEN: { message: '当前账户无权执行此操作。', status: 403 },
 	IDEMPOTENCY_CONFLICT: { message: '该请求与已有任务冲突。', status: 409 },
+	INTEGRATION_CONFLICT: { message: '集成配置已变化，请刷新后重试。', status: 409 },
+	INTEGRATION_UNAVAILABLE: { message: 'New API 集成暂时不可用，请稍后重试。', status: 503 },
+	INTEGRATION_UNCONFIGURED: { message: 'New API 集成尚未完成配置。', status: 503 },
 	INTERNAL_ERROR: { message: '服务器暂时无法处理请求。', status: 500 },
 	INVALID_IMAGE: { message: '图片文件无效。', status: 400 },
 	INVALID_JOB_STATE: { message: '任务当前状态不允许此操作。', status: 409 },
@@ -80,6 +83,8 @@ const PUBLIC_ERRORS = {
 	INVALID_SESSION: { message: '会话无效。', status: 401 },
 	INVALID_TICKET: { message: '登录凭证无效或已过期。', status: 401 },
 	MODEL_NOT_ALLOWED: { message: '所选密钥不能使用该模型。', status: 422 },
+	PAIRING_BUNDLE_ALREADY_VIEWED: { message: '本次初始化的服务密钥已经查看。', status: 410 },
+	PAIRING_SERVICE_UNAVAILABLE: { message: '服务密钥暂时无法读取。', status: 503 },
 	QUEUE_LIMIT_REACHED: {
 		details: detailSchemas.limit,
 		message: '排队或执行中的任务已达到上限。',
@@ -91,9 +96,13 @@ const PUBLIC_ERRORS = {
 		status: 409
 	},
 	RESOURCE_NOT_FOUND: { message: '请求的资源不存在。', status: 404 },
+	RECOVERY_AUTHENTICATION_REQUIRED: { message: '恢复凭据无效或已过期。', status: 401 },
+	RECOVERY_UNAVAILABLE: { message: '当前部署不能进入地址恢复流程。', status: 409 },
 	RETRY_INPUTS_UNAVAILABLE: { message: '原任务输入已过期或不可用。', status: 409 },
 	SERVICE_PAUSED: { message: '生成服务已暂停。', status: 503 },
 	SESSION_EXPIRED: { message: '会话已过期，请重新登录。', status: 401 },
+	SETUP_AUTHENTICATION_REQUIRED: { message: '初始化凭据无效或已过期。', status: 401 },
+	SETUP_CLOSED: { message: '初始化流程已经关闭。', status: 410 },
 	SUBMISSION_OUTCOME_UNKNOWN: {
 		message: '任务提交状态暂时无法确认，请使用相同请求重试。',
 		status: 503

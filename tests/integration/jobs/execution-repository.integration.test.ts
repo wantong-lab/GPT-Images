@@ -11,6 +11,11 @@ import {
 	type GeneratedImageSettlement
 } from '$lib/server/jobs/execution-repository';
 import { HistoryRepository } from '$lib/server/jobs/history-repository';
+import {
+	setTestIntegrationAvailable,
+	TEST_AVAILABILITY_EPOCH,
+	TEST_INTEGRATION_REVISION
+} from './integration-gate-fixture';
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 const now = new Date('2026-07-17T12:00:00.000Z');
@@ -152,7 +157,14 @@ describe('image job execution repository', () => {
 	async function start(job: ClaimedExecutionJob) {
 		const attemptId = randomUUID();
 		const requestId = imageRequestId();
-		const result = await repository.startAttempt({ attemptId, jobId: job.id, leaseId: job.leaseId, requestId });
+		const result = await repository.startAttempt({
+			attemptId,
+			availabilityEpoch: job.availabilityEpoch,
+			integrationRevision: job.integrationRevision,
+			jobId: job.id,
+			leaseId: job.leaseId,
+			requestId
+		});
 		expect(result).toMatchObject({ attemptNumber: 1, kind: 'started', requestId });
 		return { attemptId, requestId };
 	}
@@ -191,6 +203,7 @@ describe('image job execution repository', () => {
 		await setting('per_user_running_limit', 1);
 		await setting('retention_days', 0);
 		await setting('worker_concurrency', 4);
+		await setTestIntegrationAvailable(pool);
 	});
 
 	afterEach(async () => {
@@ -218,12 +231,164 @@ describe('image job execution repository', () => {
 		await expect(
 			repository.startAttempt({
 				attemptId: randomUUID(),
+				availabilityEpoch: winner.job.availabilityEpoch,
+				integrationRevision: winner.job.integrationRevision,
 				jobId,
 				leaseId: winner.leaseId === firstLease ? secondLease : firstLease,
 				requestId: imageRequestId()
 			})
 		).resolves.toEqual({ kind: 'stale' });
 		await expect(repository.heartbeat({ jobId, leaseDurationMs: 120_000, leaseId: winner.leaseId })).resolves.toBe(true);
+	});
+
+	it('leaves a queued job deferred with no attempt when integration closes before claim', async () => {
+		const userId = await createUser();
+		const jobId = await createJob(userId);
+		await pool.query(
+			`UPDATE integration_control
+			 SET availability = 'unavailable', availability_epoch = availability_epoch + 1
+			 WHERE singleton = true`
+		);
+
+		await expect(claim(jobId)).resolves.toEqual({ kind: 'integration_unavailable' });
+		const state = await pool.query<{
+			attempt_count: number;
+			attempt_rows: string;
+			deferred_reason: string | null;
+			status: string;
+		}>(
+			`SELECT j.status, j.deferred_reason, j.attempt_count,
+			        count(a.id)::text AS attempt_rows
+			 FROM image_jobs AS j
+			 LEFT JOIN job_attempts AS a ON a.job_id = j.id
+			 WHERE j.id = $1
+			 GROUP BY j.id`,
+			[jobId]
+		);
+		expect(state.rows[0]).toEqual({
+			attempt_count: 0,
+			attempt_rows: '0',
+			deferred_reason: 'integration_unavailable',
+			status: 'queued'
+		});
+	});
+
+	it('requeues without creating an attempt when the gate closes after claim', async () => {
+		const userId = await createUser();
+		const jobId = await createJob(userId);
+		const job = await claimedJob(jobId);
+		await pool.query(
+			`UPDATE integration_control
+			 SET availability = 'unavailable', availability_epoch = availability_epoch + 1
+			 WHERE singleton = true`
+		);
+
+		await expect(
+			repository.startAttempt({
+				attemptId: randomUUID(),
+				availabilityEpoch: job.availabilityEpoch,
+				integrationRevision: job.integrationRevision,
+				jobId,
+				leaseId: job.leaseId,
+				requestId: imageRequestId()
+			})
+		).resolves.toEqual({ kind: 'integration_unavailable' });
+		const state = await pool.query<{
+			attempt_count: number;
+			attempt_rows: string;
+			deferred_reason: string | null;
+			status: string;
+		}>(
+			`SELECT j.status, j.deferred_reason, j.attempt_count,
+			        count(a.id)::text AS attempt_rows
+			 FROM image_jobs AS j
+			 LEFT JOIN job_attempts AS a ON a.job_id = j.id
+			 WHERE j.id = $1
+			 GROUP BY j.id`,
+			[jobId]
+		);
+		expect(state.rows[0]).toEqual({
+			attempt_count: 0,
+			attempt_rows: '0',
+			deferred_reason: 'integration_unavailable',
+			status: 'queued'
+		});
+	});
+
+	it('closes a provisional attempt without budget and resumes on a later audit attempt', async () => {
+		const userId = await createUser();
+		const jobId = await createJob(userId);
+		const job = await claimedJob(jobId);
+		const first = await start(job);
+		await pool.query(
+			`UPDATE integration_control
+			 SET availability = 'unavailable', availability_epoch = availability_epoch + 1
+			 WHERE singleton = true`
+		);
+
+		await expect(
+			repository.markDispatched({ attemptId: first.attemptId, jobId, leaseId: job.leaseId })
+		).resolves.toEqual({ kind: 'integration_unavailable' });
+		let state = await pool.query<{
+			attempt_count: number;
+			attempt_number: number;
+			deferred_reason: string | null;
+			request_dispatched_at: Date | null;
+			retry_budget_consumed: boolean;
+			status: string;
+		}>(
+			`SELECT j.status, j.deferred_reason, j.attempt_count,
+			        a.attempt_number, a.retry_budget_consumed, a.request_dispatched_at
+			 FROM image_jobs AS j
+			 JOIN job_attempts AS a ON a.job_id = j.id
+			 WHERE j.id = $1`,
+			[jobId]
+		);
+		expect(state.rows[0]).toEqual({
+			attempt_count: 0,
+			attempt_number: 1,
+			deferred_reason: 'integration_unavailable',
+			request_dispatched_at: null,
+			retry_budget_consumed: false,
+			status: 'queued'
+		});
+
+		await setTestIntegrationAvailable(pool);
+		const resumed = await claimedJob(jobId);
+		const secondAttemptId = randomUUID();
+		const secondRequestId = imageRequestId();
+		await expect(
+			repository.startAttempt({
+				attemptId: secondAttemptId,
+				availabilityEpoch: resumed.availabilityEpoch,
+				integrationRevision: resumed.integrationRevision,
+				jobId,
+				leaseId: resumed.leaseId,
+				requestId: secondRequestId
+			})
+		).resolves.toMatchObject({ attemptNumber: 2, kind: 'started' });
+		await expect(
+			repository.markDispatched({ attemptId: secondAttemptId, jobId, leaseId: resumed.leaseId })
+		).resolves.toEqual({ kind: 'dispatched' });
+
+		state = await pool.query(
+			`SELECT j.status, j.deferred_reason, j.attempt_count,
+			        a.attempt_number, a.retry_budget_consumed, a.request_dispatched_at
+			 FROM image_jobs AS j
+			 JOIN job_attempts AS a ON a.job_id = j.id
+			 WHERE j.id = $1 AND a.id = $2`,
+			[jobId, secondAttemptId]
+		);
+		expect(state.rows[0]).toMatchObject({
+			attempt_count: 1,
+			attempt_number: 2,
+			deferred_reason: null,
+			retry_budget_consumed: true,
+			status: 'processing'
+		});
+		expect(state.rows[0]?.request_dispatched_at).toBeInstanceOf(Date);
+		expect(resumed.integrationRevision).toBe(TEST_INTEGRATION_REVISION);
+		expect(resumed.availabilityEpoch).toBe(TEST_AVAILABILITY_EPOCH);
 	});
 
 	it('refuses every execution mutation after the PostgreSQL lease expires', async () => {
@@ -234,7 +399,9 @@ describe('image job execution repository', () => {
 		clockNow = new Date(now.getTime() + 120_001);
 
 		expect(await repository.heartbeat({ jobId, leaseDurationMs: 120_000, leaseId: job.leaseId })).toBe(false);
-		expect(await repository.markDispatched({ attemptId: attempt.attemptId, jobId, leaseId: job.leaseId })).toBe(false);
+		expect(
+			await repository.markDispatched({ attemptId: attempt.attemptId, jobId, leaseId: job.leaseId })
+		).toEqual({ kind: 'stale' });
 		expect(
 			await repository.retryNotForwarded({
 				attemptId: attempt.attemptId,
@@ -268,7 +435,7 @@ describe('image job execution repository', () => {
 			const guard = await pool.connect();
 			let transactionOpen = false;
 			let heartbeatPromise: Promise<boolean> | undefined;
-			let dispatchPromise: Promise<boolean> | undefined;
+			let dispatchPromise: ReturnType<ExecutionRepository['markDispatched']> | undefined;
 
 			try {
 				await guard.query('BEGIN');
@@ -293,7 +460,14 @@ describe('image job execution repository', () => {
 				const attemptId = randomUUID();
 				const requestId = imageRequestId();
 				await expect(
-					liveRepository.startAttempt({ attemptId, jobId, leaseId: job.leaseId, requestId })
+					liveRepository.startAttempt({
+						attemptId,
+						availabilityEpoch: job.availabilityEpoch,
+						integrationRevision: job.integrationRevision,
+						jobId,
+						leaseId: job.leaseId,
+						requestId
+					})
 				).resolves.toMatchObject({ kind: 'started', requestId });
 
 				await guard.query('BEGIN');
@@ -330,7 +504,7 @@ describe('image job execution repository', () => {
 				await guard.query('COMMIT');
 				transactionOpen = false;
 				await expect(heartbeatPromise).resolves.toBe(false);
-				await expect(dispatchPromise).resolves.toBe(false);
+				await expect(dispatchPromise).resolves.toEqual({ kind: 'stale' });
 
 				const unchanged = await pool.query<{
 					active: boolean;
@@ -382,6 +556,9 @@ describe('image job execution repository', () => {
 		let current: { attemptId: string; requestId: string } = await start(job);
 
 		for (let attemptNumber = 1; attemptNumber <= 3; attemptNumber += 1) {
+			await expect(
+				repository.markDispatched({ attemptId: current.attemptId, jobId, leaseId: job.leaseId })
+			).resolves.toEqual({ kind: 'dispatched' });
 			const result = await repository.retryNotForwarded({
 				attemptId: current.attemptId,
 				errorCode: 'UPSTREAM_NOT_FORWARDED',
@@ -465,7 +642,7 @@ describe('image job execution repository', () => {
 				jobId: dispatchedJobId,
 				leaseId: dispatchedJob.leaseId
 			})
-		).toBe(true);
+		).toEqual({ kind: 'dispatched' });
 		await expect(history.cancel(dispatchedJobId, dispatchedUser)).resolves.toMatchObject({
 			kind: 'requested'
 		});
@@ -543,7 +720,7 @@ describe('image job execution repository', () => {
 				jobId: afterDispatchJobId,
 				leaseId: afterDispatchJob.leaseId
 			})
-		).resolves.toBe(true);
+		).resolves.toEqual({ kind: 'dispatched' });
 		await expect(history.cancel(afterDispatchJobId, afterDispatchUser)).resolves.toMatchObject({
 			kind: 'requested'
 		});
@@ -612,7 +789,9 @@ describe('image job execution repository', () => {
 		const jobId = await createJob(userId);
 		const job = await claimedJob(jobId);
 		const attempt = await start(job);
-		expect(await repository.markDispatched({ attemptId: attempt.attemptId, jobId, leaseId: job.leaseId })).toBe(true);
+		expect(
+			await repository.markDispatched({ attemptId: attempt.attemptId, jobId, leaseId: job.leaseId })
+		).toEqual({ kind: 'dispatched' });
 
 		await expect(
 			repository.settleNotForwarded({
@@ -656,7 +835,9 @@ describe('image job execution repository', () => {
 		const jobId = await createJob(userId, { reservationBytes: 100 });
 		const job = await claimedJob(jobId);
 		const attempt = await start(job);
-		expect(await repository.markDispatched({ attemptId: attempt.attemptId, jobId, leaseId: job.leaseId })).toBe(true);
+		expect(
+			await repository.markDispatched({ attemptId: attempt.attemptId, jobId, leaseId: job.leaseId })
+		).toEqual({ kind: 'dispatched' });
 
 		const image = output(userId, jobId, 200);
 		await expect(
@@ -717,7 +898,7 @@ describe('image job execution repository', () => {
 				jobId,
 				leaseId: job.leaseId
 			})
-		).toBe(true);
+		).toEqual({ kind: 'dispatched' });
 
 		const image = output(userId, jobId, 10);
 		await expect(
@@ -827,6 +1008,7 @@ describe('image job execution repository', () => {
 		await pool.query('UPDATE storage_accounts SET reserved_bytes = 0 WHERE user_id = $1', [
 			failedUser
 		]);
+		await pool.query('UPDATE image_jobs SET reservation_bytes = 100 WHERE id = $1', [failedJob]);
 		clockNow = new Date(now.getTime() + 30_000);
 
 		const first = await repository.recoverExpired({ limit: 1 });
@@ -840,11 +1022,11 @@ describe('image job execution repository', () => {
 			[[failedJob, healthyJob]]
 		);
 		expect(new Map(states.rows.map((row) => [row.id, row.status]))).toEqual(
-			new Map([
-				[failedJob, 'processing'],
-				[healthyJob, 'uncertain']
-			])
-		);
+				new Map([
+					[failedJob, 'processing'],
+					[healthyJob, 'queued']
+				])
+			);
 	});
 
 	it(

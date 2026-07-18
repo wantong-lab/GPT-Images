@@ -44,9 +44,9 @@ flowchart LR
 - 两套 PostgreSQL 不共享实例、数据库或凭据。
 - 两套 Redis 不共享实例、逻辑库或 Key 空间。
 - 两套系统不共享 session、Cookie 密钥或文件卷。
-- 共享 Docker 网络只连接 `new-api`、`image-web` 和 `image-worker`。
-- PostgreSQL、Redis 和文件存储不加入共享网络。
-- 浏览器不能访问 New API Docker 内网地址。
+- 文生图平台和 New API 保留各自的 Compose 网络，不要求创建或加入共享 Docker 网络。
+- `image-web` 和 `image-worker` 通过管理员配置的 IP/端口访问 New API；连通性由独立探测验证。正式环境允许直接配置可能随 New API 重建而变化的 Docker IP，并由部署者通过草稿验证流程手动更新。
+- PostgreSQL、Redis 和文件存储不向另一套系统开放。普通用户浏览器不使用 Web/Worker 服务地址。
 - 文件卷根由部署预先创建为 `0700`，只挂载给受控的 image-web/image-worker；同 UID 卷写权限属于可信组件边界，不向不可信 sidecar 开放。
 
 ## 让每个组件只掌握必要信息
@@ -65,10 +65,48 @@ flowchart LR
 - SSO 服务密钥：供 `image-web` 兑换票据、验证用户和读取 Token 元数据。
 - Worker 服务密钥：供 `image-worker` 在执行前读取真实 Key 和查询扣费日志。
 
-密钥通过文件挂载提供给容器，应用只读取 `*_FILE` 路径。首期不把密钥值放进环境变量或管理页面。
-New API 每次验签同时验证两个密钥文件确实不同；同路径、同 inode 或相同内容都 fail closed。`image-web` 不解析也不挂载 Worker 密钥，Worker 容器不挂载 Web 密钥。
+文生图平台首次启动时由一次性初始化容器自动生成两把密钥：Web 与 Worker 的运行时副本分别进入互相隔离的持久卷，临时配对副本进入第三个配对卷，并只在受限初始化网页中展示。New API 的 SUPER_ADMIN 文生图配置页只在首次配对前通过只写字段接收密钥，后端原子写入 New API 自己的版本化 Secret 候选；New API 数据库只保存状态、revision 和不可逆指纹，任何响应都不回显明文。两套系统保存相同密钥值但不共享 Secret 卷，也不把密钥放入普通配置表或环境变量。`image-web` 验证 New API commit receipt 后立即删除并 fsync 临时副本，不等待 ACK；长期密钥卷丢失时必须 fail closed。
 
-Svelte 还需要 `NEW_API_BOOTSTRAP_INTERNAL_URL`。它是部署时提供的恢复地址，只用于登录握手和持久化配置失效后的管理员恢复；普通生成始终使用 SUPER_ADMIN 保存并测试通过的内网地址。
+New API 每次验签同时验证两把密钥确实不同；相同内容必须 fail closed。候选 Web 密钥只授权 candidate offer、Web probe 和配对 `prepare/commit/status/ack`，候选 Worker 密钥只授权 Worker probe。正常运行时 `image-web` 不能读取 Worker 密钥，Worker 不能读取 Web 密钥。首次配对完成后，任何密钥字段写入返回 `409 SERVICE_KEY_ROTATION_UNSUPPORTED`；后续地址探测使用当前密钥。文生图平台不再依赖部署时的 bootstrap 内网地址；未配置状态使用一次性初始化令牌，初始化完成后的登录闭锁使用显式 recovery profile 恢复。
+
+## 通过可恢复协议提升配置
+
+集成状态拆为生命周期、候选阶段、当前可用性、管理员暂停和 break-glass 五个正交维度。只有完成 ACK 的当前 revision 承载正常流量；候选失败、自动恢复和恢复令牌不能覆盖当前 revision 或清除管理员暂停。
+
+```mermaid
+sequenceDiagram
+    participant W as image-web coordinator
+    participant Q as image-worker probe executor
+    participant N as New API participant
+    participant P as image-postgres
+
+    W->>P: persist immutable candidate revision + digest
+    N->>W: durable candidate offer via public Svelte origin
+    W->>P: persist remote offer and verify fingerprints
+    W->>N: public entry and candidate Web probe
+    W->>P: create durable Worker probe request
+    Q->>N: candidate Worker probe
+    Q->>P: persist bounded probe result
+    W->>N: PREPARE promotion_id + expected revision
+    N-->>W: durable prepare receipt
+    W->>P: persist commit decision + permanently close setup
+    W->>N: COMMIT same promotion
+    N-->>W: durable commit receipt
+    W->>P: local commit and first-pairing cleanup
+    W->>N: ACK same promotion
+    N-->>W: acknowledged current revision
+    W->>P: mark paired and available
+```
+
+New API 保存 Svelte/key candidate 时，先在自己的数据库写 candidate-offer outbox，再向候选 Svelte 公网 origin 投递短 HMAC 请求。offer 只带安装标识、candidate version、Svelte URL、指纹和预期 current revision；`image-web` 以 offer ID/摘要幂等落库，因而能在两个配置页独立操作和网络失败后可靠发现同一候选。平台本地地址变更则读取 New API 当前 manifest 并把它固定进本次摘要。
+
+`prepare` 不修改当前指针；首次 commit decision 与初始化令牌/会话撤销、永久关闭 setup 在文生图 PostgreSQL 同一事务完成，之后任何重启只执行 promotion 对账。`commit` 把 New API 候选安装为 committed-but-unacknowledged；`ack` 才切换 New API 的已确认当前指针和侧边栏门禁。`image-web` 是唯一协调方，并在本地控制行锁下分配双方共用、严格递增的 integration revision；New API 维护高水位但不独立分配。所有阶段绑定相同 promotion ID、shared revision、expected acknowledged revision、双方本地 candidate row version、候选摘要、密钥指纹、promotion nonce 和十分钟租约。256 位 promotion nonce 是双方明文持久化、写入摘要的非秘密幂等盐；授权仍只来自每次请求使用新 request nonce 的 HMAC，因此重启能恢复同一 promotion 而数据库中的 nonce 不能授权调用。任一侧 commit 后只能向前完成；响应丢失或容器重启后通过持久化 status/receipt 重试同一阶段。ACK 响应丢失时两端 acknowledged pointer 可以在 `awaiting_ack` 窗口短暂不同，携新 revision 的请求必须先对账或返回 `INTEGRATION_CONVERGING`，不能回退旧 revision。每端本地事务原子，跨系统幂等、可恢复和最终一致，不是分布式原子事务。
+
+## 用 preview/apply 维护模型目录
+
+管理员浏览器只提交自己的 `token_id`。image-web 从已验证 session 取得用户/角色，经 Web HMAC 向 New API 读取该 Token 的模型 ID，创建十分钟、actor/token/source-digest/catalog-version 绑定的 preview。apply 重新校验 Token 和 source digest，并以 catalog version CAS 只插入新的 pending/disabled 模型；从不覆盖、删除或停用既有能力。
+
+每个模型事务和五分钟心跳在同一 PostgreSQL 事务写入 readiness outbox。Web 以当前 integration revision 把 catalog version、enabled count、ready 和十分钟 `valid_until` 签名推送给 New API。New API 对 event/digest 幂等、对版本单调，USER sidebar 只在该 assertion 未过期且 `ready=true` 时显示；ADMIN/SUPER_ADMIN 始终可进入维护页面。
 
 ## 通过一次性票据建立 Svelte 会话
 
@@ -86,7 +124,7 @@ sequenceDiagram
     N-->>U: 302 到 Svelte /auth/start?request=...
     U->>W: GET /auth/start?request=...
     W->>W: 生成 state，保存 HttpOnly state Cookie
-    W->>N: bootstrap 内网绑定 request + state 摘要
+    W->>N: 已确认 Web 地址绑定 request + state 摘要
     N-->>W: 固定 New API 公网 authorize URL
     W-->>U: 303 回 New API authorize
     U->>N: GET authorize?request=...&state=...
@@ -94,7 +132,7 @@ sequenceDiagram
     N-->>U: 302 到 Svelte /auth/callback?ticket=...&state=...
     U->>W: GET /auth/callback?ticket=...&state=...
     W->>W: 常量时间验证 state Cookie
-    W->>N: bootstrap 内网兑换票据 + SSO HMAC
+    W->>N: 同一已确认 Web revision 兑换票据 + SSO HMAC
     N->>R: 原子读取并删除票据
     N-->>W: 用户快照 + session_binding
     W->>N: 用 user_id + binding 再做 fresh verify
@@ -145,7 +183,7 @@ sequenceDiagram
 
 流式解析期间使用随机 job/file UUID 将已验证输入写入最终私有键，再进入 PostgreSQL admission。参数、Token、模型、配额、队列或事务的明确失败删除本次新文件；事务提交后才把文件视为任务所有。COMMIT 回应丢失且无法证明最终结果时不删除文件，用户以同一幂等键和完全相同的请求重试。
 
-admission 事务使用固定锁顺序：用户级 PostgreSQL advisory transaction lock → 有效用户行 → 幂等记录 → `storage_accounts FOR UPDATE` → 可选的 `user_storage_quotas FOR SHARE` → `app_settings FOR SHARE` → `model_capabilities FOR SHARE`。此后在同一锁域内检查排队数、动态输出上限和配额，再插入任务、输入元数据并更新账户。用户没有 `user_storage_quotas` 行时按 `inherit` 处理，使用全局默认配额；该情况不是数据损坏。
+admission 事务使用固定锁顺序：`integration_control FOR SHARE` → 用户级 PostgreSQL advisory transaction lock → 有效用户行 → 幂等记录 → `storage_accounts FOR UPDATE` → 可选的 `user_storage_quotas FOR SHARE` → `app_settings FOR SHARE` → `model_capabilities FOR SHARE`。先在控制行检查 lifecycle、acknowledged revision、availability epoch 和管理员暂停；此后在同一锁域内检查排队数、动态输出上限和配额，再插入任务、输入元数据并更新账户。availability 转换用该控制行 `FOR UPDATE`，不再获取用户锁。用户没有 `user_storage_quotas` 行时按 `inherit` 处理，使用全局默认配额；该情况不是数据损坏。
 
 PostgreSQL 已提交的 `queued` 行同时是 durable outbox 和状态事实。Redis/BullMQ 只是可恢复的交付层：立即投递失败时，新任务仍返回 202，幂等重放仍返回 200，协调器后续补投。
 
@@ -158,11 +196,12 @@ sequenceDiagram
     participant N as New API
     participant F as image-files
 
-    Q->>P: 原子领取 queued，创建 attempt_id + request_id
+    Q->>P: 同事务检查 lifecycle/revision/availability epoch
+    Q->>P: 原子领取 queued，尚不打开 transport
     Q->>N: 携五元组再次验证用户和 token_id
     N->>N: Redis 登记一次性 relay binding
     N-->>Q: 短暂返回真实 Key并回显 request_id
-    Q->>P: 提交本地 dispatch fence
+    Q->>P: 复验 revision/epoch，创建 attempt + dispatch fence
     Q->>N: 携三条 X-Image-* 头请求 generations/edits
     N->>N: 原子消费 binding，固定并回显 request_id
     N-->>Q: 图片结果与 X-Oneapi-Request-Id
@@ -175,7 +214,7 @@ sequenceDiagram
 
 Worker 读取 Key 后不能记录请求头、完整 SDK 配置或未经清洗的异常对象。真实 Key 只存在于当前 Key 消费回调和对应 `Authorization` 头生命周期。图片响应既可能包含 base64，也可能包含临时 URL；临时 URL 只能由 Worker 下载，并执行固定 IP、大小、内容类型和禁重定向限制。单个结果/对象最大 100 MiB，编码 JSON envelope 聚合最大 160 MiB；多图仍受聚合上限约束。
 
-每次上游尝试单独写入 `job_attempts`。一个任务可以有多个 `request_id` 和多笔 consume/refund 日志，不能只在任务行保存最后一次调用。
+每次可能打开图片 transport 的上游尝试单独写入 `job_attempts`，并记录集成 revision、availability epoch 和 `retry_budget_consumed`。领取前或领取后但 attempt 创建前的 availability defer 不写 attempt；attempt 创建后仍能由 transport 状态证明请求未打开时，可以用非预算 `not_forwarded` 留下审计证据。一个任务可以有多个 `request_id` 和多笔 consume/refund 日志，不能只在任务行保存最后一次调用。
 
 ## 用 PostgreSQL 约束任务状态
 
@@ -186,6 +225,7 @@ stateDiagram-v2
     queued --> cancelled: 用户取消
     queued --> failed: Key 或参数失效
     processing --> succeeded: 文件与配额结算成功
+    processing --> queued: 租约过期且无 dispatch fence
     processing --> failed: 明确的业务失败
     processing --> uncertain: 请求发出后超时或断线
     processing --> cancelled: 尽力取消，迟到结果丢弃
@@ -201,24 +241,30 @@ stateDiagram-v2
 
 | 失败位置 | 自动重试 | 目标状态 |
 | --- | --- | --- |
-| DNS、配置或本地明确未连接错误，无可信 marker | 禁止 | 清除 fence，attempt=`not_forwarded`、job=`failed`，不建计费查询 |
-| New API 明确标记未转发的 429/502/503 | 最多 2 次，带退避 | 仍失败则 `failed` |
+| availability gate 在 claim/attempt 前关闭 | 恢复后重新唤醒 | job 保持 `queued/deferred`，不创建 attempt |
+| claim 后 revision/epoch 失效，transport 未打开 | 恢复后重新唤醒 | 条件回到 `queued`；可选审计 attempt=`not_forwarded`、`retry_budget_consumed=false` |
+| New API 明确标记未转发的 429/502/503 | 最多 2 次，带退避 | attempt 计入业务预算，仍失败则 `failed` |
 | 无“未转发”标记的 429/502/503 | 禁止 | `uncertain` |
+| transport 已调用且无法从受控阶段证明零字节发送 | 禁止 | `uncertain` |
 | 请求已发送后断线 | 禁止 | `uncertain` |
 | 30 分钟内部超时 | 禁止 | `uncertain` |
 | Key 被删除、禁用或过期 | 禁止 | `failed` |
 | 上游内容安全拒绝 | 禁止 | `failed` |
 | 文件落盘失败 | 不重新调用上游 | 保留可恢复信息并进入 `failed` 或人工处理 |
 
-每个任务最多 3 个 attempt。每次上游调用都预先生成独立的 canonical UUID v4/v7 attempt ID 和 `img_<UUID v4/v7>` request ID，并记录时间。错误信息必须经过分类和清洗，不能保存完整上游响应。
+每个任务最多 3 个 `retry_budget_consumed = true` 的业务 attempt。availability defer 和受控 transport 状态证明未打开的本地 `not_forwarded` 不计入该上限；一旦调用 transport，即使随后收到可信 New API marker，也计入上限。每次上游调用都预先生成独立的 canonical UUID v4/v7 attempt ID 和 `img_<UUID v4/v7>` request ID，并记录时间。错误信息必须经过分类和清洗，不能保存完整上游响应。
 
-New API 的 `X-Image-Relay-State: not_forwarded` 只能由一次性 relay binding 已验证、但请求尚未越过 `adaptor.DoRequest` 边界的受控错误路径写入；越过边界后永久移除。Worker 只有在该精确 marker 与 429/502/503 同时出现时才自动重试，不能根据普通网络错误、单独状态码或错误文本自行推断。
+New API 的 `X-Image-Relay-State: not_forwarded` 只能由一次性 relay binding 已验证、但请求尚未越过 `adaptor.DoRequest` 边界的受控错误路径写入；越过边界后永久移除。Worker 只有在该精确 marker 与 429/502/503 同时出现时才自动重试，不能根据普通网络错误、单独状态码或错误文本自行推断。本地非预算 `not_forwarded` 只能由 Worker 自己在调用 transport 前的受控阶段证明，不能把未知连接异常伪装成未转发。
+
+New API 地址或服务探测失败时使用独立的“集成不可用”门禁阻止新任务。PostgreSQL 单例控制行保存 availability 和递增 epoch；submission admission、Worker claim 和 availability 变化按同一锁顺序访问它，旧 epoch 的 admission 不能在不可用转换后提交。Worker 在 claim 前和 transport 前分别检查 acknowledged revision/epoch，尚未发送的任务保持可恢复状态而不消耗领域重试。
+
+探测恢复或新地址验证通过时，在同一事务中递增 epoch 并写入 durable queue-wakeup outbox。单例协调器按 PostgreSQL queued keyset 全量扫描并使用确定性 BullMQ ID 唤醒；周期性 PostgreSQL 对账兜底协调器崩溃、通知丢失和 Redis 清空。唤醒期间再次不可用时由 Worker 门禁继续 defer。管理员主动暂停使用单独状态，自动恢复不能覆盖人工暂停。
 
 ## 把 PostgreSQL 作为队列恢复来源
 
 BullMQ 负责高效排队，但不是权威任务历史。
 
-- Worker 启动时把超过租约时间仍为 `processing` 的任务转为 `uncertain`。
+- Worker 启动时按 dispatch fence 恢复超过租约的 `processing`：没有 fence 的任务在一次性 relay binding 已过期或显式撤销后安全回到 `queued`；存在无 fence provisional attempt 时先记为非预算 `not_forwarded`；只有已经提交 fence 的任务转为 `uncertain`。
 - 协调器定期查找 PostgreSQL 中没有对应 BullMQ job 的 `queued` 任务并重新投递。
 - Redis 丢失后可以从 PostgreSQL 恢复排队任务。
 - 恢复扫描按 `(created_at, id)` keyset 分页遍历全部 queued，不能让前一页仍存在的任务饿死后续缺失任务。
@@ -256,9 +302,9 @@ BullMQ 负责高效排队，但不是权威任务历史。
 
 保存和请求 New API 地址时执行以下检查：
 
-- 公网 origin 必须是 HTTPS。
-- 内网地址必须解析为允许的 Docker 服务名或私有网络地址。
-- 阻止 loopback、link-local、云元数据地址和地址解析变化导致的绕过。
+- 公网 IP 或域名 origin 必须是 HTTPS；私有 IP/回环测试地址允许 HTTP。
+- Web/Worker 服务地址必须解析为允许的 Docker 服务名、私有 IP 或回环地址；解析到公网地址或 Cloudflare 时拒绝。私有 IP/回环测试地址允许 HTTP，公网 IP 或域名的登录地址必须 HTTPS。
+- 阻止 link-local、云元数据地址和地址解析变化导致的绕过；回环地址只按已确认的测试地址规则放行。
 - 每次连接都校验最终目标，不自动跟随重定向。
 - `Authorization` 只能发往配置的精确 origin。
 - 管理员连接测试使用无 Key 的状态接口；涉及 Key 的测试由 Worker 服务身份执行。
@@ -282,9 +328,13 @@ New API session 还持有一个只在服务端流转的随机 binding；退出�
 
 - liveness 只证明进程事件循环可响应。
 - readiness 检查 PostgreSQL、文生图 Redis 和文件卷，供流量入口判断服务能否提供基本页面、历史和管理能力。
-- New API 生成地址无效或 `generation_service_paused = true` 只阻止新任务，不让 readiness 失败；管理员必须仍能登录并修复配置。
+- lifecycle 未配对、New API 当前 revision 不可用或 `generation_service_paused = true` 只阻止新任务，不让 readiness 失败；管理员或受限初始化/恢复入口必须仍能修复配置。自动可用性恢复不能清除管理员暂停。
 - New API 集成自己的 Redis 不可用时，SSO/内部接口返回 503，但不能让 New API 其他既有功能被文生图集成拖垮。
 
 ## 保持首期部署方式中立
 
 首期要求提供标准 Docker 镜像和通用 Compose 开发环境，但不写死 1Panel 路径、面板字段或反向代理操作。后续 1Panel 编排只负责把已定义的服务、卷、密钥和网络映射到实际 VPS，不改变应用契约。
+
+`image-recovery` 只能位于显式 `recovery` profile，配置 `restart: "no"`，且没有默认服务依赖它。普通 Compose 启动/重启不能创建恢复容器、令牌或链接；只有部署操作者显式运行 one-shot profile 才能签发一个受限令牌。恢复容器不发布端口，也不挂载图片、运行时密钥或临时配对卷。
+
+唯一主验收入口 `bun run test:acceptance` 从空卷启动唯一命名的测试 project：构建固定 rc.20 overlay，分别启动 New API 自有数据库/Redis和文生图 PostgreSQL/Redis/Secret/图片卷，并启动确定性图片上游、计费配置、角色/Token/模型种子及 Playwright。该流程不依赖公共 DNS、Cloudflare、宿主机密钥文件、预先存在的网络或 live 上游；支持按 promotion 阶段和 claim/dispatch 阶段注入故障，并保留脱敏失败证据。

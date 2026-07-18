@@ -1,0 +1,3446 @@
+diff --git a/controller/image_integration.go b/controller/image_integration.go
+index 38ec17be4b7fd96be56048763a86cd16ba310b20..04f62e66fac937013d206cba1eea2c7944f66f18 100644
+--- a/controller/image_integration.go
++++ b/controller/image_integration.go
+@@ -217,39 +217,11 @@ type imageTokenMetadata struct {
+ }
+ 
+ func GetImageIntegrationSettings(c *gin.Context) {
+-	if !requireLiveImageRoot(c) {
+-		return
+-	}
+-	settings, _, err := loadImageIntegrationSettings()
+-	if err != nil {
+-		imageControllerError(c, http.StatusInternalServerError)
+-		return
+-	}
+-	c.JSON(http.StatusOK, settings)
++	getImageIntegrationProtocolSettings(c)
+ }
+ 
+ func UpdateImageIntegrationSettings(c *gin.Context) {
+-	if !requireLiveImageRoot(c) {
+-		return
+-	}
+-	var request imageIntegrationSettings
+-	if err := decodeImageJSON(c, &request, "image_generation_enabled", "image_generation_public_url"); err != nil {
+-		imageControllerError(c, http.StatusBadRequest)
+-		return
+-	}
+-	publicURL, err := validateImagePublicOrigin(request.ImageGenerationPublicURL)
+-	if err != nil {
+-		imageControllerError(c, http.StatusBadRequest)
+-		return
+-	}
+-	if _, err := model.UpdateImageIntegrationOptions(request.ImageGenerationEnabled, publicURL); err != nil {
+-		imageControllerError(c, http.StatusInternalServerError)
+-		return
+-	}
+-	c.JSON(http.StatusOK, imageIntegrationSettings{
+-		ImageGenerationEnabled:   request.ImageGenerationEnabled,
+-		ImageGenerationPublicURL: publicURL,
+-	})
++	updateImageIntegrationProtocolSettings(c)
+ }
+ 
+ // ImageSSOLogout clears the New API session before sending the browser through
+@@ -300,6 +272,11 @@ func ImageSSOAuthorize(c *gin.Context) {
+ 		imageControllerError(c, http.StatusNotFound)
+ 		return
+ 	}
++	integrationReady, modelReady := model.ImageIntegrationSidebarReadiness(common.GetTimestamp())
++	if !integrationReady || (user.Role == common.RoleCommonUser && !modelReady) {
++		imageControllerError(c, http.StatusNotFound)
++		return
++	}
+ 	publicURL, err := validateImagePublicOrigin(settings.ImageGenerationPublicURL)
+ 	if err != nil {
+ 		imageControllerError(c, http.StatusServiceUnavailable)
+diff --git a/controller/image_integration_protocol.go b/controller/image_integration_protocol.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..16d252869a77d9a18986f5952ac015bf1d0f90c5
+--- /dev/null
++++ b/controller/image_integration_protocol.go
+@@ -0,0 +1,789 @@
++package controller
++
++import (
++	"bytes"
++	"context"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/middleware"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/QuantumNous/new-api/service"
++
++	"github.com/gin-gonic/gin"
++	"github.com/google/uuid"
++	"gorm.io/gorm"
++)
++
++const (
++	imageOfferDeliveryLeaseSeconds = int64(60)
++	imageOfferDeliveryBatchSize    = 16
++	imageOfferResponseLimit        = 16 * 1024
++)
++
++type imageIntegrationSettingsRequest struct {
++	ImageGenerationEnabled   bool   `json:"image_generation_enabled"`
++	ImageGenerationPublicURL string `json:"image_generation_public_url"`
++	ExpectedCurrentRevision  int64  `json:"expected_current_revision"`
++	ExpectedCandidateVersion int64  `json:"expected_candidate_version"`
++	WebServiceKey            string `json:"web_service_key"`
++	WorkerServiceKey         string `json:"worker_service_key"`
++	HasWebServiceKey         bool   `json:"-"`
++	HasWorkerServiceKey      bool   `json:"-"`
++}
++
++type imagePromotionRequest struct {
++	CandidateDigest         string `json:"candidate_digest"`
++	ExpectedCurrentRevision *int64 `json:"expected_current_revision"`
++	ExpiresAt               string `json:"expires_at"`
++	ImageCandidateVersion   int64  `json:"image_candidate_version"`
++	ImageInstallationID     string `json:"image_installation_id"`
++	NewAPICandidateVersion  int64  `json:"new_api_candidate_version"`
++	NewAPIInstallationID    string `json:"new_api_installation_id"`
++	NewAPIPublicURL         string `json:"new_api_public_url"`
++	NewAPIWebURL            string `json:"new_api_web_url"`
++	NewAPIWorkerURL         string `json:"new_api_worker_url"`
++	PromotionID             string `json:"promotion_id"`
++	PromotionNonce          string `json:"promotion_nonce"`
++	ProtocolVersion         int    `json:"protocol_version"`
++	Revision                int64  `json:"revision"`
++	SveltePublicURL         string `json:"svelte_public_url"`
++	WebKeyFingerprint       string `json:"web_key_fingerprint"`
++	WorkerKeyFingerprint    string `json:"worker_key_fingerprint"`
++}
++
++type imagePromotionReceiptRequest struct {
++	CandidateDigest string `json:"candidate_digest"`
++	Phase           string `json:"phase"`
++	PromotionID     string `json:"promotion_id"`
++	ReceiptDigest   string `json:"receipt_digest"`
++	ReceiptID       string `json:"receipt_id"`
++	Revision        int64  `json:"revision"`
++}
++
++var imagePromotionFields = []string{
++	"candidate_digest", "expected_current_revision", "expires_at", "image_candidate_version",
++	"image_installation_id", "new_api_candidate_version", "new_api_installation_id",
++	"new_api_public_url", "new_api_web_url", "new_api_worker_url", "promotion_id",
++	"promotion_nonce", "protocol_version", "revision", "svelte_public_url",
++	"web_key_fingerprint", "worker_key_fingerprint",
++}
++
++type imageReadinessRequest struct {
++	EventID             string `json:"event_id"`
++	IntegrationRevision int64  `json:"integration_revision"`
++	CatalogVersion      int64  `json:"catalog_version"`
++	EnabledModelCount   int    `json:"enabled_model_count"`
++	Ready               bool   `json:"ready"`
++	GeneratedAt         string `json:"generated_at"`
++	ValidUntil          string `json:"valid_until"`
++}
++
++type imageOfferReceipt struct {
++	ReceiptID string `json:"receipt_id"`
++}
++
++func parseImageSettingsRequest(c *gin.Context) (imageIntegrationSettingsRequest, error) {
++	var raw map[string]json.RawMessage
++	if err := decodeImageJSON(c, &raw,
++		"expected_candidate_version", "expected_current_revision", "image_generation_enabled",
++		"image_generation_public_url", "web_service_key", "worker_service_key"); err != nil {
++		return imageIntegrationSettingsRequest{}, err
++	}
++	required := []string{"expected_candidate_version", "expected_current_revision", "image_generation_enabled", "image_generation_public_url"}
++	for _, field := range required {
++		if _, ok := raw[field]; !ok {
++			return imageIntegrationSettingsRequest{}, errors.New("missing image integration setting")
++		}
++	}
++	encoded, err := json.Marshal(raw)
++	if err != nil {
++		return imageIntegrationSettingsRequest{}, err
++	}
++	var request imageIntegrationSettingsRequest
++	if err := json.Unmarshal(encoded, &request); err != nil {
++		return imageIntegrationSettingsRequest{}, err
++	}
++	_, request.HasWebServiceKey = raw["web_service_key"]
++	_, request.HasWorkerServiceKey = raw["worker_service_key"]
++	if request.HasWebServiceKey != request.HasWorkerServiceKey {
++		return imageIntegrationSettingsRequest{}, errors.New("both image service keys are required")
++	}
++	return request, nil
++}
++
++func imageIntegrationStateResponse(state *model.ImageIntegrationState, candidate *model.ImageIntegrationCandidate, offer *model.ImageIntegrationOfferOutbox, promotion *model.ImageIntegrationPromotion, enabled bool) gin.H {
++	response := gin.H{
++		"image_generation_enabled":    enabled,
++		"image_generation_public_url": state.CurrentSvelteURL,
++		"current_revision":            nil,
++		"candidate_version":           state.CandidateVersion,
++		"candidate_high_water":        state.CandidateHighWater,
++		"candidate_phase":             state.CandidatePhase,
++		"key_pairing_state":           "empty",
++		"web_key_configured":          state.CurrentWebFingerprint != "",
++		"worker_key_configured":       state.CurrentWorkerFingerprint != "",
++		"web_key_fingerprint":         state.CurrentWebFingerprint,
++		"worker_key_fingerprint":      state.CurrentWorkerFingerprint,
++		"model_readiness": gin.H{
++			"integration_revision": state.ModelIntegrationRevision,
++			"catalog_version":      state.ModelCatalogVersion,
++			"enabled_model_count":  state.ModelEnabledCount,
++			"ready":                state.ModelReady,
++			"generated_at":         imageUnixTimeOrNil(state.ModelGeneratedAt),
++			"valid_until":          imageUnixTimeOrNil(state.ModelValidUntil),
++		},
++	}
++	if state.CurrentRevision > 0 {
++		response["current_revision"] = state.CurrentRevision
++		response["key_pairing_state"] = "paired"
++	}
++	if candidate != nil {
++		response["image_generation_public_url"] = candidate.SveltePublicURL
++		response["candidate"] = gin.H{
++			"version":                   candidate.Version,
++			"expected_current_revision": candidate.ExpectedCurrentRevision,
++			"svelte_public_url":         candidate.SveltePublicURL,
++			"phase":                     candidate.Phase,
++			"web_key_fingerprint":       candidate.WebFingerprint,
++			"worker_key_fingerprint":    candidate.WorkerFingerprint,
++			"expires_at":                imageUnixTimeOrNil(candidate.ExpiresAt),
++		}
++		response["key_pairing_state"] = candidate.Phase
++	}
++	if offer != nil {
++		response["offer"] = gin.H{
++			"offer_id":         offer.OfferID,
++			"delivery_state":   offer.State,
++			"attempt_count":    offer.AttemptCount,
++			"delivered_at":     imageUnixTimeOrNil(offer.DeliveredAt),
++			"last_result_code": offer.LastResultCode,
++		}
++	}
++	if promotion != nil {
++		response["promotion"] = imagePromotionResponse(promotion)
++	}
++	return response
++}
++
++func imageUnixTimeOrNil(value int64) interface{} {
++	if value <= 0 {
++		return nil
++	}
++	return time.Unix(value, 0).UTC().Format(time.RFC3339)
++}
++
++func imageModuleEnabled() (bool, error) {
++	settings, _, err := loadImageIntegrationSettings()
++	return settings.ImageGenerationEnabled, err
++}
++
++func getImageIntegrationProtocolSettings(c *gin.Context) {
++	if !requireLiveImageRoot(c) {
++		return
++	}
++	state, candidate, offer, promotion, err := model.GetImageIntegrationSnapshot()
++	if err != nil {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
++	enabled, err := imageModuleEnabled()
++	if err != nil {
++		imageControllerError(c, http.StatusInternalServerError)
++		return
++	}
++	c.Header("Cache-Control", "no-store")
++	c.JSON(http.StatusOK, imageIntegrationStateResponse(state, candidate, offer, promotion, enabled))
++}
++
++func updateImageIntegrationProtocolSettings(c *gin.Context) {
++	if !requireLiveImageRoot(c) {
++		return
++	}
++	request, err := parseImageSettingsRequest(c)
++	if err != nil || request.ExpectedCurrentRevision < 0 || request.ExpectedCandidateVersion < 0 {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	publicURL, err := validateImagePublicOrigin(request.ImageGenerationPublicURL)
++	if err != nil {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	webKey := []byte(request.WebServiceKey)
++	workerKey := []byte(request.WorkerServiceKey)
++	request.WebServiceKey = ""
++	request.WorkerServiceKey = ""
++	result, err := model.SaveImageIntegrationCandidate(model.ImageIntegrationCandidateInput{
++		ModuleEnabled:            request.ImageGenerationEnabled,
++		ExpectedCurrentRevision:  request.ExpectedCurrentRevision,
++		ExpectedCandidateVersion: request.ExpectedCandidateVersion,
++		SveltePublicURL:          publicURL,
++		HasServiceKeys:           request.HasWebServiceKey,
++		WebServiceKey:            webKey,
++		WorkerServiceKey:         workerKey,
++	})
++	clear(webKey)
++	clear(workerKey)
++	if err != nil {
++		switch {
++		case errors.Is(err, model.ErrImageIntegrationServiceKeyRotationDeferred):
++			imageControllerCodeError(c, http.StatusConflict, "SERVICE_KEY_ROTATION_UNSUPPORTED")
++		case errors.Is(err, model.ErrImageIntegrationPairingCandidateFrozen):
++			imageControllerCodeError(c, http.StatusConflict, "PAIRING_CANDIDATE_FROZEN")
++		case errors.Is(err, model.ErrImageIntegrationConflict):
++			imageControllerCodeError(c, http.StatusConflict, "INTEGRATION_REVISION_CONFLICT")
++		default:
++			imageControllerError(c, http.StatusServiceUnavailable)
++		}
++		return
++	}
++	if _, _, enqueueErr := service.EnqueueSystemTask(model.SystemTaskTypeImageOfferDelivery, nil); enqueueErr != nil && !strings.Contains(strings.ToLower(enqueueErr.Error()), "no such table") {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
++	c.Header("Cache-Control", "no-store")
++	c.JSON(http.StatusAccepted, imageIntegrationStateResponse(&result.State, &result.Candidate, &result.Offer, nil, request.ImageGenerationEnabled))
++}
++func promotionInput(request imagePromotionRequest) (model.ImageIntegrationPromotionInput, error) {
++	expiresAt, err := time.Parse(time.RFC3339, request.ExpiresAt)
++	if err != nil || expiresAt.After(time.Now().Add(10*time.Minute+30*time.Second)) ||
++		request.ProtocolVersion != 1 || request.Revision <= 0 || request.ImageCandidateVersion <= 0 ||
++		request.NewAPICandidateVersion <= 0 || !validImageUUID(request.PromotionID) ||
++		!validImageUUID(request.ImageInstallationID) || !validImageUUID(request.NewAPIInstallationID) ||
++		!validImageBareDigest(request.CandidateDigest) || !validImageBareDigest(request.WebKeyFingerprint) ||
++		!validImageBareDigest(request.WorkerKeyFingerprint) || request.WebKeyFingerprint == request.WorkerKeyFingerprint ||
++		!validImageIntegrationOrigin(request.NewAPIPublicURL) || !validImageIntegrationOrigin(request.NewAPIWebURL) ||
++		!validImageIntegrationOrigin(request.NewAPIWorkerURL) || !validImageIntegrationOrigin(request.SveltePublicURL) {
++		return model.ImageIntegrationPromotionInput{}, errors.New("invalid promotion expiry")
++	}
++	expectedCurrentRevision := int64(0)
++	if request.ExpectedCurrentRevision != nil {
++		if *request.ExpectedCurrentRevision <= 0 {
++			return model.ImageIntegrationPromotionInput{}, errors.New("invalid promotion revision")
++		}
++		expectedCurrentRevision = *request.ExpectedCurrentRevision
++	}
++	digest, err := imagePromotionCandidateDigest(request)
++	if err != nil || !hmac.Equal([]byte(digest), []byte(request.CandidateDigest)) {
++		return model.ImageIntegrationPromotionInput{}, errors.New("invalid promotion digest")
++	}
++	return model.ImageIntegrationPromotionInput{
++		PromotionID: request.PromotionID, IntegrationRevision: request.Revision,
++		ExpectedCurrentRevision:  expectedCurrentRevision,
++		ImageInstallationID:      request.ImageInstallationID,
++		NewAPICandidateVersion:   request.NewAPICandidateVersion,
++		NewAPIInstallationID:     request.NewAPIInstallationID,
++		PlatformCandidateVersion: request.ImageCandidateVersion,
++		NewAPIPublicURL:          request.NewAPIPublicURL,
++		NewAPIWebURL:             request.NewAPIWebURL,
++		NewAPIWorkerURL:          request.NewAPIWorkerURL,
++		ProtocolVersion:          request.ProtocolVersion,
++		SveltePublicURL:          request.SveltePublicURL,
++		CandidateDigest:          "sha256:" + request.CandidateDigest,
++		WebKeyFingerprint:        "sha256:" + request.WebKeyFingerprint,
++		WorkerKeyFingerprint:     "sha256:" + request.WorkerKeyFingerprint,
++		PromotionNonce:           request.PromotionNonce,
++		ExpiresAt:                expiresAt.Unix(),
++	}, nil
++}
++
++func validImageUUID(value string) bool {
++	parsed, err := uuid.Parse(value)
++	return err == nil && parsed.String() == value
++}
++
++func validImageBareDigest(value string) bool {
++	if len(value) != sha256.Size*2 || strings.ToLower(value) != value {
++		return false
++	}
++	decoded, err := hex.DecodeString(value)
++	return err == nil && len(decoded) == sha256.Size
++}
++
++func validImageIntegrationOrigin(value string) bool {
++	parsed, err := url.Parse(value)
++	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != "" &&
++		parsed.User == nil && (parsed.Path == "" || parsed.Path == "/") && parsed.RawQuery == "" && parsed.Fragment == ""
++}
++
++func imagePromotionCandidateDigest(request imagePromotionRequest) (string, error) {
++	payload := struct {
++		ExpectedAcknowledgedRevision *int64 `json:"expected_acknowledged_revision"`
++		ImageCandidateVersion        int64  `json:"image_candidate_version"`
++		ImageInstallationID          string `json:"image_installation_id"`
++		IntegrationRevision          int64  `json:"integration_revision"`
++		NewAPICandidateVersion       int64  `json:"new_api_candidate_version"`
++		NewAPIInstallationID         string `json:"new_api_installation_id"`
++		NewAPIPublicURL              string `json:"new_api_public_url"`
++		NewAPIWebURL                 string `json:"new_api_web_url"`
++		NewAPIWorkerURL              string `json:"new_api_worker_url"`
++		ProtocolVersion              int    `json:"protocol_version"`
++		SveltePublicURL              string `json:"svelte_public_url"`
++		WebKeyFingerprint            string `json:"web_key_fingerprint"`
++		WorkerKeyFingerprint         string `json:"worker_key_fingerprint"`
++	}{
++		ExpectedAcknowledgedRevision: request.ExpectedCurrentRevision,
++		ImageCandidateVersion:        request.ImageCandidateVersion,
++		ImageInstallationID:          request.ImageInstallationID,
++		IntegrationRevision:          request.Revision,
++		NewAPICandidateVersion:       request.NewAPICandidateVersion,
++		NewAPIInstallationID:         request.NewAPIInstallationID,
++		NewAPIPublicURL:              request.NewAPIPublicURL,
++		NewAPIWebURL:                 request.NewAPIWebURL,
++		NewAPIWorkerURL:              request.NewAPIWorkerURL,
++		ProtocolVersion:              request.ProtocolVersion,
++		SveltePublicURL:              request.SveltePublicURL,
++		WebKeyFingerprint:            request.WebKeyFingerprint,
++		WorkerKeyFingerprint:         request.WorkerKeyFingerprint,
++	}
++	encoded, err := json.Marshal(payload)
++	if err != nil {
++		return "", err
++	}
++	digest := sha256.Sum256(encoded)
++	return hex.EncodeToString(digest[:]), nil
++}
++
++func imagePromotionRevisionMatches(c *gin.Context, revision int64) bool {
++	value, ok := c.Get(middleware.ImageIntegrationRevisionContextKey)
++	parsed, valid := value.(int64)
++	return ok && valid && parsed == revision
++}
++
++func imagePromotionReceiptDigest(candidateDigest string, phase string, promotionID string, receiptID string, revision int64) string {
++	encoded, _ := json.Marshal(struct {
++		CandidateDigest string `json:"candidate_digest"`
++		Phase           string `json:"phase"`
++		PromotionID     string `json:"promotion_id"`
++		ReceiptID       string `json:"receipt_id"`
++		Revision        int64  `json:"revision"`
++	}{candidateDigest, phase, promotionID, receiptID, revision})
++	digest := sha256.Sum256(encoded)
++	return hex.EncodeToString(digest[:])
++}
++
++func imageProtocolReceipt(promotion *model.ImageIntegrationPromotion, phase string) gin.H {
++	var receiptID string
++	switch phase {
++	case "prepared":
++		receiptID = promotion.PrepareReceipt
++	case "committed":
++		receiptID = promotion.CommitReceipt
++	case "acked":
++		receiptID = promotion.Acknowledgement
++	}
++	candidateDigest := strings.TrimPrefix(promotion.CandidateDigest, "sha256:")
++	return gin.H{
++		"candidate_digest": candidateDigest,
++		"phase":            phase,
++		"promotion_id":     promotion.PromotionID,
++		"receipt_digest":   imagePromotionReceiptDigest(candidateDigest, phase, promotion.PromotionID, receiptID, promotion.Revision),
++		"receipt_id":       receiptID,
++		"revision":         promotion.Revision,
++	}
++}
++
++func validImageProtocolReceipt(receipt imagePromotionReceiptRequest, promotion imagePromotionRequest, phase string) bool {
++	return receipt.Phase == phase && receipt.PromotionID == promotion.PromotionID &&
++		receipt.Revision == promotion.Revision && receipt.CandidateDigest == promotion.CandidateDigest &&
++		validImageUUID(receipt.ReceiptID) && validImageBareDigest(receipt.ReceiptDigest) &&
++		hmac.Equal([]byte(receipt.ReceiptDigest), []byte(imagePromotionReceiptDigest(
++			promotion.CandidateDigest, phase, promotion.PromotionID, receipt.ReceiptID, promotion.Revision,
++		)))
++}
++
++func imagePromotionResponse(promotion *model.ImageIntegrationPromotion) gin.H {
++	return gin.H{
++		"promotion_id":         promotion.PromotionID,
++		"integration_revision": promotion.Revision,
++		"phase":                promotion.Phase,
++		"prepare_receipt":      emptyImageStringOrNil(promotion.PrepareReceipt),
++		"commit_receipt":       emptyImageStringOrNil(promotion.CommitReceipt),
++		"acknowledgement":      emptyImageStringOrNil(promotion.Acknowledgement),
++		"expires_at":           imageUnixTimeOrNil(promotion.ExpiresAt),
++		"committed_at":         imageUnixTimeOrNil(promotion.CommittedAt),
++		"acknowledged_at":      imageUnixTimeOrNil(promotion.AcknowledgedAt),
++	}
++}
++
++func emptyImageStringOrNil(value string) interface{} {
++	if value == "" {
++		return nil
++	}
++	return value
++}
++
++func ImageIntegrationWebProbe(c *gin.Context) {
++	imageIntegrationProbe(c, "web")
++}
++
++func ImageIntegrationWorkerProbe(c *gin.Context) {
++	imageIntegrationProbe(c, "worker")
++}
++
++func imageIntegrationProbe(c *gin.Context, expectedService string) {
++	var request imagePromotionRequest
++	if err := decodeImageJSON(c, &request, imagePromotionFields...); err != nil {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	input, err := promotionInput(request)
++	if err != nil || c.GetString(middleware.ImageServiceContextKey) != expectedService ||
++		!imagePromotionRevisionMatches(c, request.Revision) {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	state, candidate, offer, _, err := model.GetImageIntegrationSnapshot()
++	if err != nil || candidate == nil || offer == nil || offer.State != model.ImageIntegrationOfferDelivered ||
++		state.InstallationID != input.NewAPIInstallationID || state.CandidateVersion != input.NewAPICandidateVersion ||
++		candidate.SveltePublicURL != input.SveltePublicURL || candidate.WebFingerprint != input.WebKeyFingerprint ||
++		candidate.WorkerFingerprint != input.WorkerKeyFingerprint {
++		imageControllerCodeError(c, http.StatusConflict, "INTEGRATION_CANDIDATE_MISMATCH")
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{
++		"candidate_digest": request.CandidateDigest,
++		"promotion_id":     request.PromotionID,
++		"result":           "ok",
++		"revision":         request.Revision,
++	})
++}
++
++func ImageIntegrationPrepare(c *gin.Context) {
++	var request imagePromotionRequest
++	if err := decodeImageJSON(c, &request, imagePromotionFields...); err != nil {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	input, err := promotionInput(request)
++	if err != nil || !imagePromotionRevisionMatches(c, request.Revision) {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	promotion, err := model.PrepareImageIntegrationPromotion(input)
++	if err != nil {
++		imagePromotionError(c, err)
++		return
++	}
++	c.JSON(http.StatusOK, imageProtocolReceipt(promotion, "prepared"))
++}
++
++func ImageIntegrationCommit(c *gin.Context) {
++	var request struct {
++		Promotion      imagePromotionRequest        `json:"promotion"`
++		PrepareReceipt imagePromotionReceiptRequest `json:"prepare_receipt"`
++	}
++	if err := decodeImageJSON(c, &request, "promotion", "prepare_receipt"); err != nil {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	input, err := promotionInput(request.Promotion)
++	if err != nil || !imagePromotionRevisionMatches(c, request.Promotion.Revision) ||
++		!validImageProtocolReceipt(request.PrepareReceipt, request.Promotion, "prepared") {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	prepared, err := model.PrepareImageIntegrationPromotion(input)
++	if err != nil || prepared.PrepareReceipt != request.PrepareReceipt.ReceiptID {
++		imagePromotionError(c, model.ErrImageIntegrationConflict)
++		return
++	}
++	promotion, err := model.CommitImageIntegrationPromotion(request.Promotion.PromotionID, request.Promotion.Revision, request.PrepareReceipt.ReceiptID)
++	if err != nil {
++		imagePromotionError(c, err)
++		return
++	}
++	c.JSON(http.StatusOK, imageProtocolReceipt(promotion, "committed"))
++}
++
++func ImageIntegrationStatus(c *gin.Context) {
++	var request struct {
++		CandidateDigest string `json:"candidate_digest"`
++		PromotionID     string `json:"promotion_id"`
++		PromotionNonce  string `json:"promotion_nonce"`
++		Revision        int64  `json:"revision"`
++	}
++	if err := decodeImageJSON(c, &request, "candidate_digest", "promotion_id", "promotion_nonce", "revision"); err != nil ||
++		!validImageUUID(request.PromotionID) || !validImageBareDigest(request.CandidateDigest) ||
++		!imagePromotionRevisionMatches(c, request.Revision) {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	promotion, err := model.GetImageIntegrationPromotion(request.PromotionID, request.Revision)
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		c.JSON(http.StatusOK, gin.H{
++			"promotion_id": request.PromotionID, "revision": request.Revision, "phase": "absent",
++			"prepare_receipt": nil, "commit_receipt": nil, "ack_receipt": nil,
++		})
++		return
++	}
++	if err != nil {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
++	if promotion.CandidateDigest != "sha256:"+request.CandidateDigest || promotion.PromotionNonce != request.PromotionNonce {
++		imageControllerCodeError(c, http.StatusConflict, "INTEGRATION_CANDIDATE_MISMATCH")
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{
++		"promotion_id":    request.PromotionID,
++		"revision":        request.Revision,
++		"phase":           promotionPhase(promotion),
++		"prepare_receipt": protocolReceiptOrNil(promotion, "prepared"),
++		"commit_receipt":  protocolReceiptOrNil(promotion, "committed"),
++		"ack_receipt":     protocolReceiptOrNil(promotion, "acked"),
++	})
++}
++
++func promotionPhase(promotion *model.ImageIntegrationPromotion) string {
++	if promotion == nil {
++		return "absent"
++	}
++	return promotion.Phase
++}
++
++func protocolReceiptOrNil(promotion *model.ImageIntegrationPromotion, phase string) interface{} {
++	if promotion == nil {
++		return nil
++	}
++	var value string
++	switch phase {
++	case "prepared":
++		value = promotion.PrepareReceipt
++	case "committed":
++		value = promotion.CommitReceipt
++	case "acked":
++		value = promotion.Acknowledgement
++	}
++	if value == "" {
++		return nil
++	}
++	return imageProtocolReceipt(promotion, phase)
++}
++
++func ImageIntegrationAck(c *gin.Context) {
++	var request struct {
++		Promotion     imagePromotionRequest        `json:"promotion"`
++		CommitReceipt imagePromotionReceiptRequest `json:"commit_receipt"`
++	}
++	if err := decodeImageJSON(c, &request, "promotion", "commit_receipt"); err != nil {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	input, err := promotionInput(request.Promotion)
++	if err != nil || !imagePromotionRevisionMatches(c, request.Promotion.Revision) ||
++		!validImageProtocolReceipt(request.CommitReceipt, request.Promotion, "committed") {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	prepared, err := model.PrepareImageIntegrationPromotion(input)
++	if err != nil || prepared.CommitReceipt != request.CommitReceipt.ReceiptID {
++		imagePromotionError(c, model.ErrImageIntegrationConflict)
++		return
++	}
++	promotion, _, err := model.AckImageIntegrationPromotion(
++		request.Promotion.PromotionID,
++		request.Promotion.Revision,
++		request.CommitReceipt.ReceiptID,
++		request.CommitReceipt.ReceiptDigest,
++	)
++	if err != nil {
++		imagePromotionError(c, err)
++		return
++	}
++	c.JSON(http.StatusOK, imageProtocolReceipt(promotion, "acked"))
++}
++
++func ImageIntegrationCurrentManifest(c *gin.Context) {
++	value, ok := c.Get(middleware.ImageIntegrationRevisionContextKey)
++	currentRevision, valid := value.(int64)
++	if !ok || !valid || currentRevision <= 0 || !imagePromotionRevisionMatches(c, currentRevision) {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	state, _, _, _, err := model.GetImageIntegrationSnapshot()
++	if err != nil || state.CurrentRevision <= 0 || state.CurrentRevision != currentRevision ||
++		state.CurrentCandidateVersion <= 0 {
++		imageControllerError(c, http.StatusServiceUnavailable)
++		return
++	}
++	response := gin.H{
++		"current_revision":          state.CurrentRevision,
++		"new_api_candidate_version": state.CurrentCandidateVersion,
++		"new_api_installation_id":   state.InstallationID,
++		"protocol_version":          1,
++		"svelte_public_url":         state.CurrentSvelteURL,
++		"unresolved_candidate":      state.CandidateVersion > 0 && state.CandidatePhase != model.ImageIntegrationCandidateNone,
++		"web_key_fingerprint":       strings.TrimPrefix(state.CurrentWebFingerprint, "sha256:"),
++		"worker_key_fingerprint":    strings.TrimPrefix(state.CurrentWorkerFingerprint, "sha256:"),
++	}
++	c.JSON(http.StatusOK, response)
++}
++
++func ImageIntegrationModelReadiness(c *gin.Context) {
++	var request imageReadinessRequest
++	if err := decodeImageJSON(c, &request, "catalog_version", "enabled_model_count", "event_id", "generated_at", "integration_revision", "ready", "valid_until"); err != nil {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	generatedAt, generatedErr := time.Parse(time.RFC3339, request.GeneratedAt)
++	validUntil, validErr := time.Parse(time.RFC3339, request.ValidUntil)
++	now := time.Now()
++	if generatedErr != nil || validErr != nil || generatedAt.After(now.Add(30*time.Second)) ||
++		validUntil.After(generatedAt.Add(10*time.Minute)) || !validUntil.After(now) {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	body, err := json.Marshal(request)
++	if err != nil {
++		imageControllerError(c, http.StatusBadRequest)
++		return
++	}
++	digest := sha256.Sum256(body)
++	state, err := model.SaveImageModelReadiness(model.ImageModelReadinessInput{
++		EventID: request.EventID, BodyDigest: "sha256:" + hex.EncodeToString(digest[:]),
++		IntegrationRevision: request.IntegrationRevision, CatalogVersion: request.CatalogVersion,
++		EnabledModelCount: request.EnabledModelCount, Ready: request.Ready,
++		GeneratedAt: generatedAt.Unix(), ValidUntil: validUntil.Unix(),
++	})
++	if err != nil {
++		imagePromotionError(c, err)
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{
++		"integration_revision": state.ModelIntegrationRevision,
++		"catalog_version":      state.ModelCatalogVersion,
++		"enabled_model_count":  state.ModelEnabledCount,
++		"ready":                state.ModelReady,
++		"valid_until":          imageUnixTimeOrNil(state.ModelValidUntil),
++	})
++}
++
++func imagePromotionError(c *gin.Context, err error) {
++	switch {
++	case errors.Is(err, model.ErrImageIntegrationExpired):
++		imageControllerCodeError(c, http.StatusGone, "INTEGRATION_PROMOTION_EXPIRED")
++	case errors.Is(err, model.ErrImageIntegrationConflict):
++		imageControllerCodeError(c, http.StatusConflict, "INTEGRATION_REVISION_MISMATCH")
++	case errors.Is(err, gorm.ErrRecordNotFound):
++		imageControllerError(c, http.StatusNotFound)
++	default:
++		imageControllerError(c, http.StatusServiceUnavailable)
++	}
++}
++
++func imageRandomNonce() (string, error) {
++	data := make([]byte, 32)
++	if _, err := rand.Read(data); err != nil {
++		return "", err
++	}
++	return base64.RawURLEncoding.EncodeToString(data), nil
++}
++
++func DeliverImageIntegrationOffers(ctx context.Context, owner string, limit int) (int, error) {
++	if limit <= 0 || limit > imageOfferDeliveryBatchSize {
++		limit = imageOfferDeliveryBatchSize
++	}
++	delivered := 0
++	for index := 0; index < limit; index++ {
++		offer, err := model.ClaimImageIntegrationOffer(owner, common.GetTimestamp(), imageOfferDeliveryLeaseSeconds)
++		if err != nil {
++			return delivered, err
++		}
++		if offer == nil {
++			return delivered, nil
++		}
++		receipt, resultCode, permanent, deliverErr := deliverImageIntegrationOffer(ctx, offer)
++		if finishErr := model.FinishImageIntegrationOffer(offer.OfferID, owner, deliverErr == nil, permanent, receipt, resultCode, common.GetTimestamp()); finishErr != nil {
++			return delivered, finishErr
++		}
++		if deliverErr == nil {
++			delivered++
++		}
++	}
++	return delivered, nil
++}
++
++func deliverImageIntegrationOffer(ctx context.Context, offer *model.ImageIntegrationOfferOutbox) (string, string, bool, error) {
++	var manifest model.ImageCandidateOfferManifest
++	if err := json.Unmarshal([]byte(offer.Manifest), &manifest); err != nil || manifest.OfferID != offer.OfferID || manifest.NewAPICandidateVersion != offer.CandidateVersion {
++		return "", "invalid_manifest", true, errors.New("invalid image candidate offer")
++	}
++	target, err := url.Parse(manifest.SveltePublicURL + "/api/v1/integration/candidate-offers")
++	if err != nil || target.Scheme != "https" || target.Host == "" {
++		return "", "invalid_origin", true, errors.New("invalid image candidate origin")
++	}
++	secretPath, err := model.ImageIntegrationCandidateSecretPath(offer.CandidateVersion, "web")
++	if err != nil {
++		return "", "secret_unavailable", false, err
++	}
++	secret, err := model.ReadImageIntegrationSecret(secretPath)
++	if err != nil {
++		return "", "secret_unavailable", false, err
++	}
++	defer clear(secret)
++	nonce, err := imageRandomNonce()
++	if err != nil {
++		return "", "nonce_unavailable", false, err
++	}
++	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
++	revision := fmt.Sprintf("candidate-offer:%d", offer.CandidateVersion)
++	body := []byte(offer.Manifest)
++	mac := hmac.New(sha256.New, secret)
++	_, _ = mac.Write([]byte(middleware.CanonicalImageRequestWithRevision(http.MethodPost, target.Path, timestamp, nonce, revision, body)))
++	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(body))
++	if err != nil {
++		return "", "request_failed", false, err
++	}
++	request.Header.Set("Content-Type", "application/json")
++	request.Header.Set("X-Image-Service", "web")
++	request.Header.Set("X-Image-Timestamp", timestamp)
++	request.Header.Set("X-Image-Nonce", nonce)
++	request.Header.Set("X-Image-Integration-Revision", revision)
++	request.Header.Set("X-Image-Signature", hex.EncodeToString(mac.Sum(nil)))
++	client := &http.Client{
++		Timeout:       5 * time.Second,
++		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
++	}
++	response, err := client.Do(request)
++	if err != nil {
++		return "", "transport_error", false, err
++	}
++	defer response.Body.Close()
++	responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, imageOfferResponseLimit+1))
++	if readErr != nil || len(responseBody) > imageOfferResponseLimit {
++		return "", "invalid_response", false, errors.New("invalid candidate offer response")
++	}
++	if response.StatusCode != http.StatusAccepted {
++		permanent := response.StatusCode >= 400 && response.StatusCode < 500 && response.StatusCode != http.StatusTooManyRequests
++		return "", fmt.Sprintf("http_%d", response.StatusCode), permanent, errors.New("candidate offer was rejected")
++	}
++	var receipt imageOfferReceipt
++	decoder := json.NewDecoder(bytes.NewReader(responseBody))
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&receipt); err != nil || !validImageReceiptID(receipt.ReceiptID) {
++		return "", "invalid_receipt", false, errors.New("invalid candidate offer receipt")
++	}
++	return receipt.ReceiptID, "accepted", false, nil
++}
++
++func validImageReceiptID(value string) bool {
++	if parsed, err := uuid.Parse(value); err == nil && parsed.String() == value {
++		return true
++	}
++	return len(value) >= 16 && len(value) <= 128 && !strings.ContainsAny(value, " \t\r\n")
++}
+diff --git a/controller/image_integration_test.go b/controller/image_integration_test.go
+index eeeb7a6e1d22cef49f803496b9c15b230963d2fd..7a4b80cf015960f7d4170365a34c442eb2aac53a 100644
+--- a/controller/image_integration_test.go
++++ b/controller/image_integration_test.go
+@@ -3,13 +3,18 @@ package controller
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/hmac"
+ 	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"net/url"
+ 	"os"
++	"path/filepath"
+ 	"strconv"
+ 	"strings"
+ 	"sync/atomic"
+@@ -73,12 +78,32 @@ func setupImageIntegrationTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
+ 		&model.SubscriptionPlan{},
+ 		&model.UserSubscription{},
+ 		&model.SubscriptionPreConsumeRecord{},
++		&model.Option{},
++		&model.ImageIntegrationState{},
++		&model.ImageIntegrationCandidate{},
++		&model.ImageIntegrationOfferOutbox{},
++		&model.ImageIntegrationPromotion{},
++		&model.ImageModelReadinessEvent{},
+ 	))
+ 	require.NoError(t, logDB.AutoMigrate(&model.Log{}))
+ 	require.NoError(t, mainDB.Create(&model.User{
+ 		Id: 1, Username: "image-root", Password: "unused", AffCode: "aff-image-root",
+ 		Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default",
+ 	}).Error)
++	secretRoot := t.TempDir()
++	require.NoError(t, os.Chmod(secretRoot, 0o700))
++	previousSecretRoot, hadSecretRoot := os.LookupEnv("IMAGE_INTEGRATION_SECRET_DIR")
++	require.NoError(t, os.Setenv("IMAGE_INTEGRATION_SECRET_DIR", secretRoot))
++	now := common.GetTimestamp()
++	require.NoError(t, mainDB.Create(&model.ImageIntegrationState{
++		ID: 1, CurrentRevision: 1, RevisionHighWater: 1, CurrentKeyVersion: 1, KeyHighWater: 1,
++		CurrentSvelteURL:         "https://images.example.test",
++		CurrentWebFingerprint:    "sha256:" + strings.Repeat("a", 64),
++		CurrentWorkerFingerprint: "sha256:" + strings.Repeat("b", 64),
++		CandidatePhase:           model.ImageIntegrationCandidateNone,
++		ModelIntegrationRevision: 1, ModelCatalogVersion: 1, ModelEnabledCount: 1,
++		ModelReady: true, ModelGeneratedAt: now, ModelValidUntil: now + 600,
++	}).Error)
+ 
+ 	common.OptionMapRWMutex.Lock()
+ 	previousOptions := common.OptionMap
+@@ -95,6 +120,7 @@ func setupImageIntegrationTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
+ 		common.OptionMapRWMutex.Lock()
+ 		common.OptionMap = previousOptions
+ 		common.OptionMapRWMutex.Unlock()
++		restoreControllerImageEnv(t, "IMAGE_INTEGRATION_SECRET_DIR", previousSecretRoot, hadSecretRoot)
+ 		for _, db := range []*gorm.DB{mainDB, logDB} {
+ 			sqlDB, sqlErr := db.DB()
+ 			if sqlErr == nil {
+@@ -105,6 +131,27 @@ func setupImageIntegrationTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
+ 	return mainDB, logDB
+ }
+ 
++func restoreControllerImageEnv(t *testing.T, name string, value string, existed bool) {
++	t.Helper()
++	if existed {
++		require.NoError(t, os.Setenv(name, value))
++		return
++	}
++	require.NoError(t, os.Unsetenv(name))
++}
++
++func resetImageIntegrationForFirstPairing(t *testing.T) {
++	t.Helper()
++	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.ImageIntegrationState{}).Error)
++	require.NoError(t, model.DB.Create(&model.ImageIntegrationState{
++		ID: 1, CandidatePhase: model.ImageIntegrationCandidateNone,
++	}).Error)
++}
++
++func imageTestServiceKey(seed byte) string {
++	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{seed}, 32))
++}
++
+ func imageJSONRequest(t *testing.T, method string, path string, payload interface{}) (*gin.Context, *httptest.ResponseRecorder) {
+ 	t.Helper()
+ 	body, err := common.Marshal(payload)
+@@ -194,21 +241,102 @@ func imageIntegrationSessionCookie(t *testing.T, recorder *httptest.ResponseReco
+ 	return nil
+ }
+ 
++type imageIntegrationProtocolGolden struct {
++	CandidateOffer struct {
++		Secret     string                            `json:"secret"`
++		Method     string                            `json:"method"`
++		Path       string                            `json:"path"`
++		Timestamp  string                            `json:"timestamp"`
++		Nonce      string                            `json:"nonce"`
++		Revision   string                            `json:"revision"`
++		Manifest   model.ImageCandidateOfferManifest `json:"manifest"`
++		Body       string                            `json:"body"`
++		BodySHA256 string                            `json:"body_sha256"`
++		Canonical  string                            `json:"canonical"`
++		Signature  string                            `json:"signature"`
++	} `json:"candidate_offer"`
++	Promotion      imagePromotionRequest        `json:"promotion"`
++	PrepareReceipt imagePromotionReceiptRequest `json:"prepare_receipt"`
++}
++
++func loadImageIntegrationProtocolGolden(t *testing.T) imageIntegrationProtocolGolden {
++	t.Helper()
++	data, err := os.ReadFile(filepath.Join("testdata", "image_integration_protocol_golden.json"))
++	require.NoError(t, err)
++	var fixture imageIntegrationProtocolGolden
++	require.NoError(t, json.Unmarshal(data, &fixture))
++	return fixture
++}
++
++func TestImagePromotionWireContractMatchesSvelte(t *testing.T) {
++	fixture := loadImageIntegrationProtocolGolden(t)
++	manifest, err := json.Marshal(fixture.CandidateOffer.Manifest)
++	require.NoError(t, err)
++	assert.Equal(t, fixture.CandidateOffer.Body, string(manifest))
++	bodyDigest := sha256.Sum256(manifest)
++	assert.Equal(t, fixture.CandidateOffer.BodySHA256, hex.EncodeToString(bodyDigest[:]))
++	canonical := middleware.CanonicalImageRequestWithRevision(
++		fixture.CandidateOffer.Method,
++		fixture.CandidateOffer.Path,
++		fixture.CandidateOffer.Timestamp,
++		fixture.CandidateOffer.Nonce,
++		fixture.CandidateOffer.Revision,
++		manifest,
++	)
++	assert.Equal(t, fixture.CandidateOffer.Canonical, canonical)
++	mac := hmac.New(sha256.New, []byte(fixture.CandidateOffer.Secret))
++	_, _ = mac.Write([]byte(canonical))
++	assert.Equal(t, fixture.CandidateOffer.Signature, hex.EncodeToString(mac.Sum(nil)))
++
++	request := fixture.Promotion
++	digest, err := imagePromotionCandidateDigest(request)
++	require.NoError(t, err)
++	assert.Equal(t, request.CandidateDigest, digest)
++	request.ExpiresAt = time.Now().Add(5 * time.Minute).UTC().Format(time.RFC3339)
++	request.CandidateDigest = ""
++	digest, err = imagePromotionCandidateDigest(request)
++	require.NoError(t, err)
++	request.CandidateDigest = digest
++	input, err := promotionInput(request)
++	require.NoError(t, err)
++	assert.Equal(t, int64(8), input.IntegrationRevision)
++	assert.Equal(t, "sha256:"+digest, input.CandidateDigest)
++
++	promotion := &model.ImageIntegrationPromotion{
++		PromotionID: request.PromotionID, Revision: request.Revision,
++		CandidateDigest: "sha256:" + digest,
++		PrepareReceipt:  fixture.PrepareReceipt.ReceiptID,
++	}
++	receipt := imageProtocolReceipt(promotion, "prepared")
++	assert.Equal(t, digest, receipt["candidate_digest"])
++	assert.Equal(t, request.PromotionID, receipt["promotion_id"])
++	assert.Equal(t, digest, receipt["candidate_digest"])
++	protocolReceipt := fixture.PrepareReceipt
++	protocolReceipt.CandidateDigest = digest
++	protocolReceipt.ReceiptDigest = receipt["receipt_digest"].(string)
++	assert.True(t, validImageProtocolReceipt(protocolReceipt, request, "prepared"))
++}
++
+ func TestImageIntegrationSettingsPreserveUnknownModules(t *testing.T) {
+ 	setupImageIntegrationTestDB(t)
+-	ctx, recorder := imageJSONRequest(t, http.MethodPut, "/api/image-integration/settings", imageIntegrationSettings{
+-		ImageGenerationEnabled:   false,
+-		ImageGenerationPublicURL: "https://images-new.example.test/",
++	resetImageIntegrationForFirstPairing(t)
++	ctx, recorder := imageJSONRequest(t, http.MethodPut, "/api/image-integration/settings", gin.H{
++		"image_generation_enabled":    false,
++		"image_generation_public_url": "https://images-new.example.test/",
++		"expected_current_revision":   0,
++		"expected_candidate_version":  0,
++		"web_service_key":             imageTestServiceKey('w'),
++		"worker_service_key":          imageTestServiceKey('k'),
+ 	})
+ 
+ 	UpdateImageIntegrationSettings(ctx)
+ 
+-	require.Equal(t, http.StatusOK, recorder.Code)
++	require.Equal(t, http.StatusAccepted, recorder.Code)
+ 	common.OptionMapRWMutex.RLock()
+ 	publicURL := common.OptionMap["ImageGenerationPublicUrl"]
+ 	sidebarRaw := common.OptionMap["SidebarModulesAdmin"]
+ 	common.OptionMapRWMutex.RUnlock()
+-	assert.Equal(t, "https://images-new.example.test", publicURL)
++	assert.Equal(t, "https://images.example.test", publicURL, "candidate must not replace the current option before ACK")
+ 	var sidebar map[string]interface{}
+ 	require.NoError(t, common.UnmarshalJsonStr(sidebarRaw, &sidebar))
+ 	assert.Equal(t, true, sidebar["console"].(map[string]interface{})["enabled"])
+@@ -216,7 +344,13 @@ func TestImageIntegrationSettingsPreserveUnknownModules(t *testing.T) {
+ 
+ 	var stored []model.Option
+ 	require.NoError(t, model.DB.Order("key").Find(&stored).Error)
+-	require.Len(t, stored, 2)
++	require.Len(t, stored, 1)
++	var candidate model.ImageIntegrationCandidate
++	require.NoError(t, model.DB.First(&candidate).Error)
++	assert.Equal(t, "https://images-new.example.test", candidate.SveltePublicURL)
++	assert.NotEmpty(t, candidate.WebFingerprint)
++	assert.NotEmpty(t, candidate.WorkerFingerprint)
++	assert.NotContains(t, recorder.Body.String(), imageTestServiceKey('w'))
+ }
+ 
+ func TestGenericSidebarUpdatePreservesDedicatedImageSwitch(t *testing.T) {
+@@ -391,16 +525,22 @@ func TestImageIntegrationRejectsUnknownAndTrailingJSON(t *testing.T) {
+ 
+ func TestImageIntegrationRejectsCorruptSidebarConfiguration(t *testing.T) {
+ 	setupImageIntegrationTestDB(t)
++	resetImageIntegrationForFirstPairing(t)
+ 	common.OptionMapRWMutex.Lock()
+ 	common.OptionMap["SidebarModulesAdmin"] = `{"chat":true}`
+ 	common.OptionMapRWMutex.Unlock()
+-	ctx, recorder := imageJSONRequest(t, http.MethodPut, "/api/image-integration/settings", imageIntegrationSettings{
+-		ImageGenerationEnabled: true, ImageGenerationPublicURL: "https://images.example.test",
++	ctx, recorder := imageJSONRequest(t, http.MethodPut, "/api/image-integration/settings", gin.H{
++		"image_generation_enabled":    true,
++		"image_generation_public_url": "https://images.example.test",
++		"expected_current_revision":   0,
++		"expected_candidate_version":  0,
++		"web_service_key":             imageTestServiceKey('w'),
++		"worker_service_key":          imageTestServiceKey('k'),
+ 	})
+ 
+ 	UpdateImageIntegrationSettings(ctx)
+ 
+-	require.Equal(t, http.StatusInternalServerError, recorder.Code)
++	require.Equal(t, http.StatusConflict, recorder.Code)
+ }
+ 
+ func TestImageTokenMetadataNeverReturnsRawKey(t *testing.T) {
+diff --git a/controller/misc.go b/controller/misc.go
+index fb2029878747686f74dc215ed1df099465b09165..0194fb071c39ce9c03a69ad46da242cb52d9439d 100644
+--- a/controller/misc.go
++++ b/controller/misc.go
+@@ -44,6 +44,7 @@ func TestStatus(c *gin.Context) {
+ func GetStatus(c *gin.Context) {
+ 
+ 	cs := console_setting.GetConsoleSetting()
++	imageIntegrationReady, imageModelReady := model.ImageIntegrationSidebarReadiness(common.GetTimestamp())
+ 	common.OptionMapRWMutex.RLock()
+ 	defer common.OptionMapRWMutex.RUnlock()
+ 
+@@ -105,8 +106,10 @@ func GetStatus(c *gin.Context) {
+ 		"faq_enabled":           cs.FAQEnabled,
+ 
+ 		// 模块管理配置
+-		"HeaderNavModules":    common.OptionMap["HeaderNavModules"],
+-		"SidebarModulesAdmin": common.OptionMap["SidebarModulesAdmin"],
++		"HeaderNavModules":                   common.OptionMap["HeaderNavModules"],
++		"SidebarModulesAdmin":                common.OptionMap["SidebarModulesAdmin"],
++		"image_generation_integration_ready": imageIntegrationReady,
++		"image_generation_model_ready":       imageModelReady,
+ 
+ 		"oidc_enabled":                system_setting.GetOIDCSettings().Enabled,
+ 		"oidc_client_id":              system_setting.GetOIDCSettings().ClientId,
+diff --git a/controller/system_task_handlers.go b/controller/system_task_handlers.go
+index c31059d148dae98d5834f56a51a7e0c77d7af47f..30687dae11505d66c19e628031e54416268a3e8f 100644
+--- a/controller/system_task_handlers.go
++++ b/controller/system_task_handlers.go
+@@ -22,6 +22,26 @@ func RegisterScheduledSystemTasks() {
+ 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
+ 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
+ 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
++	service.RegisterSystemTaskHandler(imageOfferDeliveryHandler{})
++}
++
++type imageOfferDeliveryHandler struct{}
++
++func (imageOfferDeliveryHandler) Type() string { return model.SystemTaskTypeImageOfferDelivery }
++
++func (imageOfferDeliveryHandler) Enabled() bool { return model.HasPendingImageIntegrationOffers() }
++
++func (imageOfferDeliveryHandler) Interval() time.Duration { return 15 * time.Second }
++
++func (imageOfferDeliveryHandler) NewPayload() any { return nil }
++
++func (imageOfferDeliveryHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
++	delivered, err := DeliverImageIntegrationOffers(ctx, runnerID+":"+task.TaskID, imageOfferDeliveryBatchSize)
++	if err != nil {
++		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, map[string]int{"delivered": delivered}, err)
++		return
++	}
++	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, map[string]int{"delivered": delivered}, nil)
+ }
+ 
+ // channelTestHandler runs the scheduled "test all channels" job. Enablement and
+diff --git a/middleware/image_integration.go b/middleware/image_integration.go
+index c8e1ecd1c1eddcb41c79540e280069565dcd4459..ef3648ccc117103418f35e73b8e8524f3e5fcb61 100644
+--- a/middleware/image_integration.go
++++ b/middleware/image_integration.go
+@@ -28,16 +28,17 @@ import (
+ )
+ 
+ const (
+-	ImageServiceContextKey       = "image_service"
+-	ImageUserContextKey          = "image_user"
+-	imageInternalBodyLimit       = 1024 * 1024
+-	imageInternalNonceTTL        = 60 * time.Second
+-	imageInternalRequestTimeout  = 2 * time.Second
+-	imageInternalTimestampWindow = 30 * time.Second
+-	imageWorkerRelayBindingTTL   = 35 * time.Minute
+-	imageWorkerBillingOutboxTTL  = 7 * 24 * time.Hour
+-	imageSecretMaxBytes          = 4096
+-	imageSecretMinBytes          = 32
++	ImageServiceContextKey             = "image_service"
++	ImageIntegrationRevisionContextKey = "image_integration_revision"
++	ImageUserContextKey                = "image_user"
++	imageInternalBodyLimit             = 1024 * 1024
++	imageInternalNonceTTL              = 60 * time.Second
++	imageInternalRequestTimeout        = 2 * time.Second
++	imageInternalTimestampWindow       = 30 * time.Second
++	imageWorkerRelayBindingTTL         = 35 * time.Minute
++	imageWorkerBillingOutboxTTL        = 7 * 24 * time.Hour
++	imageSecretMaxBytes                = 4096
++	imageSecretMinBytes                = 32
+ )
+ 
+ var imageNoncePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43,128}$`)
+@@ -139,15 +140,23 @@ type ImageWorkerRelayBinding struct {
+ 
+ var imageServicePaths = map[string]map[string]struct{}{
+ 	"web": {
+-		"/api/image-internal/v1/sso/prepare":   {},
+-		"/api/image-internal/v1/sso/exchange":  {},
+-		"/api/image-internal/v1/users/verify":  {},
+-		"/api/image-internal/v1/tokens/list":   {},
+-		"/api/image-internal/v1/tokens/models": {},
++		"/api/image-internal/v1/sso/prepare":                  {},
++		"/api/image-internal/v1/sso/exchange":                 {},
++		"/api/image-internal/v1/users/verify":                 {},
++		"/api/image-internal/v1/tokens/list":                  {},
++		"/api/image-internal/v1/tokens/models":                {},
++		"/api/image-internal/v1/integration/probe/web":        {},
++		"/api/image-internal/v1/integration/prepare":          {},
++		"/api/image-internal/v1/integration/commit":           {},
++		"/api/image-internal/v1/integration/status":           {},
++		"/api/image-internal/v1/integration/ack":              {},
++		"/api/image-internal/v1/integration/current-manifest": {},
++		"/api/image-internal/v1/integration/model-readiness":  {},
+ 	},
+ 	"worker": {
+-		"/api/image-internal/v1/tokens/key":  {},
+-		"/api/image-internal/v1/logs/lookup": {},
++		"/api/image-internal/v1/tokens/key":               {},
++		"/api/image-internal/v1/logs/lookup":              {},
++		"/api/image-internal/v1/integration/probe/worker": {},
+ 	},
+ }
+ 
+@@ -196,6 +205,11 @@ func CanonicalImageRequest(method string, path string, timestamp string, nonce s
+ 	return strings.ToUpper(method) + "\n" + path + "\n" + timestamp + "\n" + nonce + "\n" + hex.EncodeToString(bodyHash[:])
+ }
+ 
++func CanonicalImageRequestWithRevision(method string, path string, timestamp string, nonce string, revision string, body []byte) string {
++	bodyHash := sha256.Sum256(body)
++	return strings.ToUpper(method) + "\n" + path + "\n" + timestamp + "\n" + nonce + "\n" + revision + "\n" + hex.EncodeToString(bodyHash[:])
++}
++
+ func ImageHMACAuth() gin.HandlerFunc {
+ 	return func(c *gin.Context) {
+ 		if !common.RedisEnabled || common.RDB == nil {
+@@ -216,6 +230,7 @@ func ImageHMACAuth() gin.HandlerFunc {
+ 		serviceName := c.GetHeader("X-Image-Service")
+ 		timestampRaw := c.GetHeader("X-Image-Timestamp")
+ 		nonce := c.GetHeader("X-Image-Nonce")
++		revisionRaw := c.GetHeader("X-Image-Integration-Revision")
+ 		signatureRaw := c.GetHeader("X-Image-Signature")
+ 		if !imageServiceAllowsPath(serviceName, c.Request.URL.Path) || !imageNoncePattern.MatchString(nonce) {
+ 			abortImageService(c, http.StatusUnauthorized)
+@@ -232,14 +247,28 @@ func ImageHMACAuth() gin.HandlerFunc {
+ 			abortImageService(c, http.StatusUnauthorized)
+ 			return
+ 		}
++		revision, err := strconv.ParseInt(revisionRaw, 10, 64)
++		if err != nil || revision <= 0 || strconv.FormatInt(revision, 10) != revisionRaw {
++			abortImageService(c, http.StatusUnauthorized)
++			return
++		}
+ 
+-		secret, err := readImageServiceSecret(serviceName)
++		secretPath, err := model.ImageIntegrationAuthentication(serviceName, c.Request.URL.Path, revision)
++		if errors.Is(err, model.ErrImageIntegrationConflict) {
++			abortImageService(c, http.StatusConflict)
++			return
++		}
++		if err != nil {
++			abortImageService(c, http.StatusServiceUnavailable)
++			return
++		}
++		secret, err := readImageIntegrationRevisionSecret(secretPath, serviceName)
+ 		if err != nil {
+ 			abortImageService(c, http.StatusServiceUnavailable)
+ 			return
+ 		}
+ 		mac := hmac.New(sha256.New, secret)
+-		_, _ = mac.Write([]byte(CanonicalImageRequest(c.Request.Method, c.Request.URL.Path, timestampRaw, nonce, body)))
++		_, _ = mac.Write([]byte(CanonicalImageRequestWithRevision(c.Request.Method, c.Request.URL.Path, timestampRaw, nonce, revisionRaw, body)))
+ 		expected := mac.Sum(nil)
+ 		clear(secret)
+ 
+@@ -268,10 +297,51 @@ func ImageHMACAuth() gin.HandlerFunc {
+ 		}
+ 
+ 		c.Set(ImageServiceContextKey, serviceName)
++		c.Set(ImageIntegrationRevisionContextKey, revision)
+ 		c.Next()
+ 	}
+ }
+ 
++func readImageIntegrationRevisionSecret(secretPath string, serviceName string) ([]byte, error) {
++	if serviceName != "web" && serviceName != "worker" {
++		return nil, errors.New("service secret is unavailable")
++	}
++	directory := filepath.Dir(secretPath)
++	webPath := filepath.Join(directory, "web.key")
++	workerPath := filepath.Join(directory, "worker.key")
++	if filepath.Clean(secretPath) != map[string]string{"web": webPath, "worker": workerPath}[serviceName] {
++		return nil, errors.New("service secret is unavailable")
++	}
++	webSecret, webInfo, err := readImageSecretFile(webPath)
++	if err != nil {
++		return nil, err
++	}
++	workerSecret, workerInfo, err := readImageSecretFile(workerPath)
++	if err != nil {
++		clear(webSecret)
++		return nil, err
++	}
++	if os.SameFile(webInfo, workerInfo) || hmac.Equal(webSecret, workerSecret) {
++		clear(webSecret)
++		clear(workerSecret)
++		return nil, errors.New("service secret is unavailable")
++	}
++	if serviceName == "web" {
++		clear(workerSecret)
++		return webSecret, nil
++	}
++	clear(webSecret)
++	return workerSecret, nil
++}
++
++func readImageIntegrationCurrentSecret(serviceName string) ([]byte, error) {
++	secretPath, err := model.ImageIntegrationCurrentKeyPath(serviceName)
++	if err != nil {
++		return nil, err
++	}
++	return readImageIntegrationRevisionSecret(secretPath, serviceName)
++}
++
+ func RequireImageService(expected string) gin.HandlerFunc {
+ 	return func(c *gin.Context) {
+ 		if c.GetString(ImageServiceContextKey) != expected {
+diff --git a/middleware/image_integration_test.go b/middleware/image_integration_test.go
+index a7438075dc32f1a8d2902927af0ff94c585f468d..ecbc3ff2df2913b0089ada0636070f6b87bcbe38 100644
+--- a/middleware/image_integration_test.go
++++ b/middleware/image_integration_test.go
+@@ -57,6 +57,26 @@ func setupImageHMACTest(t *testing.T) (*redis.Client, []byte, []byte) {
+ 
+ 	previousRDB := common.RDB
+ 	previousEnabled := common.RedisEnabled
++	previousDB := model.DB
++	protocolDB, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s_hmac?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))), &gorm.Config{})
++	require.NoError(t, err)
++	model.DB = protocolDB
++	require.NoError(t, protocolDB.AutoMigrate(&model.ImageIntegrationState{}))
++	secretRoot := t.TempDir()
++	require.NoError(t, os.Chmod(secretRoot, 0o700))
++	versionDirectory := filepath.Join(secretRoot, "candidates", "v00000000000000000001")
++	require.NoError(t, os.MkdirAll(versionDirectory, 0o700))
++	require.NoError(t, os.WriteFile(filepath.Join(versionDirectory, "web.key"), webSecret, 0o600))
++	require.NoError(t, os.WriteFile(filepath.Join(versionDirectory, "worker.key"), workerSecret, 0o600))
++	previousProtocolRoot, hadProtocolRoot := os.LookupEnv("IMAGE_INTEGRATION_SECRET_DIR")
++	require.NoError(t, os.Setenv("IMAGE_INTEGRATION_SECRET_DIR", secretRoot))
++	require.NoError(t, protocolDB.Create(&model.ImageIntegrationState{
++		ID: 1, CurrentRevision: 1, RevisionHighWater: 1, CurrentKeyVersion: 1,
++		CurrentSvelteURL:         "https://images.example.test",
++		CurrentWebFingerprint:    "sha256:" + strings.Repeat("a", 64),
++		CurrentWorkerFingerprint: "sha256:" + strings.Repeat("b", 64),
++		CandidatePhase:           model.ImageIntegrationCandidateNone,
++	}).Error)
+ 	previousWebPath, hadWebPath := os.LookupEnv("IMAGE_SSO_HMAC_FILE")
+ 	previousWorkerPath, hadWorkerPath := os.LookupEnv("IMAGE_WORKER_HMAC_FILE")
+ 	previousLimit, hadLimit := os.LookupEnv("IMAGE_INTERNAL_RATE_LIMIT")
+@@ -70,6 +90,8 @@ func setupImageHMACTest(t *testing.T) (*redis.Client, []byte, []byte) {
+ 	t.Cleanup(func() {
+ 		common.RDB = previousRDB
+ 		common.RedisEnabled = previousEnabled
++		model.DB = previousDB
++		restoreImageEnv(t, "IMAGE_INTEGRATION_SECRET_DIR", previousProtocolRoot, hadProtocolRoot)
+ 		restoreImageEnv(t, "IMAGE_SSO_HMAC_FILE", previousWebPath, hadWebPath)
+ 		restoreImageEnv(t, "IMAGE_WORKER_HMAC_FILE", previousWorkerPath, hadWorkerPath)
+ 		restoreImageEnv(t, "IMAGE_INTERNAL_RATE_LIMIT", previousLimit, hadLimit)
+@@ -90,13 +112,15 @@ func restoreImageEnv(t *testing.T, name string, value string, existed bool) {
+ 
+ func signedImageRequest(method string, path string, serviceName string, nonce string, timestamp int64, body []byte, secret []byte) *http.Request {
+ 	timestampRaw := strconv.FormatInt(timestamp, 10)
++	revision := "1"
+ 	mac := hmac.New(sha256.New, secret)
+-	_, _ = mac.Write([]byte(CanonicalImageRequest(method, path, timestampRaw, nonce, body)))
++	_, _ = mac.Write([]byte(CanonicalImageRequestWithRevision(method, path, timestampRaw, nonce, revision, body)))
+ 	request := httptest.NewRequest(method, path, bytes.NewReader(body))
+ 	request.Header.Set("Content-Type", "application/json")
+ 	request.Header.Set("X-Image-Service", serviceName)
+ 	request.Header.Set("X-Image-Timestamp", timestampRaw)
+ 	request.Header.Set("X-Image-Nonce", nonce)
++	request.Header.Set("X-Image-Integration-Revision", revision)
+ 	request.Header.Set("X-Image-Signature", hex.EncodeToString(mac.Sum(nil)))
+ 	return request
+ }
+@@ -117,6 +141,7 @@ type imageHMACGolden struct {
+ 	Path       string `json:"path"`
+ 	Timestamp  string `json:"timestamp"`
+ 	Nonce      string `json:"nonce"`
++	Revision   string `json:"revision"`
+ 	Body       string `json:"body"`
+ 	BodySHA256 string `json:"body_sha256"`
+ 	Canonical  string `json:"canonical"`
+@@ -132,7 +157,7 @@ func TestCanonicalImageRequestMatchesSharedGoldenFixture(t *testing.T) {
+ 	body := []byte(fixture.Body)
+ 	digest := sha256.Sum256(body)
+ 	assert.Equal(t, fixture.BodySHA256, hex.EncodeToString(digest[:]))
+-	canonical := CanonicalImageRequest(fixture.Method, fixture.Path, fixture.Timestamp, fixture.Nonce, body)
++	canonical := CanonicalImageRequestWithRevision(fixture.Method, fixture.Path, fixture.Timestamp, fixture.Nonce, fixture.Revision, body)
+ 	assert.Equal(t, fixture.Canonical, canonical)
+ 
+ 	secret := []byte(fixture.Secret)
+diff --git a/model/image_integration_protocol.go b/model/image_integration_protocol.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d49e7f3421d212270a70baf57a9599e68f15e76
+--- /dev/null
++++ b/model/image_integration_protocol.go
+@@ -0,0 +1,1090 @@
++package model
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++
++	"github.com/google/uuid"
++	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
++)
++
++const (
++	ImageIntegrationCandidateNone       = "none"
++	ImageIntegrationCandidateDraft      = "draft"
++	ImageIntegrationCandidatePrepared   = "prepared"
++	ImageIntegrationCandidateCommitted  = "committed"
++	ImageIntegrationCandidateAcked      = "acked"
++	ImageIntegrationCandidateSuperseded = "superseded"
++
++	ImageIntegrationOfferPending    = "pending"
++	ImageIntegrationOfferDelivering = "delivering"
++	ImageIntegrationOfferDelivered  = "delivered"
++	ImageIntegrationOfferFailed     = "failed"
++
++	ImageIntegrationPromotionPrepared  = "prepared"
++	ImageIntegrationPromotionCommitted = "committed"
++	ImageIntegrationPromotionAcked     = "acked"
++	ImageIntegrationPromotionExpired   = "expired"
++)
++
++const (
++	imageIntegrationSingletonID   = 1
++	imageIntegrationSecretMaxSize = 4096
++	imageIntegrationSecretMinSize = 43
++	imageIntegrationOfferTTL      = 10 * time.Minute
++)
++
++var (
++	ErrImageIntegrationConflict                   = errors.New("image integration state conflict")
++	ErrImageIntegrationExpired                    = errors.New("image integration operation expired")
++	ErrImageIntegrationPairingCandidateFrozen     = errors.New("image integration pairing candidate is frozen")
++	ErrImageIntegrationServiceKeyRotationDeferred = errors.New("image integration service key rotation is unsupported")
++	ErrImageIntegrationUnavailable                = errors.New("image integration is unavailable")
++	imageIntegrationProtocolMutex                 sync.Mutex
++	imageIntegrationDigestPattern                 = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
++)
++
++// ImageIntegrationState is the New API-owned current pointer and all monotonic
++// high-water marks. ID is always 1 so every transition can lock one row.
++type ImageIntegrationState struct {
++	ID                       int    `gorm:"primaryKey;autoIncrement:false"`
++	InstallationID           string `gorm:"type:varchar(36);not null;uniqueIndex"`
++	CurrentRevision          int64  `gorm:"not null;default:0"`
++	CurrentCandidateVersion  int64  `gorm:"not null;default:0"`
++	RevisionHighWater        int64  `gorm:"not null;default:0"`
++	CandidateVersion         int64  `gorm:"not null;default:0"`
++	CandidateHighWater       int64  `gorm:"not null;default:0"`
++	CurrentKeyVersion        int64  `gorm:"not null;default:0"`
++	KeyHighWater             int64  `gorm:"not null;default:0"`
++	CurrentSvelteURL         string `gorm:"type:text;not null;default:''"`
++	CurrentWebFingerprint    string `gorm:"type:varchar(71);not null;default:''"`
++	CurrentWorkerFingerprint string `gorm:"type:varchar(71);not null;default:''"`
++	CandidatePhase           string `gorm:"type:varchar(32);not null;default:'none'"`
++	ModelIntegrationRevision int64  `gorm:"not null;default:0"`
++	ModelCatalogVersion      int64  `gorm:"not null;default:0"`
++	ModelEnabledCount        int    `gorm:"not null;default:0"`
++	ModelReady               bool   `gorm:"not null;default:false"`
++	ModelGeneratedAt         int64  `gorm:"not null;default:0"`
++	ModelValidUntil          int64  `gorm:"not null;default:0"`
++	ModelEventID             string `gorm:"type:varchar(36);not null;default:''"`
++	ModelEventDigest         string `gorm:"type:varchar(71);not null;default:''"`
++	CreatedAt                int64  `gorm:"not null"`
++	UpdatedAt                int64  `gorm:"not null"`
++}
++
++type ImageIntegrationCandidate struct {
++	Version                 int64  `gorm:"primaryKey;autoIncrement:false"`
++	ExpectedCurrentRevision int64  `gorm:"not null"`
++	SveltePublicURL         string `gorm:"type:text;not null"`
++	WebFingerprint          string `gorm:"type:varchar(71);not null"`
++	WorkerFingerprint       string `gorm:"type:varchar(71);not null"`
++	KeyVersion              int64  `gorm:"not null"`
++	Phase                   string `gorm:"type:varchar(32);not null;index"`
++	OfferID                 string `gorm:"type:varchar(36);not null;uniqueIndex"`
++	ManifestDigest          string `gorm:"type:varchar(71);not null"`
++	ExpiresAt               int64  `gorm:"not null;index"`
++	CreatedAt               int64  `gorm:"not null"`
++	UpdatedAt               int64  `gorm:"not null"`
++}
++
++type ImageIntegrationOfferOutbox struct {
++	OfferID          string `gorm:"type:varchar(36);primaryKey"`
++	CandidateVersion int64  `gorm:"not null;uniqueIndex"`
++	Manifest         string `gorm:"type:text;not null"`
++	ManifestDigest   string `gorm:"type:varchar(71);not null"`
++	State            string `gorm:"type:varchar(32);not null;index"`
++	AttemptCount     int    `gorm:"not null;default:0"`
++	NextAttemptAt    int64  `gorm:"not null;index"`
++	LeaseOwner       string `gorm:"type:varchar(128);not null;default:''"`
++	LeaseExpiresAt   int64  `gorm:"not null;default:0;index"`
++	ReceiptID        string `gorm:"type:varchar(128);not null;default:''"`
++	DeliveredAt      int64  `gorm:"not null;default:0"`
++	LastResultCode   string `gorm:"type:varchar(64);not null;default:''"`
++	CreatedAt        int64  `gorm:"not null"`
++	UpdatedAt        int64  `gorm:"not null"`
++}
++
++func (offer ImageIntegrationOfferOutbox) ReceiptIDOrOfferID() string {
++	if offer.ReceiptID != "" {
++		return offer.ReceiptID
++	}
++	return offer.OfferID
++}
++
++type ImageIntegrationPromotion struct {
++	PromotionID              string `gorm:"type:varchar(36);primaryKey"`
++	Revision                 int64  `gorm:"not null;uniqueIndex"`
++	ExpectedCurrentRevision  int64  `gorm:"not null"`
++	CandidateVersion         int64  `gorm:"not null;index"`
++	PlatformCandidateVersion int64  `gorm:"not null"`
++	CandidateDigest          string `gorm:"type:varchar(71);not null"`
++	PromotionNonce           string `gorm:"type:varchar(128);not null"`
++	IdentityDigest           string `gorm:"type:varchar(71);not null"`
++	Phase                    string `gorm:"type:varchar(32);not null;index"`
++	PrepareReceipt           string `gorm:"type:varchar(128);not null"`
++	CommitReceipt            string `gorm:"type:varchar(128);not null;default:''"`
++	Acknowledgement          string `gorm:"type:varchar(128);not null;default:''"`
++	PlatformCommitReceipt    string `gorm:"type:varchar(128);not null;default:''"`
++	ExpiresAt                int64  `gorm:"not null;index"`
++	CommittedAt              int64  `gorm:"not null;default:0"`
++	AcknowledgedAt           int64  `gorm:"not null;default:0"`
++	CreatedAt                int64  `gorm:"not null"`
++	UpdatedAt                int64  `gorm:"not null"`
++}
++
++type ImageModelReadinessEvent struct {
++	EventID             string `gorm:"type:varchar(36);primaryKey"`
++	BodyDigest          string `gorm:"type:varchar(71);not null"`
++	IntegrationRevision int64  `gorm:"not null;index:idx_image_model_readiness_version"`
++	CatalogVersion      int64  `gorm:"not null;index:idx_image_model_readiness_version"`
++	EnabledModelCount   int    `gorm:"not null"`
++	Ready               bool   `gorm:"not null"`
++	GeneratedAt         int64  `gorm:"not null"`
++	ValidUntil          int64  `gorm:"not null"`
++	Applied             bool   `gorm:"not null"`
++	CreatedAt           int64  `gorm:"not null"`
++}
++
++type ImageCandidateOfferManifest struct {
++	OfferID                 string `json:"offer_id"`
++	NewAPIInstallationID    string `json:"new_api_installation_id"`
++	NewAPICandidateVersion  int64  `json:"new_api_candidate_version"`
++	ExpectedCurrentRevision *int64 `json:"expected_current_revision"`
++	SveltePublicURL         string `json:"svelte_public_url"`
++	WebKeyFingerprint       string `json:"web_key_fingerprint"`
++	WorkerKeyFingerprint    string `json:"worker_key_fingerprint"`
++	CandidatePhase          string `json:"candidate_phase"`
++	ExpiresAt               string `json:"expires_at"`
++	ProtocolVersion         int    `json:"protocol_version"`
++}
++
++type ImageIntegrationCandidateInput struct {
++	ModuleEnabled            bool
++	ExpectedCurrentRevision  int64
++	ExpectedCandidateVersion int64
++	SveltePublicURL          string
++	HasServiceKeys           bool
++	WebServiceKey            []byte
++	WorkerServiceKey         []byte
++}
++
++type ImageIntegrationCandidateResult struct {
++	State     ImageIntegrationState
++	Candidate ImageIntegrationCandidate
++	Offer     ImageIntegrationOfferOutbox
++	Sidebar   string
++}
++
++type ImageIntegrationPromotionInput struct {
++	PromotionID              string
++	IntegrationRevision      int64
++	ExpectedCurrentRevision  int64
++	ImageInstallationID      string
++	NewAPICandidateVersion   int64
++	NewAPIInstallationID     string
++	PlatformCandidateVersion int64
++	NewAPIPublicURL          string
++	NewAPIWebURL             string
++	NewAPIWorkerURL          string
++	ProtocolVersion          int
++	SveltePublicURL          string
++	CandidateDigest          string
++	WebKeyFingerprint        string
++	WorkerKeyFingerprint     string
++	PromotionNonce           string
++	ExpiresAt                int64
++}
++
++type ImageModelReadinessInput struct {
++	EventID             string
++	BodyDigest          string
++	IntegrationRevision int64
++	CatalogVersion      int64
++	EnabledModelCount   int
++	Ready               bool
++	GeneratedAt         int64
++	ValidUntil          int64
++}
++
++func (state *ImageIntegrationState) BeforeCreate(_ *gorm.DB) error {
++	now := common.GetTimestamp()
++	if state.ID == 0 {
++		state.ID = imageIntegrationSingletonID
++	}
++	if state.InstallationID == "" {
++		state.InstallationID = uuid.NewString()
++	}
++	if state.CandidatePhase == "" {
++		state.CandidatePhase = ImageIntegrationCandidateNone
++	}
++	if state.CreatedAt == 0 {
++		state.CreatedAt = now
++	}
++	state.UpdatedAt = now
++	return nil
++}
++
++func validImageIntegrationUUID(value string) bool {
++	parsed, err := uuid.Parse(value)
++	return err == nil && parsed != uuid.Nil && parsed.String() == value
++}
++
++func imageIntegrationFingerprint(secret []byte) string {
++	digest := sha256.Sum256(secret)
++	return "sha256:" + hex.EncodeToString(digest[:])
++}
++
++func validGeneratedImageServiceKey(secret []byte) bool {
++	if len(secret) < imageIntegrationSecretMinSize || len(secret) > 256 || strings.TrimSpace(string(secret)) != string(secret) {
++		return false
++	}
++	decoded, err := base64.RawURLEncoding.DecodeString(string(secret))
++	return err == nil && len(decoded) >= 32
++}
++
++func imageIntegrationSecretRoot() (string, error) {
++	root := os.Getenv("IMAGE_INTEGRATION_SECRET_DIR")
++	if root == "" || !filepath.IsAbs(root) {
++		return "", ErrImageIntegrationUnavailable
++	}
++	root = filepath.Clean(root)
++	info, err := os.Lstat(root)
++	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o022 != 0 {
++		return "", ErrImageIntegrationUnavailable
++	}
++	return root, nil
++}
++
++func ImageIntegrationSecretPath(version int64, serviceName string) (string, error) {
++	if version <= 0 || (serviceName != "web" && serviceName != "worker") {
++		return "", ErrImageIntegrationUnavailable
++	}
++	root, err := imageIntegrationSecretRoot()
++	if err != nil {
++		return "", err
++	}
++	return filepath.Join(root, "candidates", fmt.Sprintf("v%020d", version), serviceName+".key"), nil
++}
++
++func ImageIntegrationCandidateSecretPath(candidateVersion int64, serviceName string) (string, error) {
++	if DB == nil || candidateVersion <= 0 {
++		return "", ErrImageIntegrationUnavailable
++	}
++	var candidate ImageIntegrationCandidate
++	if err := DB.Select("key_version").Where("version = ?", candidateVersion).First(&candidate).Error; err != nil {
++		return "", ErrImageIntegrationUnavailable
++	}
++	return ImageIntegrationSecretPath(candidate.KeyVersion, serviceName)
++}
++
++func fsyncImageIntegrationDirectory(path string) error {
++	directory, err := os.Open(path)
++	if err != nil {
++		return err
++	}
++	defer directory.Close()
++	return directory.Sync()
++}
++
++func writeImageIntegrationSecret(path string, secret []byte) error {
++	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
++		return ErrImageIntegrationConflict
++	}
++	temporary := path + ".tmp-" + uuid.NewString()
++	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++	if err != nil {
++		return err
++	}
++	cleanup := true
++	defer func() {
++		_ = file.Close()
++		if cleanup {
++			_ = os.Remove(temporary)
++		}
++	}()
++	if _, err := file.Write(secret); err != nil {
++		return err
++	}
++	if err := file.Sync(); err != nil {
++		return err
++	}
++	if err := file.Close(); err != nil {
++		return err
++	}
++	if err := os.Rename(temporary, path); err != nil {
++		return err
++	}
++	cleanup = false
++	return fsyncImageIntegrationDirectory(filepath.Dir(path))
++}
++
++func writeImageIntegrationCandidateSecrets(version int64, webSecret []byte, workerSecret []byte) (string, error) {
++	if !validGeneratedImageServiceKey(webSecret) || !validGeneratedImageServiceKey(workerSecret) || hmac.Equal(webSecret, workerSecret) {
++		return "", ErrImageIntegrationConflict
++	}
++	root, err := imageIntegrationSecretRoot()
++	if err != nil {
++		return "", err
++	}
++	candidates := filepath.Join(root, "candidates")
++	if err := os.Mkdir(candidates, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
++		return "", err
++	}
++	if info, err := os.Lstat(candidates); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o022 != 0 {
++		return "", ErrImageIntegrationUnavailable
++	}
++	versionDirectory := filepath.Join(candidates, fmt.Sprintf("v%020d", version))
++	if err := os.Mkdir(versionDirectory, 0o700); err != nil {
++		return "", err
++	}
++	if err := fsyncImageIntegrationDirectory(candidates); err != nil {
++		_ = os.Remove(versionDirectory)
++		return "", err
++	}
++	webPath := filepath.Join(versionDirectory, "web.key")
++	workerPath := filepath.Join(versionDirectory, "worker.key")
++	if err := writeImageIntegrationSecret(webPath, webSecret); err != nil {
++		_ = os.RemoveAll(versionDirectory)
++		return "", err
++	}
++	if err := writeImageIntegrationSecret(workerPath, workerSecret); err != nil {
++		_ = os.RemoveAll(versionDirectory)
++		return "", err
++	}
++	return versionDirectory, nil
++}
++
++func removeImageIntegrationCandidateSecrets(version int64) {
++	if version <= 0 {
++		return
++	}
++	webPath, err := ImageIntegrationSecretPath(version, "web")
++	if err != nil {
++		return
++	}
++	directory := filepath.Dir(webPath)
++	_ = os.Remove(filepath.Join(directory, "web.key"))
++	_ = os.Remove(filepath.Join(directory, "worker.key"))
++	_ = os.Remove(directory)
++	_ = fsyncImageIntegrationDirectory(filepath.Dir(directory))
++}
++
++func EnsureImageIntegrationState() (*ImageIntegrationState, error) {
++	if DB == nil {
++		return nil, ErrImageIntegrationUnavailable
++	}
++	var state ImageIntegrationState
++	err := DB.Where("id = ?", imageIntegrationSingletonID).First(&state).Error
++	if err == nil {
++		return &state, nil
++	}
++	if !errors.Is(err, gorm.ErrRecordNotFound) {
++		return nil, err
++	}
++	state = ImageIntegrationState{ID: imageIntegrationSingletonID}
++	if err := DB.Create(&state).Error; err != nil {
++		if loadErr := DB.Where("id = ?", imageIntegrationSingletonID).First(&state).Error; loadErr != nil {
++			return nil, err
++		}
++	}
++	return &state, nil
++}
++
++func lockImageIntegrationState(tx *gorm.DB) (*ImageIntegrationState, error) {
++	var state ImageIntegrationState
++	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", imageIntegrationSingletonID).First(&state).Error
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		state = ImageIntegrationState{ID: imageIntegrationSingletonID}
++		if err := tx.Create(&state).Error; err != nil {
++			return nil, err
++		}
++		return &state, nil
++	}
++	return &state, err
++}
++
++func imageIntegrationSidebarJSON(tx *gorm.DB, enabled bool) (string, error) {
++	option := Option{Key: "SidebarModulesAdmin"}
++	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(commonKeyCol+" = ?", option.Key).First(&option).Error
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		common.OptionMapRWMutex.RLock()
++		option.Value = common.OptionMap[option.Key]
++		common.OptionMapRWMutex.RUnlock()
++	} else if err != nil {
++		return "", err
++	}
++	var sidebar map[string]interface{}
++	if strings.TrimSpace(option.Value) != "" {
++		if err := common.UnmarshalJsonStr(option.Value, &sidebar); err != nil {
++			return "", err
++		}
++	}
++	if sidebar == nil {
++		sidebar = map[string]interface{}{}
++	}
++	chat, ok := sidebar["chat"].(map[string]interface{})
++	if value, exists := sidebar["chat"]; exists && !ok && value != nil {
++		return "", ErrImageIntegrationConflict
++	}
++	if chat == nil {
++		chat = map[string]interface{}{}
++	}
++	chat["image_generation"] = enabled
++	sidebar["chat"] = chat
++	encoded, err := common.Marshal(sidebar)
++	if err != nil {
++		return "", err
++	}
++	option.Value = string(encoded)
++	if err := tx.Save(&option).Error; err != nil {
++		return "", err
++	}
++	return option.Value, nil
++}
++
++func candidateManifestDigest(manifest ImageCandidateOfferManifest) (string, string, error) {
++	encoded, err := json.Marshal(manifest)
++	if err != nil {
++		return "", "", err
++	}
++	digest := sha256.Sum256(encoded)
++	return string(encoded), "sha256:" + hex.EncodeToString(digest[:]), nil
++}
++
++func nullableImageIntegrationRevision(value int64) *int64 {
++	if value <= 0 {
++		return nil
++	}
++	result := value
++	return &result
++}
++
++func SaveImageIntegrationCandidate(input ImageIntegrationCandidateInput) (*ImageIntegrationCandidateResult, error) {
++	imageIntegrationProtocolMutex.Lock()
++	defer imageIntegrationProtocolMutex.Unlock()
++	if DB == nil || input.ExpectedCurrentRevision < 0 || input.ExpectedCandidateVersion < 0 || strings.TrimSpace(input.SveltePublicURL) == "" {
++		return nil, ErrImageIntegrationConflict
++	}
++	var result ImageIntegrationCandidateResult
++	var createdSecretVersion int64
++	var supersededKeyVersion int64
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		state, err := lockImageIntegrationState(tx)
++		if err != nil {
++			return err
++		}
++		if state.CurrentRevision != input.ExpectedCurrentRevision || state.CandidateVersion != input.ExpectedCandidateVersion {
++			return ErrImageIntegrationConflict
++		}
++		var existingCandidate *ImageIntegrationCandidate
++		if state.CandidateVersion > 0 {
++			var loaded ImageIntegrationCandidate
++			if err := tx.Where("version = ?", state.CandidateVersion).First(&loaded).Error; err == nil {
++				existingCandidate = &loaded
++			}
++		}
++		if state.CurrentRevision > 0 || state.CurrentKeyVersion > 0 || state.KeyHighWater > 0 {
++			if input.HasServiceKeys {
++				return ErrImageIntegrationServiceKeyRotationDeferred
++			}
++		} else {
++			if state.CandidatePhase == ImageIntegrationCandidatePrepared || state.CandidatePhase == ImageIntegrationCandidateCommitted ||
++				(existingCandidate != nil && existingCandidate.Phase != ImageIntegrationCandidateDraft && existingCandidate.Phase != ImageIntegrationCandidateSuperseded) {
++				return ErrImageIntegrationPairingCandidateFrozen
++			}
++			if !input.HasServiceKeys && existingCandidate == nil {
++				return ErrImageIntegrationConflict
++			}
++		}
++		newVersion := state.CandidateHighWater + 1
++		keyVersion := state.CurrentKeyVersion
++		webFingerprint := state.CurrentWebFingerprint
++		workerFingerprint := state.CurrentWorkerFingerprint
++		if input.HasServiceKeys {
++			if _, err := writeImageIntegrationCandidateSecrets(newVersion, input.WebServiceKey, input.WorkerServiceKey); err != nil {
++				return err
++			}
++			createdSecretVersion = newVersion
++			keyVersion = newVersion
++			webFingerprint = imageIntegrationFingerprint(input.WebServiceKey)
++			workerFingerprint = imageIntegrationFingerprint(input.WorkerServiceKey)
++		} else if existingCandidate != nil {
++			keyVersion = existingCandidate.KeyVersion
++			webFingerprint = existingCandidate.WebFingerprint
++			workerFingerprint = existingCandidate.WorkerFingerprint
++		}
++		if keyVersion <= 0 || !imageIntegrationDigestPattern.MatchString(webFingerprint) || !imageIntegrationDigestPattern.MatchString(workerFingerprint) {
++			return ErrImageIntegrationUnavailable
++		}
++		now := common.GetTimestamp()
++		offerID := uuid.NewString()
++		manifest := ImageCandidateOfferManifest{
++			OfferID: offerID, NewAPIInstallationID: state.InstallationID,
++			NewAPICandidateVersion: newVersion, ExpectedCurrentRevision: nullableImageIntegrationRevision(state.CurrentRevision),
++			SveltePublicURL: input.SveltePublicURL, WebKeyFingerprint: strings.TrimPrefix(webFingerprint, "sha256:"),
++			WorkerKeyFingerprint: strings.TrimPrefix(workerFingerprint, "sha256:"), CandidatePhase: ImageIntegrationCandidateDraft,
++			ExpiresAt: time.Unix(now, 0).Add(imageIntegrationOfferTTL).UTC().Format(time.RFC3339), ProtocolVersion: 1,
++		}
++		manifestJSON, manifestDigest, err := candidateManifestDigest(manifest)
++		if err != nil {
++			return err
++		}
++		candidate := ImageIntegrationCandidate{
++			Version: newVersion, ExpectedCurrentRevision: state.CurrentRevision,
++			SveltePublicURL: input.SveltePublicURL, WebFingerprint: webFingerprint,
++			WorkerFingerprint: workerFingerprint, KeyVersion: keyVersion,
++			Phase: ImageIntegrationCandidateDraft, OfferID: offerID,
++			ManifestDigest: manifestDigest, ExpiresAt: now + int64(imageIntegrationOfferTTL/time.Second),
++			CreatedAt: now, UpdatedAt: now,
++		}
++		offer := ImageIntegrationOfferOutbox{
++			OfferID: offerID, CandidateVersion: newVersion, Manifest: manifestJSON,
++			ManifestDigest: manifestDigest, State: ImageIntegrationOfferPending,
++			NextAttemptAt: now, CreatedAt: now, UpdatedAt: now,
++		}
++		if state.CandidateVersion > 0 {
++			var old ImageIntegrationCandidate
++			if err := tx.Where("version = ?", state.CandidateVersion).First(&old).Error; err == nil {
++				if old.Phase != ImageIntegrationCandidateDraft {
++					return ErrImageIntegrationPairingCandidateFrozen
++				}
++				supersededKeyVersion = old.KeyVersion
++				if err := tx.Model(&old).Updates(map[string]interface{}{"phase": ImageIntegrationCandidateSuperseded, "updated_at": now}).Error; err != nil {
++					return err
++				}
++			}
++		}
++		if err := tx.Create(&candidate).Error; err != nil {
++			return err
++		}
++		if err := tx.Create(&offer).Error; err != nil {
++			return err
++		}
++		sidebar, err := imageIntegrationSidebarJSON(tx, input.ModuleEnabled)
++		if err != nil {
++			return err
++		}
++		state.CandidateVersion = newVersion
++		state.CandidateHighWater = newVersion
++		state.CandidatePhase = ImageIntegrationCandidateDraft
++		state.UpdatedAt = now
++		if err := tx.Save(state).Error; err != nil {
++			return err
++		}
++		result = ImageIntegrationCandidateResult{State: *state, Candidate: candidate, Offer: offer, Sidebar: sidebar}
++		return nil
++	})
++	clear(input.WebServiceKey)
++	clear(input.WorkerServiceKey)
++	if err != nil {
++		if createdSecretVersion > 0 {
++			removeImageIntegrationCandidateSecrets(createdSecretVersion)
++		}
++		return nil, err
++	}
++	if supersededKeyVersion > 0 && supersededKeyVersion != result.State.CurrentKeyVersion && supersededKeyVersion != result.Candidate.KeyVersion {
++		removeImageIntegrationCandidateSecrets(supersededKeyVersion)
++	}
++	common.OptionMapRWMutex.Lock()
++	common.OptionMap["SidebarModulesAdmin"] = result.Sidebar
++	common.OptionMapRWMutex.Unlock()
++	return &result, nil
++}
++
++func GetImageIntegrationSnapshot() (*ImageIntegrationState, *ImageIntegrationCandidate, *ImageIntegrationOfferOutbox, *ImageIntegrationPromotion, error) {
++	state, err := EnsureImageIntegrationState()
++	if err != nil {
++		return nil, nil, nil, nil, err
++	}
++	var candidate *ImageIntegrationCandidate
++	var offer *ImageIntegrationOfferOutbox
++	var promotion *ImageIntegrationPromotion
++	if state.CandidateVersion > 0 {
++		var loaded ImageIntegrationCandidate
++		if err := DB.Where("version = ?", state.CandidateVersion).First(&loaded).Error; err == nil {
++			candidate = &loaded
++			var loadedOffer ImageIntegrationOfferOutbox
++			if err := DB.Where("offer_id = ?", loaded.OfferID).First(&loadedOffer).Error; err == nil {
++				offer = &loadedOffer
++			}
++		}
++	}
++	var loadedPromotion ImageIntegrationPromotion
++	if err := DB.Where("phase IN ?", []string{ImageIntegrationPromotionPrepared, ImageIntegrationPromotionCommitted}).Order("revision desc").First(&loadedPromotion).Error; err == nil {
++		promotion = &loadedPromotion
++	}
++	return state, candidate, offer, promotion, nil
++}
++
++func ImageIntegrationAuthentication(serviceName string, path string, revision int64) (string, error) {
++	state, err := EnsureImageIntegrationState()
++	if err != nil {
++		return "", err
++	}
++	isPromotionPath := path == "/api/image-internal/v1/integration/probe/web" ||
++		path == "/api/image-internal/v1/integration/probe/worker" ||
++		path == "/api/image-internal/v1/integration/prepare" ||
++		path == "/api/image-internal/v1/integration/commit" ||
++		path == "/api/image-internal/v1/integration/status" ||
++		path == "/api/image-internal/v1/integration/ack"
++	keyVersion := state.CurrentKeyVersion
++	if state.CurrentRevision > 0 {
++		if !isPromotionPath && revision != state.CurrentRevision {
++			return "", ErrImageIntegrationConflict
++		}
++		if isPromotionPath && revision <= 0 {
++			return "", ErrImageIntegrationConflict
++		}
++	} else {
++		if !isPromotionPath || revision <= 0 {
++			return "", ErrImageIntegrationConflict
++		}
++		var candidate ImageIntegrationCandidate
++		if state.CandidateVersion > 0 {
++			if err := DB.Where("version = ?", state.CandidateVersion).First(&candidate).Error; err == nil {
++				keyVersion = candidate.KeyVersion
++			} else {
++				return "", ErrImageIntegrationUnavailable
++			}
++		} else if state.KeyHighWater > 0 {
++			keyVersion = state.KeyHighWater
++		} else {
++			return "", ErrImageIntegrationUnavailable
++		}
++	}
++	return ImageIntegrationSecretPath(keyVersion, serviceName)
++}
++
++func ImageIntegrationCurrentKeyPath(serviceName string) (string, error) {
++	state, err := EnsureImageIntegrationState()
++	if err != nil || state.CurrentKeyVersion <= 0 || state.CurrentRevision <= 0 {
++		return "", ErrImageIntegrationUnavailable
++	}
++	return ImageIntegrationSecretPath(state.CurrentKeyVersion, serviceName)
++}
++
++func ImageIntegrationSidebarReadiness(now int64) (bool, bool) {
++	state, err := EnsureImageIntegrationState()
++	if err != nil {
++		return false, false
++	}
++	integrationReady := state.CurrentRevision > 0 && state.CurrentKeyVersion > 0 && state.CurrentSvelteURL != "" &&
++		imageIntegrationDigestPattern.MatchString(state.CurrentWebFingerprint) && imageIntegrationDigestPattern.MatchString(state.CurrentWorkerFingerprint)
++	modelReady := integrationReady && state.ModelIntegrationRevision == state.CurrentRevision && state.ModelReady &&
++		state.ModelEnabledCount > 0 && state.ModelValidUntil > now
++	return integrationReady, modelReady
++}
++
++// BootstrapImageIntegrationState is a migration-safe compatibility helper for
++// tests and existing rc.20 installs. It backfills the singleton row without
++// changing an acknowledged pointer or any user-facing option.
++func BootstrapImageIntegrationState() error {
++	_, err := EnsureImageIntegrationState()
++	return err
++}
++
++func ClaimImageIntegrationOffer(owner string, now int64, leaseSeconds int64) (*ImageIntegrationOfferOutbox, error) {
++	if owner == "" || leaseSeconds <= 0 {
++		return nil, ErrImageIntegrationConflict
++	}
++	var claimed *ImageIntegrationOfferOutbox
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		var offer ImageIntegrationOfferOutbox
++		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
++			Where("(state = ? AND next_attempt_at <= ?) OR (state = ? AND lease_expires_at <= ?)",
++				ImageIntegrationOfferPending, now, ImageIntegrationOfferDelivering, now).
++			Order("created_at asc").First(&offer).Error
++		if errors.Is(err, gorm.ErrRecordNotFound) {
++			return nil
++		}
++		if err != nil {
++			return err
++		}
++		offer.State = ImageIntegrationOfferDelivering
++		offer.LeaseOwner = owner
++		offer.LeaseExpiresAt = now + leaseSeconds
++		offer.UpdatedAt = now
++		if err := tx.Save(&offer).Error; err != nil {
++			return err
++		}
++		claimed = &offer
++		return nil
++	})
++	return claimed, err
++}
++
++func HasPendingImageIntegrationOffers() bool {
++	if DB == nil {
++		return false
++	}
++	var count int64
++	now := common.GetTimestamp()
++	err := DB.Model(&ImageIntegrationOfferOutbox{}).
++		Where("(state = ? AND next_attempt_at <= ?) OR (state = ? AND lease_expires_at <= ?)",
++			ImageIntegrationOfferPending, now, ImageIntegrationOfferDelivering, now).
++		Limit(1).Count(&count).Error
++	return err == nil && count > 0
++}
++
++func FinishImageIntegrationOffer(offerID string, owner string, delivered bool, permanent bool, receiptID string, resultCode string, now int64) error {
++	updates := map[string]interface{}{
++		"attempt_count": gorm.Expr("attempt_count + 1"), "lease_owner": "", "lease_expires_at": 0,
++		"last_result_code": resultCode, "updated_at": now,
++	}
++	if delivered {
++		updates["state"] = ImageIntegrationOfferDelivered
++		updates["receipt_id"] = receiptID
++		updates["delivered_at"] = now
++	} else if permanent {
++		updates["state"] = ImageIntegrationOfferFailed
++	} else {
++		updates["state"] = ImageIntegrationOfferPending
++		updates["next_attempt_at"] = now + 30
++	}
++	result := DB.Model(&ImageIntegrationOfferOutbox{}).
++		Where("offer_id = ? AND state = ? AND lease_owner = ?", offerID, ImageIntegrationOfferDelivering, owner).
++		Updates(updates)
++	if result.Error != nil {
++		return result.Error
++	}
++	if result.RowsAffected != 1 {
++		return ErrImageIntegrationConflict
++	}
++	return nil
++}
++
++func promotionIdentityDigest(input ImageIntegrationPromotionInput) (string, error) {
++	encoded, err := json.Marshal(input)
++	if err != nil {
++		return "", err
++	}
++	digest := sha256.Sum256(encoded)
++	return "sha256:" + hex.EncodeToString(digest[:]), nil
++}
++
++func PrepareImageIntegrationPromotion(input ImageIntegrationPromotionInput) (*ImageIntegrationPromotion, error) {
++	if !validImageIntegrationUUID(input.PromotionID) || input.IntegrationRevision <= 0 || input.NewAPICandidateVersion <= 0 ||
++		input.PlatformCandidateVersion <= 0 || input.ProtocolVersion != 1 ||
++		!validImageIntegrationUUID(input.ImageInstallationID) || !validImageIntegrationUUID(input.NewAPIInstallationID) ||
++		strings.TrimSpace(input.NewAPIPublicURL) == "" || strings.TrimSpace(input.NewAPIWebURL) == "" ||
++		strings.TrimSpace(input.NewAPIWorkerURL) == "" || strings.TrimSpace(input.SveltePublicURL) == "" ||
++		!imageIntegrationDigestPattern.MatchString(input.CandidateDigest) ||
++		!imageIntegrationDigestPattern.MatchString(input.WebKeyFingerprint) || !imageIntegrationDigestPattern.MatchString(input.WorkerKeyFingerprint) ||
++		len(input.PromotionNonce) < 43 || input.ExpiresAt <= common.GetTimestamp() {
++		return nil, ErrImageIntegrationConflict
++	}
++	identityDigest, err := promotionIdentityDigest(input)
++	if err != nil {
++		return nil, err
++	}
++	var result ImageIntegrationPromotion
++	err = DB.Transaction(func(tx *gorm.DB) error {
++		var existing ImageIntegrationPromotion
++		if err := tx.Where("promotion_id = ?", input.PromotionID).First(&existing).Error; err == nil {
++			if existing.IdentityDigest != identityDigest {
++				return ErrImageIntegrationConflict
++			}
++			result = existing
++			return nil
++		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
++			return err
++		}
++		state, err := lockImageIntegrationState(tx)
++		if err != nil {
++			return err
++		}
++		if state.CurrentRevision != input.ExpectedCurrentRevision || state.CandidateVersion != input.NewAPICandidateVersion ||
++			state.InstallationID != input.NewAPIInstallationID || input.IntegrationRevision <= state.RevisionHighWater {
++			return ErrImageIntegrationConflict
++		}
++		now := common.GetTimestamp()
++		var expiredPromotions []ImageIntegrationPromotion
++		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
++			Where("phase = ? AND expires_at <= ?", ImageIntegrationPromotionPrepared, now).
++			Find(&expiredPromotions).Error; err != nil {
++			return err
++		}
++		for index := range expiredPromotions {
++			if err := tx.Model(&expiredPromotions[index]).Updates(map[string]interface{}{
++				"phase": ImageIntegrationPromotionExpired, "updated_at": now,
++			}).Error; err != nil {
++				return err
++			}
++		}
++		var unresolved int64
++		if err := tx.Model(&ImageIntegrationPromotion{}).Where("phase IN ?", []string{ImageIntegrationPromotionPrepared, ImageIntegrationPromotionCommitted}).Count(&unresolved).Error; err != nil || unresolved != 0 {
++			return ErrImageIntegrationConflict
++		}
++		var candidate ImageIntegrationCandidate
++		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("version = ?", input.NewAPICandidateVersion).First(&candidate).Error; err != nil {
++			return err
++		}
++		var offer ImageIntegrationOfferOutbox
++		if err := tx.Where("offer_id = ?", candidate.OfferID).First(&offer).Error; err != nil || offer.State != ImageIntegrationOfferDelivered {
++			return ErrImageIntegrationConflict
++		}
++		if candidate.ExpectedCurrentRevision != input.ExpectedCurrentRevision || candidate.SveltePublicURL != input.SveltePublicURL ||
++			candidate.WebFingerprint != input.WebKeyFingerprint ||
++			candidate.WorkerFingerprint != input.WorkerKeyFingerprint {
++			return ErrImageIntegrationConflict
++		}
++		result = ImageIntegrationPromotion{
++			PromotionID: input.PromotionID, Revision: input.IntegrationRevision,
++			ExpectedCurrentRevision: input.ExpectedCurrentRevision, CandidateVersion: input.NewAPICandidateVersion,
++			PlatformCandidateVersion: input.PlatformCandidateVersion, CandidateDigest: input.CandidateDigest,
++			PromotionNonce: input.PromotionNonce, IdentityDigest: identityDigest,
++			Phase: ImageIntegrationPromotionPrepared, PrepareReceipt: uuid.NewString(),
++			ExpiresAt: input.ExpiresAt, CreatedAt: now, UpdatedAt: now,
++		}
++		if err := tx.Create(&result).Error; err != nil {
++			return err
++		}
++		candidate.Phase = ImageIntegrationCandidatePrepared
++		candidate.UpdatedAt = now
++		if err := tx.Save(&candidate).Error; err != nil {
++			return err
++		}
++		state.RevisionHighWater = input.IntegrationRevision
++		state.CandidatePhase = ImageIntegrationCandidatePrepared
++		if state.CurrentRevision == 0 {
++			state.KeyHighWater = candidate.KeyVersion
++		}
++		state.UpdatedAt = now
++		return tx.Save(state).Error
++	})
++	return &result, err
++}
++
++func loadPromotionForTransition(tx *gorm.DB, promotionID string, revision int64) (*ImageIntegrationPromotion, error) {
++	var promotion ImageIntegrationPromotion
++	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("promotion_id = ? AND revision = ?", promotionID, revision).First(&promotion).Error; err != nil {
++		return nil, err
++	}
++	return &promotion, nil
++}
++
++func CommitImageIntegrationPromotion(promotionID string, revision int64, prepareReceipt string) (*ImageIntegrationPromotion, error) {
++	var result ImageIntegrationPromotion
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		promotion, err := loadPromotionForTransition(tx, promotionID, revision)
++		if err != nil {
++			return err
++		}
++		if promotion.PrepareReceipt != prepareReceipt {
++			return ErrImageIntegrationConflict
++		}
++		if promotion.Phase == ImageIntegrationPromotionCommitted || promotion.Phase == ImageIntegrationPromotionAcked {
++			result = *promotion
++			return nil
++		}
++		if promotion.Phase != ImageIntegrationPromotionPrepared {
++			return ErrImageIntegrationConflict
++		}
++		if promotion.ExpiresAt <= common.GetTimestamp() {
++			return ErrImageIntegrationExpired
++		}
++		now := common.GetTimestamp()
++		promotion.Phase = ImageIntegrationPromotionCommitted
++		promotion.CommitReceipt = uuid.NewString()
++		promotion.CommittedAt = now
++		promotion.UpdatedAt = now
++		if err := tx.Save(promotion).Error; err != nil {
++			return err
++		}
++		if err := tx.Model(&ImageIntegrationCandidate{}).Where("version = ?", promotion.CandidateVersion).
++			Updates(map[string]interface{}{"phase": ImageIntegrationCandidateCommitted, "updated_at": now}).Error; err != nil {
++			return err
++		}
++		if err := tx.Model(&ImageIntegrationState{}).Where("id = ?", imageIntegrationSingletonID).
++			Updates(map[string]interface{}{"candidate_phase": ImageIntegrationCandidateCommitted, "updated_at": now}).Error; err != nil {
++			return err
++		}
++		result = *promotion
++		return nil
++	})
++	return &result, err
++}
++
++func GetImageIntegrationPromotion(promotionID string, revision int64) (*ImageIntegrationPromotion, error) {
++	var promotion ImageIntegrationPromotion
++	err := DB.Where("promotion_id = ? AND revision = ?", promotionID, revision).First(&promotion).Error
++	return &promotion, err
++}
++
++func AckImageIntegrationPromotion(promotionID string, revision int64, commitReceipt string, platformCommitReceipt string) (*ImageIntegrationPromotion, string, error) {
++	var result ImageIntegrationPromotion
++	var publicURL string
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		promotion, err := loadPromotionForTransition(tx, promotionID, revision)
++		if err != nil {
++			return err
++		}
++		if promotion.CommitReceipt != commitReceipt || strings.TrimSpace(platformCommitReceipt) == "" {
++			return ErrImageIntegrationConflict
++		}
++		if promotion.Phase == ImageIntegrationPromotionAcked {
++			if promotion.PlatformCommitReceipt != platformCommitReceipt {
++				return ErrImageIntegrationConflict
++			}
++			result = *promotion
++			var state ImageIntegrationState
++			if err := tx.Where("id = ?", imageIntegrationSingletonID).First(&state).Error; err != nil {
++				return err
++			}
++			publicURL = state.CurrentSvelteURL
++			return nil
++		}
++		if promotion.Phase != ImageIntegrationPromotionCommitted {
++			return ErrImageIntegrationConflict
++		}
++		state, err := lockImageIntegrationState(tx)
++		if err != nil {
++			return err
++		}
++		if state.CurrentRevision != promotion.ExpectedCurrentRevision || state.CandidateVersion != promotion.CandidateVersion {
++			return ErrImageIntegrationConflict
++		}
++		var candidate ImageIntegrationCandidate
++		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("version = ?", promotion.CandidateVersion).First(&candidate).Error; err != nil {
++			return err
++		}
++		now := common.GetTimestamp()
++		promotion.Phase = ImageIntegrationPromotionAcked
++		promotion.Acknowledgement = uuid.NewString()
++		promotion.PlatformCommitReceipt = platformCommitReceipt
++		promotion.AcknowledgedAt = now
++		promotion.UpdatedAt = now
++		if err := tx.Save(promotion).Error; err != nil {
++			return err
++		}
++		candidate.Phase = ImageIntegrationCandidateAcked
++		candidate.UpdatedAt = now
++		if err := tx.Save(&candidate).Error; err != nil {
++			return err
++		}
++		state.CurrentRevision = promotion.Revision
++		state.CurrentCandidateVersion = promotion.CandidateVersion
++		state.CurrentKeyVersion = candidate.KeyVersion
++		state.CurrentSvelteURL = candidate.SveltePublicURL
++		state.CurrentWebFingerprint = candidate.WebFingerprint
++		state.CurrentWorkerFingerprint = candidate.WorkerFingerprint
++		state.CandidateVersion = 0
++		state.CandidatePhase = ImageIntegrationCandidateNone
++		state.ModelIntegrationRevision = promotion.Revision
++		state.ModelCatalogVersion = 0
++		state.ModelEnabledCount = 0
++		state.ModelReady = false
++		state.ModelGeneratedAt = 0
++		state.ModelValidUntil = 0
++		state.ModelEventID = ""
++		state.ModelEventDigest = ""
++		state.UpdatedAt = now
++		if err := tx.Save(state).Error; err != nil {
++			return err
++		}
++		option := Option{Key: "ImageGenerationPublicUrl", Value: candidate.SveltePublicURL}
++		if err := tx.Where(commonKeyCol+" = ?", option.Key).Assign(Option{Value: option.Value}).FirstOrCreate(&option).Error; err != nil {
++			return err
++		}
++		publicURL = candidate.SveltePublicURL
++		result = *promotion
++		return nil
++	})
++	if err == nil {
++		common.OptionMapRWMutex.Lock()
++		common.OptionMap["ImageGenerationPublicUrl"] = publicURL
++		common.OptionMapRWMutex.Unlock()
++	}
++	return &result, publicURL, err
++}
++
++func SaveImageModelReadiness(input ImageModelReadinessInput) (*ImageIntegrationState, error) {
++	if !validImageIntegrationUUID(input.EventID) || !imageIntegrationDigestPattern.MatchString(input.BodyDigest) ||
++		input.IntegrationRevision <= 0 || input.CatalogVersion < 0 || input.EnabledModelCount < 0 ||
++		input.Ready != (input.EnabledModelCount > 0) || input.ValidUntil <= input.GeneratedAt {
++		return nil, ErrImageIntegrationConflict
++	}
++	var result ImageIntegrationState
++	err := DB.Transaction(func(tx *gorm.DB) error {
++		state, err := lockImageIntegrationState(tx)
++		if err != nil {
++			return err
++		}
++		if state.CurrentRevision != input.IntegrationRevision {
++			return ErrImageIntegrationConflict
++		}
++		var existing ImageModelReadinessEvent
++		if err := tx.Where("event_id = ?", input.EventID).First(&existing).Error; err == nil {
++			if existing.BodyDigest != input.BodyDigest {
++				return ErrImageIntegrationConflict
++			}
++			result = *state
++			return nil
++		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
++			return err
++		}
++		if input.CatalogVersion == state.ModelCatalogVersion && state.ModelIntegrationRevision == input.IntegrationRevision &&
++			(state.ModelReady != input.Ready || state.ModelEnabledCount != input.EnabledModelCount) {
++			return ErrImageIntegrationConflict
++		}
++		applied := input.CatalogVersion >= state.ModelCatalogVersion
++		event := ImageModelReadinessEvent{
++			EventID: input.EventID, BodyDigest: input.BodyDigest, IntegrationRevision: input.IntegrationRevision,
++			CatalogVersion: input.CatalogVersion, EnabledModelCount: input.EnabledModelCount, Ready: input.Ready,
++			GeneratedAt: input.GeneratedAt, ValidUntil: input.ValidUntil, Applied: applied, CreatedAt: common.GetTimestamp(),
++		}
++		if err := tx.Create(&event).Error; err != nil {
++			return err
++		}
++		if applied {
++			state.ModelIntegrationRevision = input.IntegrationRevision
++			state.ModelCatalogVersion = input.CatalogVersion
++			state.ModelEnabledCount = input.EnabledModelCount
++			state.ModelReady = input.Ready
++			state.ModelGeneratedAt = input.GeneratedAt
++			state.ModelValidUntil = input.ValidUntil
++			state.ModelEventID = input.EventID
++			state.ModelEventDigest = input.BodyDigest
++			state.UpdatedAt = common.GetTimestamp()
++			if err := tx.Save(state).Error; err != nil {
++				return err
++			}
++		}
++		result = *state
++		return nil
++	})
++	return &result, err
++}
++
++func ReadImageIntegrationSecret(path string) ([]byte, error) {
++	file, err := os.Open(path)
++	if err != nil {
++		return nil, ErrImageIntegrationUnavailable
++	}
++	defer file.Close()
++	info, err := file.Stat()
++	if err != nil || !info.Mode().IsRegular() || info.Size() < imageIntegrationSecretMinSize || info.Size() > imageIntegrationSecretMaxSize || info.Mode().Perm()&0o022 != 0 {
++		return nil, ErrImageIntegrationUnavailable
++	}
++	secret, err := io.ReadAll(io.LimitReader(file, imageIntegrationSecretMaxSize+1))
++	if err != nil || len(secret) < imageIntegrationSecretMinSize || len(secret) > imageIntegrationSecretMaxSize {
++		clear(secret)
++		return nil, ErrImageIntegrationUnavailable
++	}
++	return secret, nil
++}
+diff --git a/model/image_integration_protocol_test.go b/model/image_integration_protocol_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4af9c0c8bfaf15339e58321cc1853f9d3dc0d65
+--- /dev/null
++++ b/model/image_integration_protocol_test.go
+@@ -0,0 +1,228 @@
++package model
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++
++	"github.com/glebarez/sqlite"
++	"github.com/google/uuid"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gorm.io/gorm"
++)
++
++func setupImageIntegrationProtocolTest(t *testing.T) {
++	t.Helper()
++	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))), &gorm.Config{})
++	require.NoError(t, err)
++	previousDB := DB
++	DB = db
++	require.NoError(t, db.AutoMigrate(
++		&Option{},
++		&ImageIntegrationState{},
++		&ImageIntegrationCandidate{},
++		&ImageIntegrationOfferOutbox{},
++		&ImageIntegrationPromotion{},
++		&ImageModelReadinessEvent{},
++	))
++	root := t.TempDir()
++	require.NoError(t, os.Chmod(root, 0o700))
++	previousRoot, hadRoot := os.LookupEnv("IMAGE_INTEGRATION_SECRET_DIR")
++	require.NoError(t, os.Setenv("IMAGE_INTEGRATION_SECRET_DIR", root))
++	common.OptionMapRWMutex.Lock()
++	previousOptions := common.OptionMap
++	common.OptionMap = map[string]string{
++		"ImageGenerationPublicUrl": "",
++		"SidebarModulesAdmin":      `{"chat":{"enabled":true,"image_generation":false},"console":{"enabled":true}}`,
++	}
++	common.OptionMapRWMutex.Unlock()
++	t.Cleanup(func() {
++		DB = previousDB
++		common.OptionMapRWMutex.Lock()
++		common.OptionMap = previousOptions
++		common.OptionMapRWMutex.Unlock()
++		if hadRoot {
++			require.NoError(t, os.Setenv("IMAGE_INTEGRATION_SECRET_DIR", previousRoot))
++		} else {
++			require.NoError(t, os.Unsetenv("IMAGE_INTEGRATION_SECRET_DIR"))
++		}
++		sqlDB, sqlErr := db.DB()
++		if sqlErr == nil {
++			_ = sqlDB.Close()
++		}
++	})
++}
++
++func imageProtocolKey(seed byte) []byte {
++	return []byte(base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{seed}, 32)))
++}
++
++func imageProtocolDigest(value string) string {
++	digest := sha256.Sum256([]byte(value))
++	return "sha256:" + hex.EncodeToString(digest[:])
++}
++
++func TestImageIntegrationCandidatePromotionAndReadinessAreDurable(t *testing.T) {
++	setupImageIntegrationProtocolTest(t)
++	webKey := imageProtocolKey('w')
++	workerKey := imageProtocolKey('k')
++	webCanary := string(webKey)
++	workerCanary := string(workerKey)
++
++	candidateResult, err := SaveImageIntegrationCandidate(ImageIntegrationCandidateInput{
++		ModuleEnabled: true, ExpectedCurrentRevision: 0, ExpectedCandidateVersion: 0,
++		SveltePublicURL: "https://images.example.test", HasServiceKeys: true,
++		WebServiceKey: webKey, WorkerServiceKey: workerKey,
++	})
++	require.NoError(t, err)
++	assert.Equal(t, int64(1), candidateResult.Candidate.Version)
++	assert.Equal(t, ImageIntegrationOfferPending, candidateResult.Offer.State)
++	assert.NotEqual(t, candidateResult.Candidate.WebFingerprint, candidateResult.Candidate.WorkerFingerprint)
++	assert.NotContains(t, candidateResult.Offer.Manifest, webCanary)
++	assert.NotContains(t, candidateResult.Offer.Manifest, workerCanary)
++	var manifest map[string]interface{}
++	require.NoError(t, json.Unmarshal([]byte(candidateResult.Offer.Manifest), &manifest))
++	assert.Len(t, manifest, 10)
++	assert.Nil(t, manifest["expected_current_revision"])
++	assert.Equal(t, float64(1), manifest["protocol_version"])
++	assert.Regexp(t, `^[a-f0-9]{64}$`, manifest["web_key_fingerprint"])
++	assert.Regexp(t, `^[a-f0-9]{64}$`, manifest["worker_key_fingerprint"])
++	assert.NotEqual(t, manifest["web_key_fingerprint"], manifest["worker_key_fingerprint"])
++	assert.NotContains(t, manifest, "manifest_digest")
++
++	var persisted []map[string]interface{}
++	require.NoError(t, DB.Model(&ImageIntegrationCandidate{}).Find(&persisted).Error)
++	encoded, err := json.Marshal(persisted)
++	require.NoError(t, err)
++	assert.NotContains(t, string(encoded), webCanary)
++	assert.NotContains(t, string(encoded), workerCanary)
++
++	claimed, err := ClaimImageIntegrationOffer("test-owner", common.GetTimestamp(), 60)
++	require.NoError(t, err)
++	require.NotNil(t, claimed)
++	require.NoError(t, FinishImageIntegrationOffer(claimed.OfferID, "test-owner", true, false, uuid.NewString(), "accepted", common.GetTimestamp()))
++
++	promotionInput := ImageIntegrationPromotionInput{
++		PromotionID: uuid.NewString(), IntegrationRevision: 3, ExpectedCurrentRevision: 0,
++		NewAPICandidateVersion: candidateResult.Candidate.Version, PlatformCandidateVersion: 7,
++		ImageInstallationID: uuid.NewString(), NewAPIInstallationID: candidateResult.State.InstallationID,
++		NewAPIPublicURL: "https://new-api.example.test", NewAPIWebURL: "http://10.20.30.40:3000",
++		NewAPIWorkerURL: "http://10.20.30.41:3000", ProtocolVersion: 1,
++		SveltePublicURL:      "https://images.example.test",
++		CandidateDigest:      imageProtocolDigest("candidate"),
++		WebKeyFingerprint:    candidateResult.Candidate.WebFingerprint,
++		WorkerKeyFingerprint: candidateResult.Candidate.WorkerFingerprint,
++		PromotionNonce:       base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{'n'}, 32)),
++		ExpiresAt:            common.GetTimestamp() + 600,
++	}
++	prepared, err := PrepareImageIntegrationPromotion(promotionInput)
++	require.NoError(t, err)
++	assert.Equal(t, ImageIntegrationPromotionPrepared, prepared.Phase)
++	replayed, err := PrepareImageIntegrationPromotion(promotionInput)
++	require.NoError(t, err)
++	assert.Equal(t, prepared.PrepareReceipt, replayed.PrepareReceipt)
++
++	committed, err := CommitImageIntegrationPromotion(prepared.PromotionID, prepared.Revision, prepared.PrepareReceipt)
++	require.NoError(t, err)
++	assert.Equal(t, ImageIntegrationPromotionCommitted, committed.Phase)
++	committedReplay, err := CommitImageIntegrationPromotion(prepared.PromotionID, prepared.Revision, prepared.PrepareReceipt)
++	require.NoError(t, err)
++	assert.Equal(t, committed.CommitReceipt, committedReplay.CommitReceipt)
++
++	acked, publicURL, err := AckImageIntegrationPromotion(committed.PromotionID, committed.Revision, committed.CommitReceipt, "platform_"+uuid.NewString())
++	require.NoError(t, err)
++	assert.Equal(t, ImageIntegrationPromotionAcked, acked.Phase)
++	assert.Equal(t, "https://images.example.test", publicURL)
++	state, _, _, _, err := GetImageIntegrationSnapshot()
++	require.NoError(t, err)
++	assert.Equal(t, candidateResult.Candidate.Version, state.CurrentCandidateVersion)
++	integrationReady, modelReady := ImageIntegrationSidebarReadiness(common.GetTimestamp())
++	assert.True(t, integrationReady)
++	assert.False(t, modelReady)
++
++	now := common.GetTimestamp()
++	readiness := ImageModelReadinessInput{
++		EventID: uuid.NewString(), BodyDigest: imageProtocolDigest("readiness-1"),
++		IntegrationRevision: 3, CatalogVersion: 8, EnabledModelCount: 1, Ready: true,
++		GeneratedAt: now, ValidUntil: now + 600,
++	}
++	state, err = SaveImageModelReadiness(readiness)
++	require.NoError(t, err)
++	assert.Equal(t, int64(8), state.ModelCatalogVersion)
++	integrationReady, modelReady = ImageIntegrationSidebarReadiness(now)
++	assert.True(t, integrationReady)
++	assert.True(t, modelReady)
++
++	state, err = SaveImageModelReadiness(readiness)
++	require.NoError(t, err)
++	assert.Equal(t, readiness.EventID, state.ModelEventID)
++	readiness.BodyDigest = imageProtocolDigest("changed")
++	_, err = SaveImageModelReadiness(readiness)
++	assert.ErrorIs(t, err, ErrImageIntegrationConflict)
++
++	_, err = SaveImageIntegrationCandidate(ImageIntegrationCandidateInput{
++		ModuleEnabled: true, ExpectedCurrentRevision: 3, ExpectedCandidateVersion: 0,
++		SveltePublicURL: "https://images-next.example.test", HasServiceKeys: true,
++		WebServiceKey: imageProtocolKey('a'), WorkerServiceKey: imageProtocolKey('b'),
++	})
++	assert.ErrorIs(t, err, ErrImageIntegrationServiceKeyRotationDeferred)
++}
++
++func TestImageModelReadinessHeartbeatAndRevisionFences(t *testing.T) {
++	setupImageIntegrationProtocolTest(t)
++	state, err := EnsureImageIntegrationState()
++	require.NoError(t, err)
++	state.CurrentRevision = 9
++	state.RevisionHighWater = 9
++	state.CurrentKeyVersion = 1
++	state.CurrentSvelteURL = "https://images.example.test"
++	state.CurrentWebFingerprint = imageProtocolDigest("web")
++	state.CurrentWorkerFingerprint = imageProtocolDigest("worker")
++	require.NoError(t, DB.Save(state).Error)
++	now := common.GetTimestamp()
++	first := ImageModelReadinessInput{
++		EventID: uuid.NewString(), BodyDigest: imageProtocolDigest("first"), IntegrationRevision: 9,
++		CatalogVersion: 4, EnabledModelCount: 2, Ready: true, GeneratedAt: now, ValidUntil: now + 300,
++	}
++	_, err = SaveImageModelReadiness(first)
++	require.NoError(t, err)
++	heartbeat := first
++	heartbeat.EventID = uuid.NewString()
++	heartbeat.BodyDigest = imageProtocolDigest("heartbeat")
++	heartbeat.GeneratedAt = now + 60
++	heartbeat.ValidUntil = now + 600
++	updated, err := SaveImageModelReadiness(heartbeat)
++	require.NoError(t, err)
++	assert.Equal(t, heartbeat.EventID, updated.ModelEventID)
++	assert.Equal(t, heartbeat.ValidUntil, updated.ModelValidUntil)
++
++	wrongRevision := heartbeat
++	wrongRevision.EventID = uuid.NewString()
++	wrongRevision.BodyDigest = imageProtocolDigest("wrong-revision")
++	wrongRevision.IntegrationRevision = 8
++	_, err = SaveImageModelReadiness(wrongRevision)
++	assert.ErrorIs(t, err, ErrImageIntegrationConflict)
++
++	conflicting := heartbeat
++	conflicting.EventID = uuid.NewString()
++	conflicting.BodyDigest = imageProtocolDigest("conflicting")
++	conflicting.EnabledModelCount = 0
++	conflicting.Ready = false
++	_, err = SaveImageModelReadiness(conflicting)
++	assert.ErrorIs(t, err, ErrImageIntegrationConflict)
++
++	assert.True(t, errors.Is(ErrImageIntegrationServiceKeyRotationDeferred, ErrImageIntegrationServiceKeyRotationDeferred))
++	assert.Equal(t, "https://images.example.test", state.CurrentSvelteURL)
++	assert.True(t, time.Unix(updated.ModelValidUntil, 0).After(time.Unix(now, 0)))
++}
+diff --git a/model/main.go b/model/main.go
+index 2a67a73ff16ff4cc87342a463fbbbdca34712316..70bb022139164400b86539307eed823cbcd487b3 100644
+--- a/model/main.go
++++ b/model/main.go
+@@ -299,12 +299,20 @@ func migrateDB() error {
+ 		&SystemTaskLock{},
+ 		&ImageBillingCompletion{},
+ 		&ImageBillingOperation{},
++		&ImageIntegrationState{},
++		&ImageIntegrationCandidate{},
++		&ImageIntegrationOfferOutbox{},
++		&ImageIntegrationPromotion{},
++		&ImageModelReadinessEvent{},
+ 		&CasbinRule{},
+ 		&AuthzRole{},
+ 	)
+ 	if err != nil {
+ 		return err
+ 	}
++	if _, err := EnsureImageIntegrationState(); err != nil {
++		return err
++	}
+ 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+ 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
+ 			return err
+@@ -355,6 +363,11 @@ func migrateDBFast() error {
+ 		{&SystemTaskLock{}, "SystemTaskLock"},
+ 		{&ImageBillingCompletion{}, "ImageBillingCompletion"},
+ 		{&ImageBillingOperation{}, "ImageBillingOperation"},
++		{&ImageIntegrationState{}, "ImageIntegrationState"},
++		{&ImageIntegrationCandidate{}, "ImageIntegrationCandidate"},
++		{&ImageIntegrationOfferOutbox{}, "ImageIntegrationOfferOutbox"},
++		{&ImageIntegrationPromotion{}, "ImageIntegrationPromotion"},
++		{&ImageModelReadinessEvent{}, "ImageModelReadinessEvent"},
+ 	}
+ 	// 动态计算migration数量，确保errChan缓冲区足够大
+ 	errChan := make(chan error, len(migrations))
+@@ -379,6 +392,9 @@ func migrateDBFast() error {
+ 			return err
+ 		}
+ 	}
++	if _, err := EnsureImageIntegrationState(); err != nil {
++		return err
++	}
+ 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+ 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
+ 			return err
+diff --git a/model/system_task.go b/model/system_task.go
+index c811409b487df7d67c1ad46be7aeee4a38527fbd..195444fe202c1494fe73e12922fc1755689777ce 100644
+--- a/model/system_task.go
++++ b/model/system_task.go
+@@ -16,11 +16,12 @@ const (
+ 	SystemTaskStatusSucceeded SystemTaskStatus = "succeeded"
+ 	SystemTaskStatusFailed    SystemTaskStatus = "failed"
+ 
+-	SystemTaskTypeLogCleanup     = "log_cleanup"
+-	SystemTaskTypeChannelTest    = "channel_test"
+-	SystemTaskTypeModelUpdate    = "model_update"
+-	SystemTaskTypeMidjourneyPoll = "midjourney_poll"
+-	SystemTaskTypeAsyncTaskPoll  = "async_task_poll"
++	SystemTaskTypeLogCleanup         = "log_cleanup"
++	SystemTaskTypeChannelTest        = "channel_test"
++	SystemTaskTypeModelUpdate        = "model_update"
++	SystemTaskTypeMidjourneyPoll     = "midjourney_poll"
++	SystemTaskTypeAsyncTaskPoll      = "async_task_poll"
++	SystemTaskTypeImageOfferDelivery = "image_offer_delivery"
+ )
+ 
+ var ErrSystemTaskLockLost = errors.New("system task lock lost")
+diff --git a/router/api-router.go b/router/api-router.go
+index 03d86bcbbec91c66d9f03bc3ec525bdcd76f06bb..2e0306ae0593cfda668b05f4fd46c5823d3944c2 100644
+--- a/router/api-router.go
++++ b/router/api-router.go
+@@ -25,6 +25,14 @@ func SetApiRouter(router *gin.Engine) {
+ 		imageInternalRoute.POST("/tokens/models", middleware.RequireImageService("web"), controller.ImageListTokenModels)
+ 		imageInternalRoute.POST("/tokens/key", middleware.RequireImageService("worker"), controller.ImageGetTokenKey)
+ 		imageInternalRoute.POST("/logs/lookup", middleware.RequireImageService("worker"), controller.ImageLookupLogs)
++		imageInternalRoute.POST("/integration/probe/web", middleware.RequireImageService("web"), controller.ImageIntegrationWebProbe)
++		imageInternalRoute.POST("/integration/probe/worker", middleware.RequireImageService("worker"), controller.ImageIntegrationWorkerProbe)
++		imageInternalRoute.POST("/integration/prepare", middleware.RequireImageService("web"), controller.ImageIntegrationPrepare)
++		imageInternalRoute.POST("/integration/commit", middleware.RequireImageService("web"), controller.ImageIntegrationCommit)
++		imageInternalRoute.POST("/integration/status", middleware.RequireImageService("web"), controller.ImageIntegrationStatus)
++		imageInternalRoute.POST("/integration/ack", middleware.RequireImageService("web"), controller.ImageIntegrationAck)
++		imageInternalRoute.GET("/integration/current-manifest", middleware.RequireImageService("web"), controller.ImageIntegrationCurrentManifest)
++		imageInternalRoute.PUT("/integration/model-readiness", middleware.RequireImageService("web"), controller.ImageIntegrationModelReadiness)
+ 	}
+ 
+ 	apiRouter := router.Group("/api")
+diff --git a/router/image_integration_test.go b/router/image_integration_test.go
+index f8518e0c7797a1c334506addce600427ac85a402..fb98af3fefb819eafc52d02015fb9ef43067f8d3 100644
+--- a/router/image_integration_test.go
++++ b/router/image_integration_test.go
+@@ -41,9 +41,11 @@ func setupImageRouteHMACTest(t *testing.T) (*redis.Client, []byte, []byte, strin
+ 
+ 	secretDirectory := t.TempDir()
+ 	require.NoError(t, os.Chmod(secretDirectory, 0o700))
+-	webPath, err := filepath.Abs(filepath.Join(secretDirectory, "web-secret"))
++	versionDirectory := filepath.Join(secretDirectory, "candidates", "v00000000000000000001")
++	require.NoError(t, os.MkdirAll(versionDirectory, 0o700))
++	webPath, err := filepath.Abs(filepath.Join(versionDirectory, "web.key"))
+ 	require.NoError(t, err)
+-	workerPath, err := filepath.Abs(filepath.Join(secretDirectory, "worker-secret"))
++	workerPath, err := filepath.Abs(filepath.Join(versionDirectory, "worker.key"))
+ 	require.NoError(t, err)
+ 	webSecret := []byte(strings.Repeat("w", 32))
+ 	workerSecret := []byte(strings.Repeat("k", 32))
+@@ -52,15 +54,30 @@ func setupImageRouteHMACTest(t *testing.T) (*redis.Client, []byte, []byte, strin
+ 
+ 	previousRDB := common.RDB
+ 	previousRedisEnabled := common.RedisEnabled
++	previousDB := model.DB
++	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s_hmac?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))), &gorm.Config{})
++	require.NoError(t, err)
++	model.DB = db
++	require.NoError(t, db.AutoMigrate(&model.ImageIntegrationState{}))
++	require.NoError(t, db.Create(&model.ImageIntegrationState{
++		ID: 1, InstallationID: "398cddc6-f12d-4134-84ef-468a26598483",
++		CurrentRevision: 1, CurrentCandidateVersion: 1, RevisionHighWater: 1, CurrentKeyVersion: 1,
++		CurrentSvelteURL:         "https://images.example.test",
++		CurrentWebFingerprint:    "sha256:" + strings.Repeat("a", 64),
++		CurrentWorkerFingerprint: "sha256:" + strings.Repeat("b", 64),
++		CandidatePhase:           model.ImageIntegrationCandidateNone,
++	}).Error)
+ 	common.RDB = client
+ 	common.RedisEnabled = true
+ 	t.Setenv("IMAGE_SSO_HMAC_FILE", webPath)
+ 	t.Setenv("IMAGE_WORKER_HMAC_FILE", workerPath)
+ 	t.Setenv("IMAGE_INTERNAL_RATE_LIMIT", "600")
+ 	t.Setenv("IMAGE_INTERNAL_RATE_LIMIT_DURATION", "60")
++	t.Setenv("IMAGE_INTEGRATION_SECRET_DIR", secretDirectory)
+ 	t.Cleanup(func() {
+ 		common.RDB = previousRDB
+ 		common.RedisEnabled = previousRedisEnabled
++		model.DB = previousDB
+ 		_ = client.FlushDB(context.Background()).Err()
+ 		_ = client.Close()
+ 		clear(webSecret)
+@@ -69,15 +86,59 @@ func setupImageRouteHMACTest(t *testing.T) (*redis.Client, []byte, []byte, strin
+ 	return client, webSecret, workerSecret, workerPath
+ }
+ 
++func TestImageIntegrationPromotionRouteMethodsMatchPlatformContract(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	engine := gin.New()
++	SetApiRouter(engine)
++	routes := map[string]string{}
++	for _, route := range engine.Routes() {
++		routes[route.Path] = route.Method
++	}
++	assert.Equal(t, http.MethodPost, routes["/api/image-internal/v1/integration/probe/web"])
++	assert.Equal(t, http.MethodPost, routes["/api/image-internal/v1/integration/probe/worker"])
++	assert.Equal(t, http.MethodGet, routes["/api/image-internal/v1/integration/current-manifest"])
++	assert.NotContains(t, routes, "/api/image-internal/v1/integration/probes/web")
++	assert.NotContains(t, routes, "/api/image-internal/v1/integration/probes/worker")
++}
++
++func TestImageIntegrationCurrentManifestUsesSignedGetContract(t *testing.T) {
++	_, webSecret, _, _ := setupImageRouteHMACTest(t)
++	gin.SetMode(gin.TestMode)
++	engine := gin.New()
++	SetApiRouter(engine)
++	recorder := httptest.NewRecorder()
++	engine.ServeHTTP(recorder, signedImageRouteRequest(
++		http.MethodGet,
++		"/api/image-internal/v1/integration/current-manifest",
++		"web",
++		strings.Repeat("7", 43),
++		nil,
++		webSecret,
++	))
++	require.Equal(t, http.StatusOK, recorder.Code)
++	assert.JSONEq(t, `{
++		"current_revision":1,
++		"new_api_candidate_version":1,
++		"new_api_installation_id":"398cddc6-f12d-4134-84ef-468a26598483",
++		"protocol_version":1,
++		"svelte_public_url":"https://images.example.test",
++		"unresolved_candidate":false,
++		"web_key_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
++		"worker_key_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
++	}`, recorder.Body.String())
++}
++
+ func signedImageRouteRequest(method string, path string, serviceName string, nonce string, body []byte, secret []byte) *http.Request {
+ 	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
++	revision := "1"
+ 	mac := hmac.New(sha256.New, secret)
+-	_, _ = mac.Write([]byte(middleware.CanonicalImageRequest(method, path, timestamp, nonce, body)))
++	_, _ = mac.Write([]byte(middleware.CanonicalImageRequestWithRevision(method, path, timestamp, nonce, revision, body)))
+ 	request := httptest.NewRequest(method, path, bytes.NewReader(body))
+ 	request.Header.Set("Content-Type", "application/json")
+ 	request.Header.Set("X-Image-Service", serviceName)
+ 	request.Header.Set("X-Image-Timestamp", timestamp)
+ 	request.Header.Set("X-Image-Nonce", nonce)
++	request.Header.Set("X-Image-Integration-Revision", revision)
+ 	request.Header.Set("X-Image-Signature", hex.EncodeToString(mac.Sum(nil)))
+ 	return request
+ }
+@@ -198,7 +259,21 @@ func TestImageIntegrationSettingsRequireExactRootRole(t *testing.T) {
+ 	require.NoError(t, err)
+ 	previousDB := model.DB
+ 	model.DB = db
+-	require.NoError(t, db.AutoMigrate(&model.User{}))
++	require.NoError(t, db.AutoMigrate(
++		&model.User{},
++		&model.ImageIntegrationState{},
++		&model.ImageIntegrationCandidate{},
++		&model.ImageIntegrationOfferOutbox{},
++		&model.ImageIntegrationPromotion{},
++		&model.ImageModelReadinessEvent{},
++	))
++	require.NoError(t, db.Create(&model.ImageIntegrationState{
++		ID: 1, CurrentRevision: 1, RevisionHighWater: 1, CurrentKeyVersion: 1,
++		CurrentSvelteURL:         "https://images.example.test",
++		CurrentWebFingerprint:    "sha256:" + strings.Repeat("a", 64),
++		CurrentWorkerFingerprint: "sha256:" + strings.Repeat("b", 64),
++		CandidatePhase:           model.ImageIntegrationCandidateNone,
++	}).Error)
+ 	require.NoError(t, db.Create(&model.User{
+ 		Id: 77, Username: "settings-user", Password: "unused", AffCode: "aff-settings-user",
+ 		Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default",
+diff --git a/web/classic/src/helpers/imageIntegration.js b/web/classic/src/helpers/imageIntegration.js
+index 678c36e4af3dd2e6aaaa3f4a9b3c3408349388ed..39b250700d79015fdaae654dbe3f437f935d6bbd 100644
+--- a/web/classic/src/helpers/imageIntegration.js
++++ b/web/classic/src/helpers/imageIntegration.js
+@@ -46,13 +46,31 @@ export const normalizeImagePublicOrigin = (value) => {
+   }
+ };
+ 
+-export const buildImageIntegrationSettingsPayload = (enabled, publicUrl) => {
++export const buildImageIntegrationSettingsPayload = (
++  enabled,
++  publicUrl,
++  expectedCurrentRevision,
++  expectedCandidateVersion,
++  serviceKeys,
++) => {
+   const normalized = normalizeImagePublicOrigin(publicUrl);
+-  if (!normalized) return null;
++  if (
++    !normalized ||
++    !Number.isSafeInteger(expectedCurrentRevision) ||
++    expectedCurrentRevision < 0 ||
++    !Number.isSafeInteger(expectedCandidateVersion) ||
++    expectedCandidateVersion < 0 ||
++    (serviceKeys && (!serviceKeys.web || !serviceKeys.worker))
++  ) return null;
+ 
+   return {
+     image_generation_enabled: enabled === true,
+     image_generation_public_url: normalized,
++    expected_current_revision: expectedCurrentRevision,
++    expected_candidate_version: expectedCandidateVersion,
++    ...(serviceKeys
++      ? { web_service_key: serviceKeys.web, worker_service_key: serviceKeys.worker }
++      : {}),
+   };
+ };
+ 
+@@ -78,8 +96,11 @@ export const isImageGenerationUserAllowed = (config) => {
+   );
+ };
+ 
+-export const canUseImageGeneration = (role) =>
+-  role === USER_ROLE || role === 10 || role === SUPER_ADMIN_ROLE;
++export const canUseImageGeneration = (role, integrationReady, modelReady) => {
++  if (integrationReady !== true) return false;
++  if (role === 10 || role === SUPER_ADMIN_ROLE) return true;
++  return role === USER_ROLE && modelReady === true;
++};
+ 
+ export const canConfigureImageIntegration = (role) => role === SUPER_ADMIN_ROLE;
+ 
+diff --git a/web/classic/src/helpers/imageIntegration.test.js b/web/classic/src/helpers/imageIntegration.test.js
+index 987ac55e8992f0d01bcaf4444d065da8bd45ff53..16f798d3b6690b116581ebc19459d6ad6eaea53b 100644
+--- a/web/classic/src/helpers/imageIntegration.test.js
++++ b/web/classic/src/helpers/imageIntegration.test.js
+@@ -35,13 +35,20 @@ describe('classic image integration policy', () => {
+       buildImageIntegrationSettingsPayload(
+         true,
+         ' https://images.example.test/ ',
++        0,
++        0,
++        { web: 'web-secret', worker: 'worker-secret' },
+       ),
+     ).toEqual({
+       image_generation_enabled: true,
+       image_generation_public_url: 'https://images.example.test',
++      expected_current_revision: 0,
++      expected_candidate_version: 0,
++      web_service_key: 'web-secret',
++      worker_service_key: 'worker-secret',
+     });
+     expect(
+-      buildImageIntegrationSettingsPayload(true, 'https://example.test/app'),
++      buildImageIntegrationSettingsPayload(true, 'https://example.test/app', 0, 0),
+     ).toBeNull();
+   });
+ 
+@@ -74,9 +81,12 @@ describe('classic image integration policy', () => {
+       }),
+     ).toBe(true);
+ 
+-    expect(canUseImageGeneration(null)).toBe(false);
+-    expect(canUseImageGeneration(1)).toBe(true);
+-    expect(canUseImageGeneration(2)).toBe(false);
++    expect(canUseImageGeneration(null, true, true)).toBe(false);
++    expect(canUseImageGeneration(1, true, true)).toBe(true);
++    expect(canUseImageGeneration(1, true, false)).toBe(false);
++    expect(canUseImageGeneration(10, true, false)).toBe(true);
++    expect(canUseImageGeneration(100, false, true)).toBe(false);
++    expect(canUseImageGeneration(2, true, true)).toBe(false);
+     expect(canConfigureImageIntegration(10)).toBe(false);
+     expect(canConfigureImageIntegration(100)).toBe(true);
+     expect(readStoredUserRole({ getItem: () => '{"role":"100"}' })).toBeNull();
+diff --git a/web/classic/src/hooks/common/useSidebar.js b/web/classic/src/hooks/common/useSidebar.js
+index 63311de1e655e28eb390ce483450b8baf43461c4..feafe058fc2951e54f6689675e6fb66d3a62e358 100644
+--- a/web/classic/src/hooks/common/useSidebar.js
++++ b/web/classic/src/hooks/common/useSidebar.js
+@@ -275,7 +275,11 @@ export const useSidebar = () => {
+       if (
+         !isImageGenerationSidebarEnabled(adminConfig) ||
+         !isImageGenerationUserAllowed(userConfig) ||
+-        !canUseImageGeneration(readStoredUserRole())
++        !canUseImageGeneration(
++          readStoredUserRole(),
++          statusState?.status?.image_generation_integration_ready,
++          statusState?.status?.image_generation_model_ready,
++        )
+       ) {
+         return false;
+       }
+diff --git a/web/classic/src/pages/Setting/Operation/SettingsImageIntegration.jsx b/web/classic/src/pages/Setting/Operation/SettingsImageIntegration.jsx
+index b175b186a6ccc56f9ea55fcc23cfb4a239f7c60b..9b9f82156ac292b8c9b1b1b3b18d9950b3234e3d 100644
+--- a/web/classic/src/pages/Setting/Operation/SettingsImageIntegration.jsx
++++ b/web/classic/src/pages/Setting/Operation/SettingsImageIntegration.jsx
+@@ -36,6 +36,11 @@ export default function SettingsImageIntegration() {
+   const [loading, setLoading] = useState(false);
+   const [enabled, setEnabled] = useState(false);
+   const [publicUrl, setPublicUrl] = useState('');
++  const [currentRevision, setCurrentRevision] = useState(0);
++  const [candidateVersion, setCandidateVersion] = useState(0);
++  const [candidatePhase, setCandidatePhase] = useState('none');
++  const [webServiceKey, setWebServiceKey] = useState('');
++  const [workerServiceKey, setWorkerServiceKey] = useState('');
+   const canConfigure = canConfigureImageIntegration(readStoredUserRole());
+ 
+   const loadSettings = async () => {
+@@ -45,6 +50,9 @@ export default function SettingsImageIntegration() {
+       const data = res.data || {};
+       setEnabled(data.image_generation_enabled === true);
+       setPublicUrl(data.image_generation_public_url || '');
++      setCurrentRevision(data.current_revision || 0);
++      setCandidateVersion(data.candidate_version || 0);
++      setCandidatePhase(data.candidate_phase || 'none');
+     } catch {
+       showError(t('加载失败'));
+     } finally {
+@@ -57,7 +65,17 @@ export default function SettingsImageIntegration() {
+   }, [canConfigure]);
+ 
+   const onSubmit = async () => {
+-    const payload = buildImageIntegrationSettingsPayload(enabled, publicUrl);
++    const needsKeys =
++      currentRevision === 0 &&
++      candidatePhase !== 'prepared' &&
++      candidatePhase !== 'committed';
++    const payload = buildImageIntegrationSettingsPayload(
++      enabled,
++      publicUrl,
++      currentRevision,
++      candidateVersion,
++      needsKeys ? { web: webServiceKey, worker: workerServiceKey } : undefined,
++    );
+     if (!payload) {
+       showError(t('请输入有效的HTTPS地址'));
+       return;
+@@ -75,6 +93,11 @@ export default function SettingsImageIntegration() {
+         payload.image_generation_public_url;
+       setEnabled(nextEnabled);
+       setPublicUrl(nextUrl);
++      setCurrentRevision(res.data.current_revision || 0);
++      setCandidateVersion(res.data.candidate_version || 0);
++      setCandidatePhase(res.data.candidate_phase || 'none');
++      setWebServiceKey('');
++      setWorkerServiceKey('');
+       statusDispatch({
+         type: 'set',
+         payload: {
+@@ -109,19 +132,43 @@ export default function SettingsImageIntegration() {
+         />
+         <Text>{t('启用图像生成')}</Text>
+         {enabled && (
+-          <Form.Input
+-            field='image_generation_public_url'
+-            label={t('Svelte公网地址')}
+-            value={publicUrl}
+-            onChange={(value) => setPublicUrl(value)}
+-            placeholder='https://images.example.com'
+-            disabled={loading}
+-            extraText={
+-              <Text type='tertiary' size='small'>
+-                {t('必须是HTTPS origin，不包含路径、查询参数或片段')}
+-              </Text>
+-            }
+-          />
++          <>
++            <Form.Input
++              field='image_generation_public_url'
++              label={t('Svelte公网地址')}
++              value={publicUrl}
++              onChange={(value) => setPublicUrl(value)}
++              placeholder='https://images.example.com'
++              disabled={loading}
++              extraText={
++                <Text type='tertiary' size='small'>
++                  {t('必须是HTTPS origin，不包含路径、查询参数或片段')}
++                </Text>
++              }
++            />
++            {currentRevision === 0 &&
++              candidatePhase !== 'prepared' &&
++              candidatePhase !== 'committed' && (
++                <>
++                  <Form.Input
++                    field='web_service_key'
++                    label={t('Web服务密钥')}
++                    type='password'
++                    value={webServiceKey}
++                    onChange={setWebServiceKey}
++                    disabled={loading}
++                  />
++                  <Form.Input
++                    field='worker_service_key'
++                    label={t('Worker服务密钥')}
++                    type='password'
++                    value={workerServiceKey}
++                    onChange={setWorkerServiceKey}
++                    disabled={loading}
++                  />
++                </>
++              )}
++          </>
+         )}
+         <Button
+           theme='solid'
+diff --git a/web/default/src/features/system-settings/api.ts b/web/default/src/features/system-settings/api.ts
+index c5ac0280c6833a247d4da5eec6caffb7f1ba954d..e3d63fe285eb5d5b190e12fb6d1d8fcf1ba37c0a 100644
+--- a/web/default/src/features/system-settings/api.ts
++++ b/web/default/src/features/system-settings/api.ts
+@@ -22,6 +22,7 @@ import type {
+   ConfirmPaymentComplianceResponse,
+   FetchUpstreamRatiosRequest,
+   ImageIntegrationSettings,
++  ImageIntegrationSettingsUpdate,
+   LogCleanupTask,
+   SystemOptionsResponse,
+   SystemTaskListResponse,
+@@ -50,7 +51,7 @@ export async function getImageIntegrationSettings() {
+ }
+ 
+ export async function updateImageIntegrationSettings(
+-  request: ImageIntegrationSettings
++  request: ImageIntegrationSettingsUpdate
+ ) {
+   const res = await api.put<ImageIntegrationSettings>(
+     '/api/image-integration/settings',
+diff --git a/web/default/src/features/system-settings/integrations/image-integration-section.tsx b/web/default/src/features/system-settings/integrations/image-integration-section.tsx
+index 5faa1d4c6dad3a0141db1c793b3bb0e73d5d2c23..b09bd5a05b5090bd09fdf76a40f4ecda500782d3 100644
+--- a/web/default/src/features/system-settings/integrations/image-integration-section.tsx
++++ b/web/default/src/features/system-settings/integrations/image-integration-section.tsx
+@@ -57,11 +57,19 @@ export function ImageIntegrationSection() {
+   })
+   const [enabled, setEnabled] = useState(false)
+   const [publicURL, setPublicURL] = useState('')
++  const [currentRevision, setCurrentRevision] = useState(0)
++  const [candidateVersion, setCandidateVersion] = useState(0)
++  const [candidatePhase, setCandidatePhase] = useState('none')
++  const [webServiceKey, setWebServiceKey] = useState('')
++  const [workerServiceKey, setWorkerServiceKey] = useState('')
+ 
+   useEffect(() => {
+     if (!query.data) return
+     setEnabled(query.data.image_generation_enabled)
+     setPublicURL(query.data.image_generation_public_url)
++    setCurrentRevision(query.data.current_revision ?? 0)
++    setCandidateVersion(query.data.candidate_version)
++    setCandidatePhase(query.data.candidate_phase)
+   }, [query.data])
+ 
+   const mutation = useMutation({
+@@ -69,6 +77,11 @@ export function ImageIntegrationSection() {
+     onSuccess: (data) => {
+       setEnabled(data.image_generation_enabled)
+       setPublicURL(data.image_generation_public_url)
++      setCurrentRevision(data.current_revision ?? 0)
++      setCandidateVersion(data.candidate_version)
++      setCandidatePhase(data.candidate_phase)
++      setWebServiceKey('')
++      setWorkerServiceKey('')
+       queryClient.invalidateQueries({ queryKey: ['status'] })
+       queryClient.invalidateQueries({ queryKey: ['system-options'] })
+       try {
+@@ -82,7 +95,17 @@ export function ImageIntegrationSection() {
+   })
+ 
+   const handleSave = () => {
+-    const payload = buildImageIntegrationSettingsPayload(enabled, publicURL)
++    const needsKeys =
++      currentRevision === 0 &&
++      candidatePhase !== 'prepared' &&
++      candidatePhase !== 'committed'
++    const payload = buildImageIntegrationSettingsPayload(
++      enabled,
++      publicURL,
++      currentRevision,
++      candidateVersion,
++      needsKeys ? { web: webServiceKey, worker: workerServiceKey } : undefined
++    )
+     if (!payload) {
+       toast.error(t('Enter a valid HTTPS origin'))
+       return
+@@ -144,6 +167,30 @@ export function ImageIntegrationSection() {
+             <p className='text-muted-foreground text-sm'>
+               {t('Use an HTTPS origin without a path, query, or fragment.')}
+             </p>
++            {currentRevision === 0 &&
++              candidatePhase !== 'prepared' &&
++              candidatePhase !== 'committed' && (
++                <>
++                  <Label htmlFor='image-web-service-key'>{t('Web service key')}</Label>
++                  <Input
++                    id='image-web-service-key'
++                    type='password'
++                    value={webServiceKey}
++                    onChange={(event) => setWebServiceKey(event.target.value)}
++                    autoComplete='new-password'
++                    disabled={isLoading || mutation.isPending}
++                  />
++                  <Label htmlFor='image-worker-service-key'>{t('Worker service key')}</Label>
++                  <Input
++                    id='image-worker-service-key'
++                    type='password'
++                    value={workerServiceKey}
++                    onChange={(event) => setWorkerServiceKey(event.target.value)}
++                    autoComplete='new-password'
++                    disabled={isLoading || mutation.isPending}
++                  />
++                </>
++              )}
+           </div>
+         )}
+         <SettingsPageFormActions
+diff --git a/web/default/src/features/system-settings/lib/image-integration.test.ts b/web/default/src/features/system-settings/lib/image-integration.test.ts
+index 910ff93f4ad896d24050e309e73b61bffdbe7018..d951847e9070e8d35dc5a228ee53c11fa1455fd8 100644
+--- a/web/default/src/features/system-settings/lib/image-integration.test.ts
++++ b/web/default/src/features/system-settings/lib/image-integration.test.ts
+@@ -35,17 +35,26 @@ describe('image integration public origin', () => {
+     assert.deepEqual(
+       buildImageIntegrationSettingsPayload(
+         true,
+-        ' https://images.example.test/ '
++        ' https://images.example.test/ ',
++        0,
++        0,
++        { web: 'web-secret', worker: 'worker-secret' }
+       ),
+       {
+         image_generation_enabled: true,
+         image_generation_public_url: 'https://images.example.test',
++        expected_current_revision: 0,
++        expected_candidate_version: 0,
++        web_service_key: 'web-secret',
++        worker_service_key: 'worker-secret'
+       }
+     )
+     assert.equal(
+       buildImageIntegrationSettingsPayload(
+         true,
+-        'https://images.example.test/app'
++        'https://images.example.test/app',
++        0,
++        0
+       ),
+       null
+     )
+@@ -65,9 +74,12 @@ describe('image integration public origin', () => {
+       true
+     )
+ 
+-    assert.equal(canUseImageGeneration(null), false)
+-    assert.equal(canUseImageGeneration(1), true)
+-    assert.equal(canUseImageGeneration(2), false)
++    assert.equal(canUseImageGeneration(null, true, true), false)
++    assert.equal(canUseImageGeneration(1, true, true), true)
++    assert.equal(canUseImageGeneration(1, true, false), false)
++    assert.equal(canUseImageGeneration(10, true, false), true)
++    assert.equal(canUseImageGeneration(100, false, true), false)
++    assert.equal(canUseImageGeneration(2, true, true), false)
+     assert.equal(canConfigureImageIntegration(10), false)
+     assert.equal(canConfigureImageIntegration(100), true)
+     assert.equal(
+diff --git a/web/default/src/features/system-settings/lib/image-integration.ts b/web/default/src/features/system-settings/lib/image-integration.ts
+index a4c5dfe5b831c021de651760843e0453903200c8..01695860d7bff0083cecbca69d3e8e998d722221 100644
+--- a/web/default/src/features/system-settings/lib/image-integration.ts
++++ b/web/default/src/features/system-settings/lib/image-integration.ts
+@@ -42,6 +42,10 @@ export function normalizeImagePublicOrigin(raw: string): string | null {
+ export type ImageIntegrationSettingsPayload = {
+   image_generation_enabled: boolean
+   image_generation_public_url: string
++  expected_current_revision: number
++  expected_candidate_version: number
++  web_service_key?: string
++  worker_service_key?: string
+ }
+ 
+ type UnknownRecord = Record<string, unknown>
+@@ -52,14 +56,29 @@ function isRecord(value: unknown): value is UnknownRecord {
+ 
+ export function buildImageIntegrationSettingsPayload(
+   enabled: unknown,
+-  publicURL: string
++  publicURL: string,
++  expectedCurrentRevision: number,
++  expectedCandidateVersion: number,
++  serviceKeys?: { web: string; worker: string }
+ ): ImageIntegrationSettingsPayload | null {
+   const normalized = normalizeImagePublicOrigin(publicURL)
+-  if (!normalized) return null
++  if (
++    !normalized ||
++    !Number.isSafeInteger(expectedCurrentRevision) ||
++    expectedCurrentRevision < 0 ||
++    !Number.isSafeInteger(expectedCandidateVersion) ||
++    expectedCandidateVersion < 0 ||
++    (serviceKeys && (!serviceKeys.web || !serviceKeys.worker))
++  ) return null
+ 
+   return {
+     image_generation_enabled: enabled === true,
+     image_generation_public_url: normalized,
++    expected_current_revision: expectedCurrentRevision,
++    expected_candidate_version: expectedCandidateVersion,
++    ...(serviceKeys
++      ? { web_service_key: serviceKeys.web, worker_service_key: serviceKeys.worker }
++      : {}),
+   }
+ }
+ 
+@@ -82,8 +101,14 @@ export function isImageGenerationUserAllowed(config: unknown): boolean {
+   )
+ }
+ 
+-export function canUseImageGeneration(role: unknown): boolean {
+-  return role === 1 || role === 10 || role === 100
++export function canUseImageGeneration(
++  role: unknown,
++  integrationReady: unknown,
++  modelReady: unknown
++): boolean {
++  if (integrationReady !== true) return false
++  if (role === 10 || role === 100) return true
++  return role === 1 && modelReady === true
+ }
+ 
+ export function canConfigureImageIntegration(role: unknown): boolean {
+diff --git a/web/default/src/features/system-settings/types.ts b/web/default/src/features/system-settings/types.ts
+index 0a597dd589c87a771e57e23b9c3ea87f6fd9530a..f0edebf46f90ffb9e08a63e8989e34efa24ac74c 100644
+--- a/web/default/src/features/system-settings/types.ts
++++ b/web/default/src/features/system-settings/types.ts
+@@ -124,6 +124,26 @@ export type SiteSettings = {
+ export type ImageIntegrationSettings = {
+   image_generation_enabled: boolean
+   image_generation_public_url: string
++  current_revision: number | null
++  candidate_version: number
++  candidate_phase: string
++  key_pairing_state: string
++  web_key_configured: boolean
++  worker_key_configured: boolean
++  offer?: {
++    offer_id: string
++    delivery_state: string
++    attempt_count: number
++  }
++}
++
++export type ImageIntegrationSettingsUpdate = {
++  image_generation_enabled: boolean
++  image_generation_public_url: string
++  expected_current_revision: number
++  expected_candidate_version: number
++  web_service_key?: string
++  worker_service_key?: string
+ }
+ 
+ export type AuthSettings = {
+diff --git a/web/default/src/hooks/use-sidebar-config.ts b/web/default/src/hooks/use-sidebar-config.ts
+index 36072d730790ba935699e608f574ca413c179dbe..692e9ac2ac00bb654b60c42e83f51046d5301595 100644
+--- a/web/default/src/hooks/use-sidebar-config.ts
++++ b/web/default/src/hooks/use-sidebar-config.ts
+@@ -322,11 +322,22 @@ export function useSidebarConfig(navGroups: NavGroup[]): NavGroup[] {
+             (item) =>
+               !('url' in item) ||
+               item.url !== IMAGE_GENERATION_URL ||
+-              canUseImageGeneration(auth?.user?.role)
++              canUseImageGeneration(
++                auth?.user?.role,
++                status?.image_generation_integration_ready,
++                status?.image_generation_model_ready
++              )
+           ),
+         }))
+         .filter((group) => group.items.length > 0), // Only show navigation groups with visible items
+-    [navGroups, adminConfig, userConfig, auth?.user?.role]
++    [
++      navGroups,
++      adminConfig,
++      userConfig,
++      auth?.user?.role,
++      status?.image_generation_integration_ready,
++      status?.image_generation_model_ready
++    ]
+   )
+ 
+   return filteredNavGroups

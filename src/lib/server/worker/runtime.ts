@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import type { PoolClient } from 'pg';
 import type Redis from 'ioredis';
 
@@ -33,12 +35,16 @@ import {
 } from '../queue/worker';
 import { checkStorage, FileStorage } from '../storage';
 import { closeDbPool, createDbPool } from '../db';
+import { IntegrationWorkerProbeRunner } from '../integration/coordinator';
+import { IntegrationPromotionRepository } from '../integration/promotion-repository';
 import { readSecretFile } from '../security/secret-file';
 import { getWorkerConfig, type WorkerConfig } from './config';
 
 const STARTUP_COORDINATOR_RETRY_MS = 250;
 const RECOVERY_SCAN_LIMIT = 1_000;
 const REDIS_PREFLIGHT_TIMEOUT_MS = 5_000;
+export const DEFAULT_INTEGRATION_WORKER_PROBE_INTERVAL_MS = 5_000;
+const MAX_INTEGRATION_WORKER_PROBE_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 
 export interface ImageWorkerRuntimeLogger {
 	info(fields: object, message: string): void;
@@ -50,6 +56,10 @@ type RuntimeBilling = Pick<BillingSyncService, 'start' | 'stop'>;
 type RuntimeCleanup = Pick<ImageCleanupCoordinator, 'runOnce' | 'start' | 'stop'>;
 type RuntimeExecution = Pick<ImageExecutionService, 'abortAll'>;
 type ProcessorExecution = Pick<ImageExecutionService, 'execute'>;
+type RuntimeIntegrationProbe = Pick<
+	IntegrationWorkerProbeScheduler,
+	'runOnce' | 'start' | 'stop'
+>;
 
 export interface ImageWorkerRuntimeComponents {
 	billing: RuntimeBilling;
@@ -60,10 +70,112 @@ export interface ImageWorkerRuntimeComponents {
 	closeWorkerConnection(): Promise<void>;
 	coordinator: RuntimeCoordinator;
 	execution: RuntimeExecution;
+	integrationProbe: RuntimeIntegrationProbe;
 	logger: ImageWorkerRuntimeLogger;
 	preflight(): Promise<void>;
 	sleep?: (milliseconds: number) => Promise<void>;
 	worker: Pick<ManagedImageGenerationWorker, 'done' | 'start' | 'stop'>;
+}
+
+export interface IntegrationWorkerProbeSchedulerOptions {
+	intervalMs?: number;
+	logger?: Pick<ImageWorkerRuntimeLogger, 'warn'>;
+	runner: Pick<IntegrationWorkerProbeRunner, 'runOnce'>;
+}
+
+function integrationProbeInterval(value: number | undefined): number {
+	const selected = value ?? DEFAULT_INTEGRATION_WORKER_PROBE_INTERVAL_MS;
+	if (
+		!Number.isSafeInteger(selected) ||
+		selected < 1 ||
+		selected > MAX_INTEGRATION_WORKER_PROBE_INTERVAL_MS
+	) {
+		throw new RangeError('Integration Worker probe interval is invalid');
+	}
+	return selected;
+}
+
+export class IntegrationWorkerProbeScheduler {
+	readonly #intervalMs: number;
+	readonly #logger: Pick<ImageWorkerRuntimeLogger, 'warn'>;
+	readonly #runner: Pick<IntegrationWorkerProbeRunner, 'runOnce'>;
+	#activeCycle: Promise<boolean> | undefined;
+	#scheduledRun: Promise<void> | undefined;
+	#started = false;
+	#stopped = false;
+	#stopPromise: Promise<void> | undefined;
+	#timer: ReturnType<typeof setTimeout> | undefined;
+
+	constructor(options: IntegrationWorkerProbeSchedulerOptions) {
+		this.#intervalMs = integrationProbeInterval(options.intervalMs);
+		this.#logger = options.logger ?? defaultLogger;
+		this.#runner = options.runner;
+	}
+
+	start(): void {
+		if (this.#stopped) throw new Error('Integration Worker probe scheduler is stopped');
+		if (this.#started) return;
+		this.#started = true;
+		this.#schedule(this.#intervalMs);
+	}
+
+	runOnce(): Promise<boolean> {
+		if (this.#activeCycle) return this.#activeCycle;
+		const cycle = this.#runner.runOnce();
+		this.#activeCycle = cycle;
+		const clear = (): void => {
+			if (this.#activeCycle === cycle) this.#activeCycle = undefined;
+		};
+		void cycle.then(clear, clear);
+		return cycle;
+	}
+
+	stop(): Promise<void> {
+		if (this.#stopPromise) return this.#stopPromise;
+		this.#stopped = true;
+		if (this.#timer) {
+			clearTimeout(this.#timer);
+			this.#timer = undefined;
+		}
+		this.#stopPromise = (async () => {
+			try {
+				if (this.#scheduledRun) await this.#scheduledRun;
+				else if (this.#activeCycle) await this.#activeCycle;
+			} catch {
+				// Probe outcomes are persisted and reported by the cycle; shutdown only waits for settlement.
+			}
+		})();
+		return this.#stopPromise;
+	}
+
+	#schedule(delayMs: number): void {
+		if (this.#stopped) return;
+		this.#timer = setTimeout(() => {
+			this.#timer = undefined;
+			const scheduled = this.#runScheduled();
+			this.#scheduledRun = scheduled;
+			const clear = (): void => {
+				if (this.#scheduledRun === scheduled) this.#scheduledRun = undefined;
+			};
+			void scheduled.then(clear, clear);
+		}, delayMs);
+	}
+
+	async #runScheduled(): Promise<void> {
+		try {
+			await this.runOnce();
+		} catch {
+			this.#logger.warn(
+				{
+					component: 'image-worker',
+					event: 'worker.integration_probe_failed'
+				},
+				'Image Worker integration probe cycle failed'
+			);
+		} finally {
+			this.#schedule(this.#intervalMs);
+		}
+	}
 }
 
 export class ImageWorkerRuntimeStartError extends Error {
@@ -228,6 +340,17 @@ export class ImageWorkerRuntime {
 	async #start(): Promise<void> {
 		try {
 			await this.#components.preflight();
+			try {
+				await this.#components.integrationProbe.runOnce();
+			} catch {
+				this.#components.logger.warn(
+					{
+						component: 'image-worker',
+						event: 'worker.integration_probe_failed'
+					},
+					'Image Worker integration probe cycle failed'
+				);
+			}
 			for (;;) {
 				if (this.#stopRequested) throw new ImageWorkerRuntimeStartError();
 				const recovery = await this.#components.coordinator.runOnce();
@@ -241,6 +364,7 @@ export class ImageWorkerRuntime {
 			this.#components.coordinator.start();
 			this.#components.billing.start();
 			this.#components.cleanup.start();
+			this.#components.integrationProbe.start();
 		} catch (error) {
 			this.#components.logger.warn(
 				{
@@ -274,6 +398,7 @@ export class ImageWorkerRuntime {
 		};
 
 		let consumerStop: Promise<void> | undefined;
+		let integrationProbeStop: Promise<void> | undefined;
 		try {
 			consumerStop = this.#components.worker.stop(force);
 			void consumerStop.catch(() => undefined);
@@ -284,11 +409,26 @@ export class ImageWorkerRuntime {
 				'Image Worker resource shutdown step failed'
 			);
 		}
+		try {
+			integrationProbeStop = this.#components.integrationProbe.stop();
+			void integrationProbeStop.catch(() => undefined);
+		} catch {
+			failed = true;
+			this.#components.logger.warn(
+				{
+					component: 'image-worker',
+					event: 'worker.shutdown_step_failed',
+					step: 'integration-probe'
+				},
+				'Image Worker resource shutdown step failed'
+			);
+		}
 		await close('abort-execution', () => this.#components.execution.abortAll());
 		await close('coordinator', () => this.#components.coordinator.stop());
 		await close('billing', () => this.#components.billing.stop());
 		await close('cleanup', () => this.#components.cleanup.stop());
 		if (consumerStop) await close('consumer', () => consumerStop);
+		if (integrationProbeStop) await close('integration-probe', () => integrationProbeStop);
 		await close('queue', () => this.#components.closeQueue());
 		await close('worker-redis', () => this.#components.closeWorkerConnection());
 		await close('queue-redis', () => this.#components.closeQueueConnection());
@@ -325,10 +465,11 @@ export function createImageWorkerRuntime(
 		storage
 	});
 	const imageClient = new NewApiImageClient();
-	const workerClientFor = (baseUrl: string): NewApiWorkerClient =>
+	const workerClientFor = (baseUrl: string, integrationRevision: number): NewApiWorkerClient =>
 		new NewApiWorkerClient(
 			new NewApiHmacClient({
 				baseUrl,
+				revision: integrationRevision,
 				secretFile: config.imageWorkerHmacFile,
 				service: 'worker'
 			})
@@ -363,6 +504,14 @@ export function createImageWorkerRuntime(
 		repository,
 		workerClientFor
 	});
+	const integrationProbe = new IntegrationWorkerProbeScheduler({
+		logger: workerLogger,
+		runner: new IntegrationWorkerProbeRunner({
+			leaseOwner: `image-worker:${randomUUID()}`,
+			repository: new IntegrationPromotionRepository(database),
+			workerSecretFile: config.imageWorkerHmacFile
+		})
+	});
 
 	return new ImageWorkerRuntime({
 		billing,
@@ -373,6 +522,7 @@ export function createImageWorkerRuntime(
 		closeWorkerConnection: () => closeWorkerRedisConnection(workerConnection),
 		coordinator,
 		execution,
+		integrationProbe,
 		logger: workerLogger,
 		preflight: () => preflightWorkerResources(config, workerConnection),
 		worker

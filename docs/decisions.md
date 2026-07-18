@@ -10,13 +10,13 @@
 | D-002 | Svelte 服务包含独立前端、Node 后端、PostgreSQL、Redis 和文件卷 | 不能与 New API 共享持久化或会话 |
 | D-003 | Svelte 后端使用 TypeScript/Node，不使用 Go | New API 自身仍保留必要的 Go 改造 |
 | D-004 | New API 固定基于 `v1.0.0-rc.20` | 避免按其他版本的路由和界面结构开发 |
-| D-005 | 两套系统只通过受限 Docker 网络和内部 HTTP 接口集成 | 数据库、Redis 和文件卷全部隔离 |
+| D-005 | 两套系统通过可达的受保护 HTTP 接口集成，不强制共享 Docker 网络 | 数据库、Redis、文件卷和各自 Compose 网络保持隔离，连通性由配置地址和探测验证 |
 | D-006 | 生成采用 `202 + job_id` 和前端轮询 | 规避 Cloudflare 长响应超时 |
-| D-007 | Worker 必须使用 New API Docker 内网地址 | 图片请求不能经过 Cloudflare 公网域名 |
-| D-008 | 使用 New API 公网地址、New API 内网地址和 Svelte 公网地址三个配置 | 浏览器登录与服务间调用职责不同 |
+| D-007 | Worker 必须使用可直接到达 New API 的 Worker 服务地址 | 图片请求不能经过 Cloudflare 公网域名 |
+| D-008 | 使用 New API 公网、New API Web 服务、New API Worker 服务和 Svelte 公网四类地址 | 浏览器、Web 后端、Worker 和 SSO 回调职责不同；文生图平台初始化页保留前三个 New API 输入框 |
 | D-009 | New API 侧边栏增加“文生图”模块 | 点击后先进入固定 SSO 授权路由 |
 | D-010 | New API 侧边栏开关和 Svelte 地址只允许 `SUPER_ADMIN = 100` 配置 | 防止任意跳转和低权限修改入口 |
-| D-011 | Svelte 的公网/内网 New API 地址和 SSO 安全项只允许 SUPER_ADMIN 修改 | 两个地址都可能形成钓鱼、SSRF 或密钥泄漏边界 |
+| D-011 | Svelte 保存的三个 New API 地址和 SSO 安全项只允许 SUPER_ADMIN 修改 | 三个地址都可能形成钓鱼、SSRF 或密钥泄漏边界 |
 | D-012 | SSO 票据 60 秒、一次性；Svelte 会话 8 小时滑动续期 | 降低票据重放和长期会话风险 |
 | D-013 | 每 5 分钟重新验证 New API 用户状态和角色 | 禁用、删除和降权需要快速生效 |
 | D-014 | Svelte 文生图浏览器只提交 `token_id` | 文生图链路中的真实 API Key 只在 Worker 内存短暂存在；New API 原生密钥管理保持不变 |
@@ -35,12 +35,40 @@
 | D-027 | 首期依赖上游内容审核 | 不自建误判率高且规则重复的审核系统 |
 | D-028 | 文生图公网子域名可以继续通过 Cloudflare 小黄云 | 公网只处理短接口和鉴权文件传输 |
 | D-029 | 只保留 `/v1/images/generations` 和 `/v1/images/edits` 图片能力 | 覆盖文生图、参考图和蒙版编辑 |
-| D-030 | 两个 New API 地址相同则不能启用生成服务 | 防止 Worker 误走公网链路 |
+| D-030 | 原“两个 New API 地址相同则不能启用”规则由 D-048 取代 | 地址相等与否不能替代对实际目标和部署环境的验证 |
 | D-031 | New API Redis 是 SSO 票据和 HMAC 防重放的硬依赖 | 不允许进程内降级破坏一次性和多实例语义 |
-| D-032 | Svelte 使用部署时的 bootstrap 内网地址完成首次 SSO 和配置恢复 | 解决持久化内网地址尚未设置或误配后的登录闭环 |
+| D-032 | 文生图平台允许独立部署，并由一次性初始化操作者建立初始 New API 连接 | 避免部署顺序硬依赖；初始化权限严格受限且用后失效，详见 [ADR-0001](./adr/0001-standalone-image-platform-bootstrap.md) |
 | D-033 | SSO 使用两阶段 login-init 和浏览器 state 绑定 | 防止 login CSRF 和票据注入 |
 | D-034 | 429/502/503 只有明确标记未转发时才自动重试 | 普通状态码不能证明上游没有执行或计费 |
 | D-035 | 保留 New API Token IP 白名单检查 | Worker 不得绕过用户设置的 Token 安全策略 |
+| D-036 | 初始化令牌由 `image-web` 首次启动时自动生成，明文只在容器日志中显示一次 | 保持 Docker 独立部署，不引入 1Panel 部署前置文件或环境变量 |
+| D-037 | 未通过连接验证的 New API 地址只保存为集成配置草稿 | 草稿不得进入登录和生成链路；首次配对只有完成可恢复提升并收到双方确认后才启用和注销初始化令牌 |
+| D-038 | 不可逆 commit decision 前重启 `image-web` 自动轮换令牌并保留地址草稿；decision 后永不再生成 | 丢失日志时可恢复；进入只能前滚的 promotion 后重启仅对账，不能重新开放初始化 |
+| D-039 | 初始化验证成功后自动开放生成，不增加首次手动启用步骤 | 管理暂停开关仅用于后续维护、上游故障或计费风险 |
+| D-040 | 不预置默认模型；模型能力目录由管理员维护，并支持通过选定的 New API Token 同步上游模型标识 | 浏览器只提交 `token_id`，真实 Key 不进入文生图平台浏览器或持久化层 |
+| D-041 | 上游模型同步只展示差异并把新标识加入待配置区，不覆盖现有能力，也不因单个 Token 未返回而删除或停用模型 | API Key 权限可能不同，且模型 ID 本身不能证明图片参数能力 |
+| D-042 | 初始化完成后的登录闭锁通过显式 `recovery` profile 中的 `image-recovery` 一次性容器生成恢复令牌 | 服务配置 `restart: "no"`，普通启动/重启不能创建令牌；恢复权限属于显式的 1Panel/Docker 部署操作，详见 [ADR-0002](./adr/0002-break-glass-integration-recovery.md) |
+| D-043 | SUPER_ADMIN 修改 New API 地址时先保存集成配置草稿，验证通过后再原子替换当前地址集合 | 失败的候选地址不能中断当前登录或生成链路；恢复容器只处理当前有效地址已经失效的情况 |
+| D-044 | 集成配置必须同时通过公网入口、Web HMAC 内网探测和 Worker HMAC 内网探测 | 公网探测只验证 origin、TLS、固定路径和重定向形状；真实浏览器 SSO 在激活后单独验收 |
+| D-045 | 文生图平台自动生成两把独立服务密钥，由 SUPER_ADMIN 在 New API 文生图配置页通过只写字段完成配对 | 不再要求 1Panel 预生成密钥文件，同时保留 Web/Worker 最小权限隔离，详见 [ADR-0003](./adr/0003-platform-generated-service-keys.md) |
+| D-046 | New API 把网页提交的两把服务密钥写入自己专用的持久化 Secret 卷，数据库只保存状态和不可逆指纹 | HMAC 验签需要密钥明文，但普通配置表、响应和读取接口不得持有或回显明文 |
+| D-047 | 文生图平台使用 Web/Worker 两个隔离的长期密钥卷和一个初始化期临时配对卷 | 验证 New API commit receipt 后立即删除并 fsync 临时副本，不等待 ACK；长期卷丢失时 fail closed |
+| D-048 | 文生图平台保留三个 New API 地址输入框；测试环境允许三项都填写同一个 IP，正式环境仍分别配置 | 测试值相同不能导致 Web 与 Worker 地址字段被合并 |
+| D-049 | 私有 IP/回环测试地址允许 HTTP；公网 IP 或域名的 New API 登录地址必须 HTTPS，Web/Worker 目标不得解析到公网或 Cloudflare | 不依赖可被误开的测试模式开关，同时兼容 IP 测试和正式内网调用 |
+| D-050 | 文生图平台和 New API 保留各自 Compose 网络，不要求加入同一个 Docker 网络 | 只要配置的 IP/端口可达并通过 HMAC 与地址安全验证即可集成 |
+| D-051 | 正式环境的 New API 公网地址使用域名，Web/Worker 服务地址使用可配置的 Docker IP；New API 重建后由部署者手动更新 Docker 地址 | 接受容器 IP 可能变化，以集成配置草稿和 `image-recovery` 提供受控更新路径 |
+| D-052 | New API 地址失效时自动进入集成不可用状态，阻止新任务并保留尚未发送的队列；验证恢复后自动继续 | 不消耗未转发任务的重试次数，也不覆盖管理员主动暂停状态 |
+| D-053 | 未配置时首页直接显示初始化令牌登录；初始化完成后关闭入口，恢复模式只通过一次性容器日志中的专用链接进入 | 不要求用户猜测 `/setup` 路径，也不让普通重启重新暴露初始化入口 |
+| D-054 | New API 侧边栏文生图入口只在模块开关、已确认 Svelte URL、两把服务密钥、三项探测和同一 revision ACK 全部就绪后显示 | candidate/prepared/committed-but-unacknowledged 都不满足门禁；未完成时仅 SUPER_ADMIN 配置页显示待处理状态 |
+| D-055 | 服务密钥候选只用于首次配对；配对后只允许地址和 Svelte URL 候选 | 后续提交任一密钥字段返回 `409 SERVICE_KEY_ROTATION_UNSUPPORTED`；当前密钥继续用于候选探测，失败候选不影响现网 |
+| D-056 | 配对完成但模型目录为空时仅 ADMIN/SUPER_ADMIN 显示文生图入口；至少一个模型启用后才向 USER 显示 | 管理员必须能够进入同步和维护模型，普通用户不进入没有可用模型的空工作台 |
+| D-057 | 跨系统配置提升使用 `image-web` 协调的 `prepare -> commit -> ack` 协议 | `image-web` 分配双方共用的递增 revision；每端只保证本地事务原子，摘要、nonce、持久化回执和启动对账保证幂等恢复与最终一致，禁止宣称分布式原子 |
+| D-058 | 集成生命周期、候选阶段、可用性、管理员暂停和 break-glass 是五个正交状态维度 | 候选失败、自动恢复或恢复令牌状态不能覆盖当前配置或管理员主动暂停 |
+| D-059 | `image-recovery` 只存在于显式 `recovery` Compose profile 且 `restart: "no"` | 普通启动、重启和 1Panel 重新部署不得创建恢复容器或签发令牌 |
+| D-060 | 唯一主验收入口为可重复的 `bun run test:acceptance` 全栈流程 | 固定 rc.20、两套独立 DB/Redis、确定性图片/计费、角色/Token/模型种子和 Playwright 必须由一个命令拉起并验收 |
+| D-061 | New API 候选通过自己的 durable offer outbox 向 Svelte 候选公网 origin 投递不含密钥的 HMAC manifest | 让两个独立管理页可靠发现同一候选；投递失败只保留草稿并重试，绝不启用流量 |
+| D-062 | 初始化/恢复令牌只交换各自短期、CSRF 保护的受限会话 | token 一次消费、fragment 传递恢复 token、commit decision 后 setup 410，避免令牌泄漏和普通 session 越权 |
+| D-063 | 模型同步采用 preview/apply CAS，模型 readiness 用带 TTL 的 durable HMAC outbox 推送 | 用户入口对缺失/过期状态 fail closed，管理员始终可修复；同步不覆盖或删除已审阅能力 |
 
 ## 作为实现基线的技术决策
 
@@ -50,7 +78,7 @@
 | --- | --- |
 | T-001 | SvelteKit 使用 Node adapter，同时承载页面和同源 API |
 | T-002 | BullMQ 和独立 Redis 负责队列；PostgreSQL 是任务状态的最终事实来源 |
-| T-003 | Worker 启动时把遗留 `processing` 转为 `uncertain`，并重新投递缺失的 `queued` 任务 |
+| T-003 | Worker 启动时按 dispatch fence 恢复遗留 `processing`，并重新投递缺失的 `queued` 任务 | 无 fence 安全回队、无 fence provisional attempt 记非预算 `not_forwarded`、只有已提交 fence 转 `uncertain` |
 | T-004 | 生成文件存储在独立持久化卷，通过数据库中的不可预测 ID 寻址 |
 | T-005 | 每张输出默认预留 50 MiB，模型目录可以覆盖 |
 | T-006 | New API 内部接口使用请求体摘要、时间戳、nonce 和 HMAC 验证服务身份 |
@@ -60,7 +88,7 @@
 | T-010 | 每次上游调用单独保存 `job_attempts`，计费按 attempt 的 request_id 汇总 consume/refund |
 | T-011 | BullMQ/Redis 提供跨 Worker 副本的队列级全局并发限制 |
 | T-012 | 跨子域退出使用固定顶层导航，不使用 CORS fetch 或任意 return URL |
-| T-013 | New API 文生图开关和 Svelte URL 通过专用 Root 接口原子保存 |
+| T-013 | New API 文生图开关通过专用 Root 事务保存；Svelte URL 先保存候选，ACK 后再本地原子切换当前指针 |
 | T-014 | New API 内部接口使用独立的 HMAC 后限流，不共享浏览器全局限流预算 |
 | T-015 | 上传文件保持 10 MiB 限制；生成结果和任意单个存储对象采用 100 MiB 防资源耗尽硬上限，配额仍按实际字节结算 |
 | T-016 | 生产文件卷根必须显式配置、预先存在且权限为 `0700`，只允许受控的 image-web/image-worker 同 UID 写入 |
@@ -76,6 +104,7 @@
 | P-003 | 备份配置 UI | 等备份模块范围确定后一起设计 |
 | P-004 | 独立内容审核服务 | 预留集成边界，不在首期实现 |
 | P-005 | 公开分享或匿名访问 | 没有排期，默认禁止 |
+| P-006 | Web/Worker 服务密钥替换与在线轮换 | 首期只实现首次生成、配对、隔离存储和故障关闭；配对后 API 显式拒绝密钥字段，候选密钥、双密钥宽限和切换协议后续再设计 |
 
 ## 变更决策时保留兼容性
 

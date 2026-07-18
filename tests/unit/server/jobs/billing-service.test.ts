@@ -13,8 +13,8 @@ const requestId = 'img_44444444-4444-4444-8444-444444444444';
 
 function fixture(overrides: Partial<BillingSyncServiceOptions> = {}) {
 	const database = {
-		query: vi.fn(async (): Promise<{ rows: { value: unknown }[] }> => ({
-			rows: [{ value: 'http://new-api:3000' }]
+		query: vi.fn(async (): Promise<{ rows: { revision: unknown; value: unknown }[] }> => ({
+			rows: [{ revision: '9', value: 'http://new-api:3000' }]
 		}))
 	};
 	const repository = {
@@ -83,9 +83,9 @@ describe('BillingSyncService', () => {
 		});
 
 		expect(current.database.query).toHaveBeenCalledWith(
-			expect.stringContaining("key = 'new_api_internal_url'")
+			expect.stringContaining('current_integration_configuration')
 		);
-		expect(current.options.workerClientFor).toHaveBeenCalledWith('http://new-api:3000');
+		expect(current.options.workerClientFor).toHaveBeenCalledWith('http://new-api:3000', 9);
 		expect(current.repository.claimBilling).toHaveBeenCalledWith(
 			expect.objectContaining({ leaseId })
 		);
@@ -212,7 +212,7 @@ describe('BillingSyncService', () => {
 		'does not lease billing work when the current database URL is invalid: %s',
 		async (value) => {
 			const current = fixture();
-			current.database.query.mockResolvedValueOnce({ rows: [{ value }] });
+			current.database.query.mockResolvedValueOnce({ rows: [{ revision: '9', value }] });
 
 			await expect(current.service.runOnce()).resolves.toMatchObject({
 				claimed: 0,
@@ -225,8 +225,8 @@ describe('BillingSyncService', () => {
 
 	it('runs completion-based periodic cycles without overlap and stops cleanly', async () => {
 		let release!: () => void;
-		const blocked = new Promise<{ rows: { value: string }[] }>((resolve) => {
-			release = () => resolve({ rows: [{ value: 'http://new-api:3000' }] });
+		const blocked = new Promise<{ rows: { revision: string; value: string }[] }>((resolve) => {
+			release = () => resolve({ rows: [{ revision: '9', value: 'http://new-api:3000' }] });
 		});
 		const current = fixture();
 		current.database.query.mockImplementationOnce(() => blocked);

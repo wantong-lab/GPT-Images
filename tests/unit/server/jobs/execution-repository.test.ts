@@ -51,11 +51,35 @@ function queuedJobRow() {
 	};
 }
 
+function integrationGateRow(
+	overrides: Partial<{
+		availability: 'available' | 'unavailable' | 'unknown';
+		availability_epoch: string;
+		current_revision: string | null;
+		generation_service_paused: boolean;
+		lifecycle: 'paired' | 'unconfigured';
+		worker_url: string | null;
+	}> = {}
+) {
+	return {
+		availability: 'available' as const,
+		availability_epoch: '7',
+		current_revision: '3',
+		generation_service_paused: false,
+		lifecycle: 'paired' as const,
+		worker_url: 'http://new-api-internal:3000',
+		...overrides
+	};
+}
+
 describe('ExecutionRepository', () => {
 	it('takes claim locks before reading the database clock and starts a full lease from that time', async () => {
 		const database = fakeDatabase((sql, values) => {
 			if (sql === 'BEGIN' || sql === 'COMMIT') return {};
 			if (sql.includes('SELECT user_id FROM image_jobs')) return { rows: [{ user_id: userId }] };
+			if (sql.includes('FROM integration_control AS control')) {
+				return { rows: [integrationGateRow()] };
+			}
 			if (sql.includes('pg_advisory_xact_lock') && values?.includes('image-job-global-claim')) return {};
 			if (sql.includes('pg_advisory_xact_lock') && values?.includes('image-job-user:')) return {};
 			if (sql.includes('FROM image_jobs j') && sql.includes('FOR UPDATE OF j')) {
@@ -64,8 +88,6 @@ describe('ExecutionRepository', () => {
 			if (sql.includes('FROM app_settings')) {
 				return {
 					rows: [
-						{ key: 'generation_service_paused', value: false },
-						{ key: 'new_api_internal_url', value: 'http://new-api-internal:3000' },
 						{ key: 'per_user_running_limit', value: 1 },
 						{ key: 'worker_concurrency', value: 4 }
 					]
@@ -87,7 +109,9 @@ describe('ExecutionRepository', () => {
 
 		await expect(repository.claim({ jobId, leaseDurationMs: 120_000, leaseId })).resolves.toMatchObject({
 			job: {
+				availabilityEpoch: 7,
 				id: jobId,
+				integrationRevision: 3,
 				newApiInternalUrl: 'http://new-api-internal:3000',
 				newApiUserId: 42,
 				status: 'processing',
@@ -100,6 +124,9 @@ describe('ExecutionRepository', () => {
 		const calls = database.query.mock.calls;
 		const sql = calls.map(([statement]) => statement.replace(/\s+/g, ' ').trim());
 		const globalLock = calls.findIndex(([, values]) => values?.includes('image-job-global-claim'));
+		const integrationLock = sql.findIndex((statement) =>
+			statement.includes('FROM integration_control AS control')
+		);
 		const userLock = calls.findIndex(([, values]) => values?.includes('image-job-user:'));
 		const rowLock = sql.findIndex((statement) => statement.includes('FOR UPDATE OF j'));
 		const databaseClock = sql.findIndex(
@@ -108,7 +135,8 @@ describe('ExecutionRepository', () => {
 		const processingUpdate = sql.findIndex(
 			(statement) => statement.startsWith('UPDATE image_jobs') && statement.includes("status = 'processing'")
 		);
-		expect(globalLock).toBeGreaterThan(-1);
+		expect(integrationLock).toBeGreaterThan(-1);
+		expect(integrationLock).toBeLessThan(globalLock);
 		expect(globalLock).toBeLessThan(userLock);
 		expect(userLock).toBeLessThan(rowLock);
 		expect(rowLock).toBeLessThan(databaseClock);
@@ -199,18 +227,11 @@ describe('ExecutionRepository', () => {
 		const database = fakeDatabase((sql) => {
 			if (sql === 'BEGIN' || sql === 'COMMIT') return {};
 			if (sql.includes('SELECT user_id FROM image_jobs')) return { rows: [{ user_id: userId }] };
+			if (sql.includes('FROM integration_control AS control')) {
+				return { rows: [integrationGateRow({ generation_service_paused: true })] };
+			}
 			if (sql.includes('pg_advisory_xact_lock')) return {};
 			if (sql.includes('FROM image_jobs j') && sql.includes('FOR UPDATE OF j')) return { rows: [queuedJobRow()] };
-			if (sql.includes('FROM app_settings')) {
-				return {
-					rows: [
-						{ key: 'generation_service_paused', value: true },
-						{ key: 'new_api_internal_url', value: 'http://new-api-internal:3000' },
-						{ key: 'per_user_running_limit', value: 1 },
-						{ key: 'worker_concurrency', value: 4 }
-					]
-				};
-			}
 			throw new Error(`Unexpected SQL: ${sql}`);
 		});
 		const repository = new ExecutionRepository(database.pool as never, { now: () => now });
@@ -221,31 +242,143 @@ describe('ExecutionRepository', () => {
 		expect(database.query.mock.calls.some(([sql]) => String(sql).startsWith('UPDATE image_jobs'))).toBe(false);
 	});
 
-	it('keeps a queued job untouched when the managed New API internal URL is missing', async () => {
+	it('marks a queued job deferred when the acknowledged Worker URL is missing', async () => {
 		const database = fakeDatabase((sql) => {
 			if (sql === 'BEGIN' || sql === 'COMMIT') return {};
 			if (sql.includes('SELECT user_id FROM image_jobs')) return { rows: [{ user_id: userId }] };
+			if (sql.includes('FROM integration_control AS control')) {
+				return { rows: [integrationGateRow({ worker_url: null })] };
+			}
 			if (sql.includes('pg_advisory_xact_lock')) return {};
 			if (sql.includes('FROM image_jobs j') && sql.includes('FOR UPDATE OF j')) return { rows: [queuedJobRow()] };
-			if (sql.includes('FROM app_settings')) {
-				return {
-					rows: [
-						{ key: 'generation_service_paused', value: false },
-						{ key: 'new_api_internal_url', value: null },
-						{ key: 'per_user_running_limit', value: 1 },
-						{ key: 'worker_concurrency', value: 4 }
-					]
-				};
-			}
+			if (sql.startsWith('UPDATE image_jobs') && sql.includes('deferred_reason')) return { rowCount: 1 };
 			throw new Error(`Unexpected SQL: ${sql}`);
 		});
 		const repository = new ExecutionRepository(database.pool as never, { now: () => now });
 
 		await expect(repository.claim({ jobId, leaseDurationMs: 120_000, leaseId })).resolves.toEqual({
-			kind: 'paused'
+			kind: 'integration_unavailable'
 		});
-		expect(database.query.mock.calls.some(([sql]) => String(sql).startsWith('UPDATE image_jobs'))).toBe(false);
+		expect(
+			database.query.mock.calls.some(([sql]) => String(sql).includes("deferred_reason = 'integration_unavailable'"))
+		).toBe(true);
 	});
+
+	it('does not requeue a duplicate start when the job already has an active attempt', async () => {
+		const database = fakeDatabase((sql) => {
+			if (sql === 'BEGIN' || sql === 'COMMIT') return {};
+			if (sql.includes('SELECT user_id FROM image_jobs')) return { rows: [{ user_id: userId }] };
+			if (sql.includes('FROM integration_control AS control')) {
+				return {
+					rows: [integrationGateRow({ availability: 'unavailable', availability_epoch: '8' })]
+				};
+			}
+			if (sql.includes('pg_advisory_xact_lock')) return {};
+			if (sql.includes('FROM image_jobs j') && sql.includes('FOR UPDATE OF j')) {
+				return {
+					rows: [
+						{
+							...queuedJobRow(),
+							lease_expires_at: new Date(now.getTime() + 120_000),
+							status: 'processing',
+							worker_lease_id: leaseId
+						}
+					]
+				};
+			}
+			if (sql.includes("FROM job_attempts WHERE job_id") && sql.includes("status = 'started'")) {
+				return { rows: [{ active: 1 }] };
+			}
+			throw new Error(`Unexpected SQL: ${sql}`);
+		});
+		const repository = new ExecutionRepository(database.pool as never, { now: () => now });
+
+		await expect(
+			repository.startAttempt({
+				attemptId,
+				availabilityEpoch: 7,
+				integrationRevision: 3,
+				jobId,
+				leaseId,
+				requestId: 'img_77777777-7777-4777-8777-777777777777'
+			})
+		).resolves.toEqual({ kind: 'stale' });
+		expect(
+			database.query.mock.calls.some(([sql]) =>
+				String(sql).replace(/\s+/g, ' ').trim().startsWith('UPDATE image_jobs SET status = \'queued\'')
+			)
+		).toBe(false);
+	});
+
+	it.each([
+		{
+			deferredReason: 'integration_unavailable',
+			gate: { availability_epoch: '8' },
+			reason: 'integration_unavailable'
+		},
+		{
+			deferredReason: null,
+			gate: { generation_service_paused: true },
+			reason: 'paused'
+		}
+	] as const)(
+		'requeues an undispatched not-forwarded attempt when its gate is $reason',
+		async ({ deferredReason, gate, reason }) => {
+			const database = fakeDatabase((sql, values) => {
+				if (sql === 'BEGIN' || sql === 'COMMIT') return {};
+				if (sql.includes('SELECT user_id FROM image_jobs')) return { rows: [{ user_id: userId }] };
+				if (sql.includes('FROM integration_control AS control')) {
+					return { rows: [integrationGateRow(gate)] };
+				}
+				if (sql.includes('pg_advisory_xact_lock')) return {};
+				if (sql.includes('FROM image_jobs j') && sql.includes('FOR UPDATE OF j')) {
+					return {
+						rows: [
+							{
+								...queuedJobRow(),
+								lease_expires_at: new Date(now.getTime() + 120_000),
+								status: 'processing',
+								worker_lease_id: leaseId
+							}
+						]
+					};
+				}
+				if (sql.includes('FROM job_attempts') && sql.includes('WHERE id = $1 AND job_id = $2')) {
+					return {
+						rows: [
+							{
+								attempt_number: 1,
+								availability_epoch: '7',
+								id: attemptId,
+								integration_revision: '3',
+								request_dispatched_at: null,
+								request_id: 'img_77777777-7777-4777-8777-777777777777',
+								retry_budget_consumed: false,
+								status: 'started'
+							}
+						]
+					};
+				}
+				if (sql.startsWith('UPDATE job_attempts')) return { rowCount: 1 };
+				if (sql.startsWith('UPDATE image_jobs') && sql.includes("SET status = 'queued'")) {
+					expect(values?.[2]).toBe(deferredReason);
+					return { rowCount: 1 };
+				}
+				throw new Error(`Unexpected SQL: ${sql}`);
+			});
+			const repository = new ExecutionRepository(database.pool as never, { now: () => now });
+
+			await expect(
+				repository.settleNotForwarded({
+					attemptId,
+					errorCode: 'NEW_API_UNREACHABLE',
+					httpStatus: null,
+					jobId,
+					leaseId
+				})
+			).resolves.toEqual({ kind: 'deferred', reason });
+		}
+	);
 
 	it('validates identifiers, request IDs and lease durations before opening a database connection', async () => {
 		const connect = vi.fn();
@@ -255,7 +388,14 @@ describe('ExecutionRepository', () => {
 			ExecutionRepositoryError
 		);
 		await expect(
-			repository.startAttempt({ attemptId, jobId, leaseId, requestId: 'short' })
+			repository.startAttempt({
+				attemptId,
+				availabilityEpoch: 7,
+				integrationRevision: 3,
+				jobId,
+				leaseId,
+				requestId: 'short'
+			})
 		).rejects.toBeInstanceOf(ExecutionRepositoryError);
 		await expect(
 			repository.retryNotForwarded({

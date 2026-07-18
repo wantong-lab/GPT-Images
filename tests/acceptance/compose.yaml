@@ -1,0 +1,22 @@
+services:
+  acceptance-pairing-smoke:
+    image: node:22.12-bookworm-slim
+    profiles: [acceptance]
+    command: ["node", "/tests/pairing-agent-smoke.mjs"]
+    environment:
+      PAIRING_AGENT_URL: http://image-pairing-agent:3100
+      PAIRING_KEY_DIR: /keys/pairing
+      WEB_KEY_FILE: /keys/web/image_sso_hmac
+      WORKER_KEY_FILE: /keys/worker/image_worker_hmac
+    volumes:
+      - ./tests/acceptance:/tests:ro
+      - image-service-key-web:/keys/web:ro
+      - image-service-key-worker:/keys/worker:ro
+      - image-service-key-pairing:/keys/pairing
+    depends_on:
+      image-key-init:
+        condition: service_completed_successfully
+      image-pairing-agent:
+        condition: service_healthy
+    networks: [image-private]
+    restart: "no"

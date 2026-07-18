@@ -19,7 +19,7 @@ function config(overrides: Partial<AppConfig> = {}): AppConfig {
 }
 
 function poolWithSetting(value: unknown) {
-	const query = vi.fn().mockResolvedValue({ rows: [{ value }] });
+	const query = vi.fn().mockResolvedValue({ rows: [{ revision: '3', url: value }] });
 	return { pool: { query } as unknown as Pool, query };
 }
 
@@ -34,10 +34,7 @@ describe('Token runtime', () => {
 		'fails closed when the persisted New API internal URL is missing or unsafe: %s',
 		async (value) => {
 			const { pool, query } = poolWithSetting(value);
-			const runtime = createTokenRuntime(
-				config({ newApiBootstrapInternalUrl: 'http://bootstrap-new-api:3000' }),
-				pool
-			);
+			const runtime = createTokenRuntime(config(), pool);
 
 			await expect(runtime.service.listTokens(7)).rejects.toMatchObject({
 				code: 'TOKEN_SERVICE_UNAVAILABLE',

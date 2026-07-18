@@ -4,6 +4,7 @@ import { withTransaction } from '../db/transaction';
 import { modelCapabilitiesSchema, modelIdSchema } from '../token/model-capabilities';
 import type {
 	AdminModel,
+	AdminIntegrationAddressesResponse,
 	AdminSettingKey,
 	AdminUserQuotaResponse
 } from './types';
@@ -23,6 +24,13 @@ export class AdminResourceNotFoundError extends Error {
 	constructor() {
 		super('Admin resource was not found');
 		this.name = 'AdminResourceNotFoundError';
+	}
+}
+
+export class AdminIntegrationConflictError extends Error {
+	constructor() {
+		super('Integration address candidate changed or is frozen');
+		this.name = 'AdminIntegrationConflictError';
 	}
 }
 
@@ -69,6 +77,16 @@ interface QuotaRow {
 	status: number;
 	user_id: string;
 	username: string;
+}
+
+interface IntegrationAddressesRow {
+	availability: AdminIntegrationAddressesResponse['availability'];
+	candidate_phase: AdminIntegrationAddressesResponse['candidate_phase'];
+	current_candidate_version: string;
+	current_revision: string | null;
+	public_url: string | null;
+	web_url: string | null;
+	worker_url: string | null;
 }
 
 function safeBigInt(value: string | number | bigint, field: string): bigint {
@@ -146,6 +164,19 @@ function quotaFromRow(row: QuotaRow): AdminUserQuotaResponse {
 	};
 }
 
+function integrationAddressesFromRow(row: IntegrationAddressesRow): AdminIntegrationAddressesResponse {
+	return {
+		availability: row.availability,
+		candidate_phase: row.candidate_phase,
+		candidate_version: safeNumber(row.current_candidate_version, 'integration candidate version'),
+		current_revision:
+			row.current_revision === null ? null : safeNumber(row.current_revision, 'integration revision'),
+		new_api_public_url: row.public_url,
+		new_api_web_url: row.web_url,
+		new_api_worker_url: row.worker_url
+	};
+}
+
 async function lockUser(client: PoolClient, userId: string): Promise<void> {
 	await client.query(
 		`SELECT pg_advisory_xact_lock(
@@ -164,7 +195,7 @@ async function insertAudit(
 		before: Record<string, unknown>;
 		requestId: string;
 		targetId: string;
-		targetType: 'setting' | 'user';
+		targetType: 'integration' | 'setting' | 'user';
 	}
 ): Promise<void> {
 	await client.query(
@@ -233,7 +264,7 @@ export class AdminRepository {
 						[key, jsonValue(next), input.actorId]
 					);
 					await insertAudit(client, {
-						action: key === 'new_api_public_url' || key === 'new_api_internal_url' ? 'new_api_urls.update' : 'settings.update',
+						action: 'settings.update',
 						after: { value: next ?? null },
 						actorId: input.actorId,
 						before: { value: previous ?? null },
@@ -247,6 +278,108 @@ export class AdminRepository {
 			});
 		} catch (error) {
 			if (error instanceof AdminRepositoryError) throw error;
+			throw new AdminRepositoryError();
+		}
+	}
+
+	async getIntegrationAddresses(): Promise<AdminIntegrationAddressesResponse> {
+		try {
+			const result = await this.pool.query<IntegrationAddressesRow>(
+				`SELECT control.current_candidate_version::text, control.current_revision::text,
+				        control.candidate_phase, control.availability,
+				        candidate.public_url, candidate.web_url, candidate.worker_url
+				 FROM integration_control AS control
+				 LEFT JOIN integration_address_candidates AS candidate
+				   ON candidate.version = control.current_candidate_version
+				 WHERE control.singleton = true`
+			);
+			const row = result.rows[0];
+			if (!row) throw new AdminRepositoryError('Integration control row is unavailable');
+			return integrationAddressesFromRow(row);
+		} catch (error) {
+			if (error instanceof AdminRepositoryError) throw error;
+			throw new AdminRepositoryError();
+		}
+	}
+
+	async updateIntegrationAddresses(input: {
+		actorId: string;
+		expectedCandidateVersion: number;
+		publicUrl: string;
+		requestId: string;
+		webUrl: string;
+		workerUrl: string;
+	}): Promise<AdminIntegrationAddressesResponse> {
+		try {
+			return await withTransaction(this.pool, async (client) => {
+				const currentResult = await client.query<IntegrationAddressesRow>(
+					`SELECT control.current_candidate_version::text, control.current_revision::text,
+					        control.candidate_phase, control.availability,
+					        candidate.public_url, candidate.web_url, candidate.worker_url
+					 FROM integration_control AS control
+					 LEFT JOIN integration_address_candidates AS candidate
+					   ON candidate.version = control.current_candidate_version
+					 WHERE control.singleton = true
+					 FOR UPDATE OF control`
+				);
+				const currentRow = currentResult.rows[0];
+				if (!currentRow) throw new AdminRepositoryError('Integration control row is unavailable');
+				const current = integrationAddressesFromRow(currentRow);
+				if (current.candidate_version !== input.expectedCandidateVersion) {
+					throw new AdminIntegrationConflictError();
+				}
+				if (
+					current.candidate_phase === 'probing' ||
+					current.candidate_phase === 'prepared' ||
+					current.candidate_phase === 'committing' ||
+					current.candidate_phase === 'awaiting_ack'
+				) {
+					throw new AdminIntegrationConflictError();
+				}
+				const nextVersion = current.candidate_version + 1;
+				if (!Number.isSafeInteger(nextVersion)) throw new AdminRepositoryError('Candidate version exhausted');
+				await client.query(
+					`INSERT INTO integration_address_candidates
+					 (version, public_url, web_url, worker_url)
+					 VALUES ($1, $2, $3, $4)`,
+					[nextVersion, input.publicUrl, input.webUrl, input.workerUrl]
+				);
+				await client.query(
+					`UPDATE integration_control
+					 SET current_candidate_version = $1, candidate_phase = 'draft'
+					 WHERE singleton = true`,
+					[nextVersion]
+				);
+				await insertAudit(client, {
+					action: 'integration.addresses.update',
+					after: {
+						candidate_version: nextVersion,
+						public_url: input.publicUrl,
+						web_url: input.webUrl,
+						worker_url: input.workerUrl
+					},
+					actorId: input.actorId,
+					before: {
+						candidate_version: current.candidate_version,
+						public_url: current.new_api_public_url,
+						web_url: current.new_api_web_url,
+						worker_url: current.new_api_worker_url
+					},
+					requestId: input.requestId,
+					targetId: 'new-api-addresses',
+					targetType: 'integration'
+				});
+				return {
+					...current,
+					candidate_phase: 'draft',
+					candidate_version: nextVersion,
+					new_api_public_url: input.publicUrl,
+					new_api_web_url: input.webUrl,
+					new_api_worker_url: input.workerUrl
+				};
+			});
+		} catch (error) {
+			if (error instanceof AdminIntegrationConflictError || error instanceof AdminRepositoryError) throw error;
 			throw new AdminRepositoryError();
 		}
 	}

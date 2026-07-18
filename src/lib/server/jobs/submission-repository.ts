@@ -118,6 +118,7 @@ export type RetrySourcePreflightResult =
 export type SubmissionRepositoryErrorCode =
 	| 'COMMIT_OUTCOME_UNKNOWN'
 	| 'IDEMPOTENCY_CONFLICT'
+	| 'INTEGRATION_UNAVAILABLE'
 	| 'OUTPUT_LIMIT_EXCEEDED'
 	| 'POLICY_CHANGED'
 	| 'QUEUE_LIMIT_REACHED'
@@ -244,6 +245,14 @@ interface AdmissionInput {
 
 interface AdmissionResult {
 	reservationBytes: bigint;
+}
+
+interface IntegrationGateRow {
+	availability: 'available' | 'unavailable' | 'unknown';
+	availability_epoch: string;
+	current_revision: string | null;
+	generation_service_paused: boolean;
+	lifecycle: 'paired' | 'unconfigured';
 }
 
 interface CreatedJobRow {
@@ -419,6 +428,41 @@ async function lockGlobalRetryCopyGate(client: PoolClient): Promise<void> {
 	]);
 }
 
+async function lockSubmissionGate(client: PoolClient): Promise<IntegrationGateRow> {
+	const result = await client.query<IntegrationGateRow>(
+		`SELECT lifecycle, current_revision::text, availability,
+		        availability_epoch::text, generation_service_paused
+		 FROM integration_control
+		 WHERE singleton = true
+		 FOR SHARE`
+	);
+	const gate = result.rows[0];
+	if (!gate) throw unavailable(new Error('Integration control row is missing'));
+	if (!/^(?:0|[1-9]\d*)$/.test(gate.availability_epoch)) {
+		throw unavailable(new Error('Integration availability epoch is invalid'));
+	}
+	if (
+		gate.current_revision !== null &&
+		(!/^[1-9]\d*$/.test(gate.current_revision) || BigInt(gate.current_revision) > MAX_SAFE_BYTES)
+	) {
+		throw unavailable(new Error('Integration revision is invalid'));
+	}
+	return gate;
+}
+
+function requireSubmissionGate(gate: IntegrationGateRow): void {
+	if (
+		gate.lifecycle !== 'paired' ||
+		gate.current_revision === null ||
+		gate.availability !== 'available'
+	) {
+		throw repositoryError('INTEGRATION_UNAVAILABLE', 'New API integration is unavailable');
+	}
+	if (gate.generation_service_paused) {
+		throw repositoryError('SERVICE_PAUSED', 'Generation service is paused');
+	}
+}
+
 async function readRetrySource(
 	database: Pool | PoolClient,
 	userId: string,
@@ -503,8 +547,10 @@ function settingInteger(
 
 async function evaluateAdmission(
 	client: PoolClient,
-	input: AdmissionInput
+	input: AdmissionInput,
+	gate: IntegrationGateRow
 ): Promise<AdmissionResult> {
+	requireSubmissionGate(gate);
 	const profile = await client.query(
 		`SELECT id
 		 FROM user_profiles
@@ -547,17 +593,13 @@ async function evaluateAdmission(
 		 FOR SHARE`,
 		[[
 			'default_quota_bytes',
-			'generation_service_paused',
 			'max_outputs_per_job',
 			'per_user_queued_limit',
 			'per_user_running_limit'
 		]]
 	);
 	const settings = new Map(settingsResult.rows.map((row) => [row.key, row.value]));
-	if (settings.size !== 5) throw policyChanged('Submission settings are incomplete');
-	if (settings.get('generation_service_paused') !== false) {
-		throw repositoryError('SERVICE_PAUSED', 'Generation service is paused');
-	}
+	if (settings.size !== 4) throw policyChanged('Submission settings are incomplete');
 	const queuedLimit = settingInteger(settings, 'per_user_queued_limit', 0);
 	settingInteger(settings, 'per_user_running_limit', 0);
 	const maximumOutputs = settingInteger(settings, 'max_outputs_per_job', 1);
@@ -765,6 +807,7 @@ export class SubmissionRepository {
 		const duration = retrySourceLeaseDuration(input.leaseDurationMs);
 		try {
 			return await withTransaction(this.pool, async (client) => {
+				const integrationGate = await lockSubmissionGate(client);
 				await lockSubmissionUser(client, userId);
 				const existing = await readRetryIdempotency(
 					client,
@@ -793,7 +836,7 @@ export class SubmissionRepository {
 					requestedOutputs: source.requestedOutputs,
 					temporaryBytes,
 					userId
-				});
+				}, integrationGate);
 				await lockGlobalRetryCopyGate(client);
 				const pruneNow = checkedNow(this.now);
 				// Deleting every expired row fences a concurrent renewal at the row lock:
@@ -1038,6 +1081,7 @@ export class SubmissionRepository {
 		input: SubmitImageJobInput,
 		prepared: ReturnType<typeof checkedInput>
 	): Promise<SubmissionResult> {
+		const integrationGate = await lockSubmissionGate(client);
 		await lockSubmissionUser(client, input.userId);
 
 		const profile = await client.query(
@@ -1108,7 +1152,7 @@ export class SubmissionRepository {
 			requestedOutputs: input.requestedOutputs,
 			temporaryBytes: prepared.temporaryBytes,
 			userId: input.userId
-		});
+		}, integrationGate);
 
 		const insertResult = await client.query<CreatedJobRow>(
 			`INSERT INTO image_jobs

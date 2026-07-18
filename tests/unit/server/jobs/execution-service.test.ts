@@ -8,6 +8,8 @@ import {
 } from '$lib/server/jobs/execution-service';
 import {
 	ExecutionRepositoryError,
+	type MarkDispatchedResult,
+	type StartAttemptResult,
 	type SettlementResult
 } from '$lib/server/jobs/execution-repository';
 import { ImageRelayError } from '$lib/server/new-api/image-client';
@@ -23,8 +25,10 @@ const userId = '33333333-3333-4333-8333-333333333333';
 function claimedJob() {
 	return {
 		attemptCount: 0,
+		availabilityEpoch: 7,
 		id: jobId,
 		inputs: [],
+		integrationRevision: 3,
 		leaseExpiresAt: new Date(Date.now() + 120_000),
 		leaseId,
 		mode: 'generation' as const,
@@ -45,7 +49,7 @@ function dependencies(overrides: Partial<ExecutionServiceDependencies> = {}) {
 	const repository = {
 		claim: vi.fn(async () => ({ job: claimedJob(), kind: 'claimed' as const, leaseId })),
 		heartbeat: vi.fn(async () => true),
-		markDispatched: vi.fn(async () => true),
+		markDispatched: vi.fn(async (): Promise<MarkDispatchedResult> => ({ kind: 'dispatched' })),
 		retryNotForwarded: vi.fn(async (input) => ({
 			attempt: {
 				id: input.nextAttempt.attemptId,
@@ -57,13 +61,17 @@ function dependencies(overrides: Partial<ExecutionServiceDependencies> = {}) {
 		settle: vi.fn(
 			async (input): Promise<SettlementResult> => ({ kind: 'settled', status: input.status })
 		),
-		settleNotForwarded: vi.fn(async () => ({ kind: 'settled' as const, status: 'failed' as const })),
-		startAttempt: vi.fn(async (input) => ({
-			attemptNumber: 1,
-			id: input.attemptId,
-			kind: 'started' as const,
-			requestId: input.requestId
-		}))
+		settleNotForwarded: vi.fn(
+			async (): Promise<SettlementResult> => ({ kind: 'settled', status: 'failed' })
+		),
+		startAttempt: vi.fn(
+			async (input): Promise<StartAttemptResult> => ({
+				attemptNumber: 1,
+				id: input.attemptId,
+				kind: 'started',
+				requestId: input.requestId
+			})
+		)
 		};
 		const imageClient = {
 			generate: vi.fn(async (input, consume, beforeDispatch) => {
@@ -116,6 +124,9 @@ describe('ImageExecutionService', () => {
 		});
 
 		await expect(service.execute(jobId)).resolves.toEqual({ kind: 'completed', status: 'succeeded' });
+		expect(fixture.repository.startAttempt).toHaveBeenCalledWith(
+			expect.objectContaining({ availabilityEpoch: 7, integrationRevision: 3, jobId })
+		);
 		expect(fixture.repository.markDispatched).toHaveBeenCalledTimes(1);
 		expect(fixture.imageClient.generate).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -134,6 +145,63 @@ describe('ImageExecutionService', () => {
 			})
 		);
 		expect(JSON.stringify(fixture.repository.settle.mock.calls)).not.toContain('sk-worker-secret');
+	});
+
+	it.each(['integration_unavailable', 'paused'] as const)(
+		'preserves a queued result when an unforwarded failure is deferred by %s',
+		async (reason) => {
+			const fixture = dependencies();
+			fixture.repository.settleNotForwarded.mockResolvedValueOnce({
+				kind: 'deferred',
+				reason
+			});
+			fixture.imageClient.generate.mockRejectedValueOnce(
+				new ImageRelayError({
+					code: 'NEW_API_UNREACHABLE',
+					kind: 'not_forwarded',
+					requestId: 'img_11111111-1111-4111-8111-111111111111'
+				})
+			);
+			const service = new ImageExecutionService(fixture.dependencies, {
+				heartbeatIntervalMs: 30_000,
+				leaseId: () => leaseId
+			});
+
+			await expect(service.execute(jobId)).resolves.toEqual({
+				kind: 'deferred',
+				reason
+			});
+			expect(fixture.repository.settle).not.toHaveBeenCalled();
+		}
+	);
+
+	it('returns a deferred result when the integration fence closes before transport', async () => {
+		const fixture = dependencies();
+		fixture.repository.markDispatched.mockResolvedValueOnce({ kind: 'integration_unavailable' });
+		const service = new ImageExecutionService(fixture.dependencies, {
+			heartbeatIntervalMs: 30_000,
+			leaseId: () => leaseId
+		});
+
+		await expect(service.execute(jobId)).resolves.toEqual({
+			kind: 'deferred',
+			reason: 'integration_unavailable'
+		});
+		expect(fixture.repository.settle).not.toHaveBeenCalled();
+		expect(fixture.repository.retryNotForwarded).not.toHaveBeenCalled();
+	});
+
+	it('does not create transport work when attempt creation observes a stale gate', async () => {
+		const fixture = dependencies();
+		fixture.repository.startAttempt.mockResolvedValueOnce({ kind: 'paused' });
+		const service = new ImageExecutionService(fixture.dependencies, {
+			heartbeatIntervalMs: 30_000,
+			leaseId: () => leaseId
+		});
+
+		await expect(service.execute(jobId)).resolves.toEqual({ kind: 'deferred', reason: 'paused' });
+		expect(fixture.workerClient.withTokenKey).not.toHaveBeenCalled();
+		expect(fixture.imageClient.generate).not.toHaveBeenCalled();
 	});
 
 	it('deletes a late successful output before cancellation settlement', async () => {

@@ -10,6 +10,7 @@ const MAX_SCAN_LIMIT = 1_000;
 const MAX_OUTPUT_BYTES = 100 * 1024 * 1024;
 const MAX_OUTPUT_PIXELS = 25_000_000;
 const MAX_DB_BIGINT = 9_223_372_036_854_775_807n;
+const MAX_AUDIT_ATTEMPT_NUMBER = 32_767;
 const USER_JOB_LOCK_NAMESPACE = 'image-job-user:';
 const GLOBAL_CLAIM_LOCK_NAMESPACE = 'image-job-global-claim';
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -59,8 +60,10 @@ export interface ExecutionInputFile {
 
 export interface ClaimedExecutionJob {
 	attemptCount: number;
+	availabilityEpoch: number;
 	id: string;
 	inputs: ExecutionInputFile[];
+	integrationRevision: number;
 	leaseExpiresAt: Date;
 	leaseId: string;
 	mode: 'edit' | 'generation';
@@ -78,7 +81,9 @@ export interface ClaimedExecutionJob {
 
 export type ClaimExecutionResult =
 	| Readonly<{ job: ClaimedExecutionJob; kind: 'claimed'; leaseId: string }>
-	| Readonly<{ kind: 'global_limit' | 'missing' | 'paused' | 'user_limit' }>
+	| Readonly<{
+			kind: 'global_limit' | 'integration_unavailable' | 'missing' | 'paused' | 'user_limit';
+	  }>
 	| Readonly<{ kind: 'not_queued'; status: ExecutionJobStatus }>;
 
 export interface ClaimExecutionInput {
@@ -89,6 +94,8 @@ export interface ClaimExecutionInput {
 
 export interface StartAttemptInput {
 	attemptId: string;
+	availabilityEpoch: number;
+	integrationRevision: number;
 	jobId: string;
 	leaseId: string;
 	requestId: string;
@@ -96,7 +103,11 @@ export interface StartAttemptInput {
 
 export type StartAttemptResult =
 	| Readonly<{ attemptNumber: number; id: string; kind: 'started'; requestId: string }>
-	| Readonly<{ kind: 'attempt_limit' | 'stale' }>;
+	| Readonly<{ kind: 'attempt_limit' | 'integration_unavailable' | 'paused' | 'stale' }>;
+
+export type MarkDispatchedResult = Readonly<{
+	kind: 'dispatched' | 'integration_unavailable' | 'paused' | 'stale';
+}>;
 
 export interface RetryNotForwardedInput {
 	attemptId: string;
@@ -112,6 +123,7 @@ export type RetryNotForwardedResult =
 	| Readonly<{ attempt: { id: string; number: number; requestId: string }; kind: 'retried' }>
 	| Readonly<{ kind: 'cancelled' }>
 	| Readonly<{ kind: 'exhausted' }>
+	| Readonly<{ kind: 'integration_unavailable' | 'paused' }>
 	| Readonly<{ kind: 'stale' }>;
 
 export interface SettleNotForwardedInput {
@@ -153,6 +165,7 @@ export interface SettleExecutionInput {
 export type SettlementResult =
 	| Readonly<{ kind: 'already_terminal'; status: TerminalExecutionJobStatus }>
 	| Readonly<{ kind: 'cancel_requested' }>
+	| Readonly<{ kind: 'deferred'; reason: 'integration_unavailable' | 'paused' }>
 	| Readonly<{ kind: 'stale' }>
 	| Readonly<{ kind: 'settled'; status: TerminalExecutionJobStatus }>;
 
@@ -256,11 +269,34 @@ interface CountRow {
 
 interface AttemptRow {
 	attempt_number: number;
+	availability_epoch: string | null;
 	id: string;
+	integration_revision: string | null;
 	request_dispatched_at: Date | null;
 	request_id: string | null;
+	retry_budget_consumed: boolean;
 	status: 'failed' | 'not_forwarded' | 'started' | 'succeeded' | 'uncertain';
 }
+
+interface IntegrationGateRow {
+	availability: 'available' | 'unavailable' | 'unknown';
+	availability_epoch: string;
+	current_revision: string | null;
+	generation_service_paused: boolean;
+	lifecycle: 'paired' | 'unconfigured';
+	worker_url: string | null;
+}
+
+interface IntegrationGate {
+	availability: IntegrationGateRow['availability'];
+	availabilityEpoch: number;
+	currentRevision: number | null;
+	paused: boolean;
+	workerUrl: string | null;
+	lifecycle: IntegrationGateRow['lifecycle'];
+}
+
+type GateDeferral = 'integration_unavailable' | 'paused';
 
 interface AccountRow {
 	reserved_bytes: string;
@@ -401,6 +437,11 @@ function parseSafeInteger(value: string, field: string): number {
 	return Number(parsed);
 }
 
+function assertSafeInteger(value: number, field: string, minimum: number): number {
+	if (!Number.isSafeInteger(value) || value < minimum) throw invalid(`${field} is invalid`);
+	return value;
+}
+
 function settingInteger(settings: Map<string, unknown>, key: string, minimum: number): number {
 	const value = settings.get(key);
 	if (!Number.isSafeInteger(value) || (value as number) < minimum) throw invariant(`${key} is invalid`);
@@ -425,6 +466,24 @@ function normalizedInternalUrl(value: unknown): string | null {
 	} catch {
 		return null;
 	}
+}
+
+function gateDeferral(
+	gate: IntegrationGate,
+	expected?: Readonly<{ availabilityEpoch: number; integrationRevision: number }>
+): GateDeferral | null {
+	if (
+		gate.lifecycle !== 'paired' ||
+		gate.currentRevision === null ||
+		gate.availability !== 'available' ||
+		gate.workerUrl === null ||
+		(expected !== undefined &&
+			(gate.currentRevision !== expected.integrationRevision ||
+				gate.availabilityEpoch !== expected.availabilityEpoch))
+	) {
+		return 'integration_unavailable';
+	}
+	return gate.paused ? 'paused' : null;
 }
 
 function parseParams(value: unknown): Readonly<Record<string, unknown>> {
@@ -574,6 +633,75 @@ export class ExecutionRepository {
 		return result.rows[0]?.user_id ?? null;
 	}
 
+	private async lockIntegrationGate(client: PoolClient): Promise<IntegrationGate> {
+		const result = await client.query<IntegrationGateRow>(
+			`SELECT control.lifecycle, control.current_revision::text, control.availability,
+			        control.availability_epoch::text, control.generation_service_paused,
+			        revision.worker_url
+			 FROM integration_control AS control
+			 LEFT JOIN integration_revisions AS revision
+			   ON revision.revision = control.current_revision AND revision.phase = 'acked'
+			 WHERE control.singleton = true
+			 FOR SHARE OF control`
+		);
+		const row = result.rows[0];
+		if (!row) throw invariant('integration control row is missing');
+		const currentRevision =
+			row.current_revision === null
+				? null
+				: parseSafeInteger(row.current_revision, 'integration revision');
+		if (currentRevision !== null && currentRevision < 1) {
+			throw invariant('integration revision is invalid');
+		}
+		return {
+			availability: row.availability,
+			availabilityEpoch: parseSafeInteger(row.availability_epoch, 'availability epoch'),
+			currentRevision,
+			lifecycle: row.lifecycle,
+			paused: row.generation_service_paused,
+			workerUrl: normalizedInternalUrl(row.worker_url)
+		};
+	}
+
+	private async nextAuditAttemptNumber(client: PoolClient, jobId: string): Promise<number> {
+		const result = await client.query<{ attempt_number: number }>(
+			`SELECT attempt_number
+			 FROM job_attempts
+			 WHERE job_id = $1
+			 ORDER BY attempt_number DESC
+			 LIMIT 1`,
+			[jobId]
+		);
+		const previous = result.rows[0]?.attempt_number ?? 0;
+		if (!Number.isSafeInteger(previous) || previous < 0 || previous >= MAX_AUDIT_ATTEMPT_NUMBER) {
+			throw invariant('attempt audit sequence is exhausted');
+		}
+		return previous + 1;
+	}
+
+	private async requeueOwnedJob(
+		client: PoolClient,
+		job: JobRow,
+		reason: 'integration_unavailable' | null
+	): Promise<boolean> {
+		if (!job.worker_lease_id || !job.lease_expires_at) return false;
+		const result = await client.query(
+			`UPDATE image_jobs
+			 SET status = 'queued',
+			     worker_lease_id = NULL,
+			     processing_started_at = NULL,
+			     lease_expires_at = NULL,
+			     finished_at = NULL,
+			     error_code = NULL,
+			     error_message = NULL,
+			     deferred_reason = $3
+			 WHERE id = $1 AND status = 'processing' AND worker_lease_id = $2
+			   AND lease_expires_at = $4 AND cancel_requested_at IS NULL`,
+			[job.id, job.worker_lease_id, reason, job.lease_expires_at]
+		);
+		return result.rowCount === 1;
+	}
+
 	private async lockGlobalClaim(client: PoolClient): Promise<void> {
 		await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [GLOBAL_CLAIM_LOCK_NAMESPACE]);
 	}
@@ -661,11 +789,23 @@ export class ExecutionRepository {
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobIdValue);
 			if (!userId) return { kind: 'missing' };
+			const integrationGate = await this.lockIntegrationGate(client);
 			await this.lockGlobalClaim(client);
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobIdValue);
 			if (!job) return { kind: 'missing' };
 			if (job.status !== 'queued') return { kind: 'not_queued', status: job.status };
+			const deferral = gateDeferral(integrationGate);
+			if (deferral === 'integration_unavailable') {
+				await client.query(
+					`UPDATE image_jobs
+					 SET deferred_reason = 'integration_unavailable'
+					 WHERE id = $1 AND status = 'queued'`,
+					[jobIdValue]
+				);
+				return { kind: deferral };
+			}
+			if (deferral === 'paused') return { kind: deferral };
 
 			const settingResult = await client.query<SettingRow>(
 				`SELECT key, value
@@ -673,18 +813,10 @@ export class ExecutionRepository {
 				 WHERE key = ANY($1::text[])
 				 ORDER BY key
 				 FOR SHARE`,
-				[[
-					'generation_service_paused',
-					'new_api_internal_url',
-					'per_user_running_limit',
-					'worker_concurrency'
-				]]
+				[['per_user_running_limit', 'worker_concurrency']]
 			);
 			const settings = new Map(settingResult.rows.map((row) => [row.key, row.value]));
-			if (settings.size !== 4) throw invariant('execution settings are incomplete');
-			if (settings.get('generation_service_paused') !== false) return { kind: 'paused' };
-			const newApiInternalUrl = normalizedInternalUrl(settings.get('new_api_internal_url'));
-			if (!newApiInternalUrl) return { kind: 'paused' };
+			if (settings.size !== 2) throw invariant('execution settings are incomplete');
 			const userLimit = settingInteger(settings, 'per_user_running_limit', 0);
 			const globalLimit = settingInteger(settings, 'worker_concurrency', 1);
 
@@ -714,7 +846,8 @@ export class ExecutionRepository {
 				     lease_expires_at = $4,
 				     finished_at = NULL,
 				     error_code = NULL,
-				     error_message = NULL
+				     error_message = NULL,
+				     deferred_reason = NULL
 				 WHERE id = $1 AND status = 'queued' AND cancel_requested_at IS NULL
 				 RETURNING lease_expires_at`,
 				[jobIdValue, leaseIdValue, now, leaseExpiresAt]
@@ -736,14 +869,16 @@ export class ExecutionRepository {
 			);
 			const claimed: ClaimedExecutionJob = {
 				attemptCount: job.attempt_count,
+				availabilityEpoch: integrationGate.availabilityEpoch,
 				id: job.id,
 				inputs: inputs.rows.map(mapInput),
+				integrationRevision: integrationGate.currentRevision!,
 				leaseExpiresAt: update.rows[0]?.lease_expires_at ?? leaseExpiresAt,
 				leaseId: leaseIdValue,
 				mode: job.mode,
 				model: job.model,
 				newApiUserId: parseSafeInteger(job.new_api_user_id, 'New API user ID'),
-				newApiInternalUrl,
+				newApiInternalUrl: integrationGate.workerUrl!,
 				params: parseParams(job.params),
 				prompt: job.prompt,
 				requestedOutputs: job.requested_outputs,
@@ -783,72 +918,146 @@ export class ExecutionRepository {
 
 	async startAttempt(input: StartAttemptInput): Promise<StartAttemptResult> {
 		const attemptId = assertUuid(input.attemptId, 'attemptId');
+		const availabilityEpoch = assertSafeInteger(input.availabilityEpoch, 'availabilityEpoch', 0);
+		const integrationRevision = assertSafeInteger(
+			input.integrationRevision,
+			'integrationRevision',
+			1
+		);
 		const jobId = assertUuid(input.jobId, 'jobId');
 		const leaseId = assertUuid(input.leaseId, 'leaseId');
 		const requestId = assertRequestId(input.requestId);
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobId);
 			if (!userId) return { kind: 'stale' };
+			const integrationGate = await this.lockIntegrationGate(client);
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
 			if (!job || job.cancel_requested_at !== null) return { kind: 'stale' };
-			if (job.attempt_count >= MAX_EXECUTION_ATTEMPTS) return { kind: 'attempt_limit' };
+			const now = await this.lockedLeaseNow(client);
+			if (!this.isLeaseOwner(job, leaseId, now)) return { kind: 'stale' };
+			// A duplicate start call must never requeue a job that already owns an
+			// active attempt. Otherwise the attempt would remain `started` after the
+			// job returns to `queued`, and expiry recovery would no longer see it.
 			const active = await client.query(
 				"SELECT 1 FROM job_attempts WHERE job_id = $1 AND status = 'started' FOR UPDATE",
 				[jobId]
 			);
-			if ((active.rowCount ?? 0) !== 0) throw invariant('job already has a started attempt');
-			const now = await this.lockedLeaseNow(client);
-			if (!this.isLeaseOwner(job, leaseId, now)) return { kind: 'stale' };
-			const attemptNumber = job.attempt_count + 1;
+			if ((active.rowCount ?? 0) !== 0) return { kind: 'stale' };
+			const deferral = gateDeferral(integrationGate, { availabilityEpoch, integrationRevision });
+			if (deferral) {
+				const requeued = await this.requeueOwnedJob(
+					client,
+					job,
+					deferral === 'integration_unavailable' ? deferral : null
+				);
+				return { kind: requeued ? deferral : 'stale' };
+			}
+			if (job.attempt_count >= MAX_EXECUTION_ATTEMPTS) return { kind: 'attempt_limit' };
+			const attemptNumber = await this.nextAuditAttemptNumber(client, jobId);
 			await client.query(
 				`INSERT INTO job_attempts
-				 (id, job_id, attempt_number, request_id, status, started_at)
-				 VALUES ($1, $2, $3, $4, 'started', $5)`,
-				[attemptId, jobId, attemptNumber, requestId, now]
+				 (id, job_id, attempt_number, request_id, status, started_at,
+				  integration_revision, availability_epoch, retry_budget_consumed)
+				 VALUES ($1, $2, $3, $4, 'started', $5, $6, $7, false)`,
+				[attemptId, jobId, attemptNumber, requestId, now, integrationRevision, availabilityEpoch]
 			);
 			const update = await client.query(
 				`UPDATE image_jobs
-				 SET attempt_count = $3, last_request_id = $4
+				 SET last_request_id = $3
 				 WHERE id = $1 AND status = 'processing' AND worker_lease_id = $2`,
-				[jobId, leaseId, attemptNumber, requestId]
+				[jobId, leaseId, requestId]
 			);
 			if (update.rowCount !== 1) throw invariant('attempt fence changed while locked');
 			return { attemptNumber, id: attemptId, kind: 'started', requestId };
 		});
 	}
 
-	async markDispatched(input: { attemptId: string; jobId: string; leaseId: string }): Promise<boolean> {
+	async markDispatched(input: {
+		attemptId: string;
+		jobId: string;
+		leaseId: string;
+	}): Promise<MarkDispatchedResult> {
 		const attemptId = assertUuid(input.attemptId, 'attemptId');
 		const jobId = assertUuid(input.jobId, 'jobId');
 		const leaseId = assertUuid(input.leaseId, 'leaseId');
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobId);
-			if (!userId) return false;
+			if (!userId) return { kind: 'stale' };
+			const integrationGate = await this.lockIntegrationGate(client);
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
 			const now = await this.lockedLeaseNow(client);
 			if (!job || !this.isLeaseOwner(job, leaseId, now) || job.cancel_requested_at !== null) {
-				return false;
+				return { kind: 'stale' };
 			}
+			const attempt = await this.lockAttempt(client, job, attemptId);
+			if (!attempt || attempt.status !== 'started') return { kind: 'stale' };
+			if (attempt.integration_revision === null || attempt.availability_epoch === null) {
+				throw invariant('attempt integration fence is missing');
+			}
+			const deferral = gateDeferral(integrationGate, {
+				availabilityEpoch: parseSafeInteger(attempt.availability_epoch, 'attempt availability epoch'),
+				integrationRevision: parseSafeInteger(attempt.integration_revision, 'attempt integration revision')
+			});
+			if (deferral) {
+				if (attempt.request_dispatched_at !== null || attempt.retry_budget_consumed) {
+					throw invariant('a dispatched attempt cannot be deferred as unopened');
+				}
+				const attemptUpdate = await client.query(
+					`UPDATE job_attempts
+					 SET status = 'not_forwarded', error_code = $2, finished_at = $3
+					 WHERE id = $1 AND status = 'started' AND request_dispatched_at IS NULL
+					   AND retry_budget_consumed = false`,
+					[
+						attemptId,
+						deferral === 'paused' ? 'GENERATION_SERVICE_PAUSED' : 'INTEGRATION_GATE_CLOSED',
+						now
+					]
+				);
+				if (attemptUpdate.rowCount !== 1) throw invariant('attempt changed while deferring dispatch');
+				const requeued = await this.requeueOwnedJob(
+					client,
+					job,
+					deferral === 'integration_unavailable' ? deferral : null
+				);
+				return { kind: requeued ? deferral : 'stale' };
+			}
+			if (attempt.request_dispatched_at !== null) {
+				if (!attempt.retry_budget_consumed) throw invariant('dispatch fence did not consume retry budget');
+				return { kind: 'dispatched' };
+			}
+			if (attempt.retry_budget_consumed) throw invariant('undispatched attempt consumed retry budget');
+			if (job.attempt_count >= MAX_EXECUTION_ATTEMPTS) throw invariant('attempt budget is exhausted');
 			const result = await client.query(
 				`UPDATE job_attempts
-				 SET request_dispatched_at = COALESCE(request_dispatched_at, $4)
-				 WHERE id = $1 AND job_id = $2 AND attempt_number = $3 AND status = 'started'
+				 SET request_dispatched_at = $3, retry_budget_consumed = true
+				 WHERE id = $1 AND job_id = $2 AND status = 'started'
+				   AND request_dispatched_at IS NULL AND retry_budget_consumed = false
 				 RETURNING id`,
-				[attemptId, jobId, job.attempt_count, now]
+				[attemptId, jobId, now]
 			);
-			return result.rowCount === 1;
+			if (result.rowCount !== 1) throw invariant('attempt dispatch fence changed while locked');
+			const jobUpdate = await client.query(
+				`UPDATE image_jobs
+				 SET attempt_count = attempt_count + 1, last_request_id = $3
+				 WHERE id = $1 AND status = 'processing' AND worker_lease_id = $2
+				   AND attempt_count < $4`,
+				[jobId, leaseId, attempt.request_id, MAX_EXECUTION_ATTEMPTS]
+			);
+			if (jobUpdate.rowCount !== 1) throw invariant('job attempt budget changed while dispatching');
+			return { kind: 'dispatched' };
 		});
 	}
 
 	private async lockAttempt(client: PoolClient, job: JobRow, attemptId: string): Promise<AttemptRow | null> {
 		const result = await client.query<AttemptRow>(
-			`SELECT id, attempt_number, request_id, status, request_dispatched_at
+			`SELECT id, attempt_number, request_id, status, request_dispatched_at,
+			        integration_revision::text, availability_epoch::text, retry_budget_consumed
 			 FROM job_attempts
-			 WHERE id = $1 AND job_id = $2 AND attempt_number = $3
+			 WHERE id = $1 AND job_id = $2
 			 FOR UPDATE`,
-			[attemptId, job.id, job.attempt_count]
+			[attemptId, job.id]
 		);
 		return result.rows[0] ?? null;
 	}
@@ -866,15 +1075,12 @@ export class ExecutionRepository {
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobId);
 			if (!userId) return { kind: 'stale' };
+			const integrationGate = await this.lockIntegrationGate(client);
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
 			if (!job) return { kind: 'stale' };
 			const attempt = await this.lockAttempt(client, job, attemptId);
 			if (!attempt || attempt.status !== 'started') return { kind: 'stale' };
-			const terminalPolicy =
-				job.cancel_requested_at !== null || attempt.attempt_number >= MAX_EXECUTION_ATTEMPTS
-					? await this.accountPolicy(client, job)
-					: undefined;
 			const now = await this.lockedLeaseNow(client);
 			if (!this.isLeaseOwner(job, leaseId, now)) return { kind: 'stale' };
 			await client.query(
@@ -885,6 +1091,7 @@ export class ExecutionRepository {
 				[attemptId, httpStatus, errorCode, now]
 			);
 			if (job.cancel_requested_at !== null) {
+				const terminalPolicy = await this.accountPolicy(client, job);
 				await this.finishJobAndAccount(
 					client,
 					job,
@@ -901,7 +1108,8 @@ export class ExecutionRepository {
 				return { kind: 'cancelled' };
 			}
 
-			if (attempt.attempt_number >= MAX_EXECUTION_ATTEMPTS) {
+			if (job.attempt_count >= MAX_EXECUTION_ATTEMPTS) {
+				const terminalPolicy = await this.accountPolicy(client, job);
 				await this.finishJobAndAccount(
 					client,
 					job,
@@ -917,18 +1125,43 @@ export class ExecutionRepository {
 				return { kind: 'exhausted' };
 			}
 
-			const nextNumber = attempt.attempt_number + 1;
+			if (attempt.integration_revision === null || attempt.availability_epoch === null) {
+				throw invariant('attempt integration fence is missing');
+			}
+			const deferral = gateDeferral(integrationGate, {
+				availabilityEpoch: parseSafeInteger(attempt.availability_epoch, 'attempt availability epoch'),
+				integrationRevision: parseSafeInteger(attempt.integration_revision, 'attempt integration revision')
+			});
+			if (deferral) {
+				const requeued = await this.requeueOwnedJob(
+					client,
+					job,
+					deferral === 'integration_unavailable' ? deferral : null
+				);
+				return { kind: requeued ? deferral : 'stale' };
+			}
+
+			const nextNumber = await this.nextAuditAttemptNumber(client, jobId);
 			await client.query(
 				`INSERT INTO job_attempts
-				 (id, job_id, attempt_number, request_id, status, started_at)
-				 VALUES ($1, $2, $3, $4, 'started', $5)`,
-				[nextAttemptId, jobId, nextNumber, nextRequestId, now]
+				 (id, job_id, attempt_number, request_id, status, started_at,
+				  integration_revision, availability_epoch, retry_budget_consumed)
+				 VALUES ($1, $2, $3, $4, 'started', $5, $6, $7, false)`,
+				[
+					nextAttemptId,
+					jobId,
+					nextNumber,
+					nextRequestId,
+					now,
+					integrationGate.currentRevision,
+					integrationGate.availabilityEpoch
+				]
 			);
 			const update = await client.query(
 				`UPDATE image_jobs
-				 SET attempt_count = $3, last_request_id = $4, lease_expires_at = $5
+				 SET last_request_id = $3, lease_expires_at = $4
 				 WHERE id = $1 AND status = 'processing' AND worker_lease_id = $2`,
-				[jobId, leaseId, nextNumber, nextRequestId, plusMilliseconds(now, duration)]
+				[jobId, leaseId, nextRequestId, plusMilliseconds(now, duration)]
 			);
 			if (update.rowCount !== 1) throw invariant('retry fence changed while locked');
 			return {
@@ -949,6 +1182,7 @@ export class ExecutionRepository {
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobId);
 			if (!userId) return { kind: 'stale' };
+			const integrationGate = await this.lockIntegrationGate(client);
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
 			if (!job) return { kind: 'stale' };
@@ -958,9 +1192,24 @@ export class ExecutionRepository {
 			const attempt = await this.lockAttempt(client, job, attemptId);
 			if (!attempt || attempt.status !== 'started') return { kind: 'stale' };
 
-			const policy = await this.accountPolicy(client, job);
 			const now = await this.lockedLeaseNow(client);
 			if (!this.isLeaseOwner(job, leaseId, now)) return { kind: 'stale' };
+			let deferral: GateDeferral | null = null;
+			if (!attempt.retry_budget_consumed) {
+				if (attempt.integration_revision === null || attempt.availability_epoch === null) {
+					throw invariant('attempt integration fence is missing');
+				}
+				deferral = gateDeferral(integrationGate, {
+					availabilityEpoch: parseSafeInteger(
+						attempt.availability_epoch,
+						'attempt availability epoch'
+					),
+					integrationRevision: parseSafeInteger(
+						attempt.integration_revision,
+						'attempt integration revision'
+					)
+				});
+			}
 			const attemptUpdate = await client.query(
 				`UPDATE job_attempts
 				 SET status = 'not_forwarded', request_dispatched_at = NULL,
@@ -969,6 +1218,15 @@ export class ExecutionRepository {
 				[attemptId, httpStatus, errorCode, now]
 			);
 			if (attemptUpdate.rowCount !== 1) throw invariant('attempt changed while locked');
+			if (job.cancel_requested_at === null && deferral) {
+				const requeued = await this.requeueOwnedJob(
+					client,
+					job,
+					deferral === 'integration_unavailable' ? deferral : null
+				);
+				return requeued ? { kind: 'deferred', reason: deferral } : { kind: 'stale' };
+			}
+			const policy = await this.accountPolicy(client, job);
 			const finalStatus: TerminalExecutionJobStatus =
 				job.cancel_requested_at === null ? 'failed' : 'cancelled';
 			await this.finishJobAndAccount(
@@ -1236,13 +1494,15 @@ export class ExecutionRepository {
 		return this.transaction(async (client) => {
 			const userId = await this.jobUserId(client, jobId);
 			if (!userId || userId !== expectedUserId) return false;
+			const integrationGate = await this.lockIntegrationGate(client);
 			await this.lockUser(client, userId);
 			const job = await this.lockJob(client, jobId);
 			if (!job || job.status !== 'processing' || !job.lease_expires_at) {
 				return false;
 			}
 			const attempts = await client.query<AttemptRow>(
-				`SELECT id, attempt_number, request_id, status, request_dispatched_at
+				`SELECT id, attempt_number, request_id, status, request_dispatched_at,
+				        integration_revision::text, availability_epoch::text, retry_budget_consumed
 				 FROM job_attempts
 				 WHERE job_id = $1 AND status = 'started'
 				 ORDER BY attempt_number
@@ -1250,20 +1510,62 @@ export class ExecutionRepository {
 				[jobId]
 			);
 			if (attempts.rows.length > 1) throw invariant('job has multiple started attempts');
-			const policy = await this.accountPolicy(client, job);
 			const now = await this.lockedLeaseNow(client);
 			if (job.lease_expires_at.getTime() > now.getTime()) return false;
 			for (const attempt of attempts.rows) {
 				const status = attempt.request_dispatched_at ? 'uncertain' : 'not_forwarded';
+				if (attempt.request_dispatched_at !== null && !attempt.retry_budget_consumed) {
+					throw invariant('dispatched attempt did not consume retry budget');
+				}
 				await client.query(
 					`UPDATE job_attempts
-					 SET status = $2, error_code = 'WORKER_LEASE_EXPIRED', finished_at = $3
+					 SET status = $2, error_code = 'WORKER_LEASE_EXPIRED', finished_at = $3,
+					     retry_budget_consumed = (request_dispatched_at IS NOT NULL)
 					 WHERE id = $1 AND status = 'started'`,
 					[attempt.id, status, now]
 				);
-				if (attempt.request_dispatched_at) await this.createPendingBilling(client, job, attempt, now);
 			}
 			const cancelled = job.cancel_requested_at !== null;
+			const dispatchedAttempt = attempts.rows.find(
+				(attempt) => attempt.request_dispatched_at !== null
+			);
+			// Validate the reservation/account invariant before requeueing a
+			// no-fence job; otherwise a corrupted reservation could be hidden.
+			const reservation = parseNonNegativeBigInt(job.reservation_bytes, 'job reservation');
+			const accountResult = await client.query<AccountRow>(
+				`SELECT result_bytes::text, temporary_bytes::text, reserved_bytes::text
+				 FROM storage_accounts WHERE user_id = $1 FOR UPDATE`,
+				[job.user_id]
+			);
+			const account = accountResult.rows[0];
+			if (!account) throw invariant('storage account is missing');
+			const reserved = parseNonNegativeBigInt(account.reserved_bytes, 'account reservation');
+			if (reserved < reservation) throw invariant('account reservation is lower than the job reservation');
+			if (!cancelled && !dispatchedAttempt) {
+				const reason = gateDeferral(integrationGate) === 'integration_unavailable'
+					? 'integration_unavailable'
+					: null;
+				return this.requeueOwnedJob(client, job, reason);
+			}
+			if (!dispatchedAttempt && cancelled) {
+				const policy = await this.accountPolicy(client, job);
+				await this.finishJobAndAccount(
+					client,
+					job,
+					{
+						errorCode: null,
+						errorMessage: null,
+						finishedAt: now,
+						lastRequestId: attempts.rows[0]?.request_id ?? null,
+						resultBytesToAdd: 0n,
+						status: 'cancelled'
+					},
+					policy
+				);
+				return true;
+			}
+			const policy = await this.accountPolicy(client, job);
+			if (dispatchedAttempt) await this.createPendingBilling(client, job, dispatchedAttempt, now);
 			await this.finishJobAndAccount(
 				client,
 				job,

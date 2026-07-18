@@ -34,38 +34,67 @@ bun install --frozen-lockfile
 bun run dev
 ```
 
-标准 Docker 部署：
+## Docker 部署
+
+文生图平台可以先于 New API 独立启动。Compose 会创建本项目专用的 PostgreSQL、Redis、图片存储和服务密钥卷；不需要宿主机 Secret 文件、预先创建的 Docker 网络或 New API bootstrap 地址。
 
 ```bash
 cp docker-compose.example.env .env
-mkdir -p secrets
-openssl rand -base64 48 > secrets/image_sso_hmac
-openssl rand -base64 48 > secrets/image_worker_hmac
-docker network inspect new-api-private >/dev/null 2>&1 || docker network create new-api-private
 docker compose --env-file .env config --quiet
 docker compose --env-file .env build
-docker compose --env-file .env run --rm image-migrate
-docker compose --env-file .env up -d image-postgres image-redis image-web image-worker
+docker compose --env-file .env up -d
 ```
 
-`docker-compose.example.env` 只是示例，1Panel 编排部署时必须把同名变量填入项目环境变量或 `.env`；尤其要替换数据库占位密码，并确认两个 Secret 文件已经存在且不可被其他用户读取。`docker compose config --quiet` 用于在启动前检查插值和 Secret 路径。
+1Panel 编排部署时，将 `docker-compose.example.env` 中的变量填入项目环境变量或 `.env`：
 
-`new-api-private` 是已有 New API 容器加入的外部 Docker 网络。Compose 不会自动把另一个编排项目的容器接入该网络，也不会自动创建 `new-api` DNS 别名。找到实际 New API Web 容器后，在宿主机执行一次：
+- `IMAGE_PUBLIC_ORIGIN`：用户访问文生图平台的完整 origin，正式环境使用 HTTPS 子域名。
+- `IMAGE_POSTGRES_PASSWORD`：替换为随机强密码。
+- `IMAGE_BIND_ADDRESS` 和 `IMAGE_PORT`：通常保持绑定 `127.0.0.1`，由 1Panel 反向代理公开。
+
+`image-key-init` 会自动生成两把不同的 256-bit Web/Worker 密钥，并保存在相互隔离的命名卷中。已配对的密钥缺失时服务会 fail closed，不会生成与 New API 不一致的替代密钥。
+
+### 首次配对
+
+1. 从 `image-web` 日志取得一次性初始化令牌：
+
+   ```bash
+   docker compose --env-file .env logs image-web
+   ```
+
+2. 打开文生图平台首页，输入令牌，再配置 New API 公网地址、Web 服务地址和 Worker 服务地址。测试环境允许三个字段使用同一个私网 IP 和端口；正式环境通常使用 New API 公网域名 + 两个 Docker IP。
+3. 在初始化页面一次查看 Web/Worker 服务密钥。使用 New API `SUPER_ADMIN = 100` 账户，在 New API 的文生图集成配置中填入文生图平台公网地址和两把密钥。
+4. 返回初始化页面点击“验证并启用”。平台完成公网入口、Web HMAC 和 Worker HMAC 探测，再通过 `prepare -> commit -> ack` 激活同一 integration revision。
+
+文生图平台和 New API 可以继续使用各自的 Compose 网络，不强制共享 Docker 网络。前提是 Web/Worker 容器能访问已配置的 New API Docker IP。New API 重建导致 IP 变化时，由 `SUPER_ADMIN` 保存新地址草稿并重新验证。两套系统不共享 PostgreSQL、Redis、session 或文件卷。
+
+### 恢复登录闭锁
+
+如果 New API Docker IP 失效导致无法 SSO，显式运行一次 recovery profile：
 
 ```bash
-docker network connect --alias new-api new-api-private <new-api-web-container>
+docker compose --env-file .env --profile recovery run --rm image-recovery
 ```
 
-如果容器已经在该网络中，只需确认网络别名和容器监听端口；不要把 New API 的 PostgreSQL、Redis 或文件卷挂载给本服务。公网反向代理只需要转发 `image-web`，Worker 通过内网地址调用 New API，浏览器不会等待上游生成。
+该命令只向数据库写入一个短期、一次性恢复凭据，并在日志中输出 `/recovery#token=...` 链接。恢复页面只能修改三个 New API 地址。普通 `docker compose up` 不会创建 recovery 容器或签发恢复令牌。
 
-部署后检查内网 DNS 和 HTTP：
+### New API rc.20 overlay
+
+New API 二次开发固定在 `v1.0.0-rc.20` commit `6ce7305cd36f16506fb6a2c3c524a5a318539ba7`：
 
 ```bash
-docker exec gpt-images-image-worker-1 getent hosts new-api
-docker exec gpt-images-image-worker-1 node -e "fetch('http://new-api:3000/').then(r=>{console.log(r.status);process.exit(r.ok?0:1)}).catch(()=>process.exit(1))"
+./integrations/new-api/prepare.sh /tmp/new-api-image-integration
 ```
 
-首次登录使用 `NEW_API_BOOTSTRAP_INTERNAL_URL`；管理员登录后，在管理控制台保存并测试同一个可达的 Docker 内网 origin 到“New API Docker 内网地址”。该地址必须是共享网络中的容器别名和容器端口，不能填写公网域名、Cloudflare 地址或宿主机映射端口。生成服务在内网地址未配置或连接测试失败时会保持暂停，这是预期的 fail-closed 行为。
+`prepare.sh` 要求目标路径不存在，会抓取固定 commit、应用本地 overlay，并校验 result tree。`verify.sh` 用于契约验收，故意要求另一个未修改的 rc.20 checkout；不要把上面的已应用目录直接传给它：
+
+```bash
+git clone https://github.com/QuantumNous/new-api.git /tmp/new-api-image-integration-pristine
+git -C /tmp/new-api-image-integration-pristine fetch --depth 1 origin 6ce7305cd36f16506fb6a2c3c524a5a318539ba7
+git -C /tmp/new-api-image-integration-pristine checkout --detach 6ce7305cd36f16506fb6a2c3c524a5a318539ba7
+IMAGE_TEST_REDIS_ADDR=127.0.0.1:6379 ./integrations/new-api/verify.sh /tmp/new-api-image-integration-pristine
+```
+
+本项目不会创建或更新上游 Issue。
 
 基础验证：
 
@@ -74,6 +103,7 @@ bun run check
 bun run lint
 bun run test
 bun run build
+bun run test:acceptance
 ```
 
 健康端点：

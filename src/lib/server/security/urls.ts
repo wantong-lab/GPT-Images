@@ -77,6 +77,24 @@ export function validatePublicOrigin(value: string): string {
 	return parseRootUrl(value, new Set(['https:'])).origin;
 }
 
+/** Public browser origin: HTTPS in production, with private literal HTTP for isolated test/VPS setups. */
+export function validateNewApiPublicOrigin(value: string): string {
+	const parsed = parseRootUrl(value, new Set(['http:', 'https:']));
+	if (parsed.protocol === 'https:') return parsed.origin;
+	const hostname = hostnameWithoutBrackets(parsed.hostname);
+	if (isIP(hostname) === 0) throw new UrlSecurityError();
+	let range: string;
+	try {
+		range = ipaddr.process(hostname).range();
+	} catch {
+		throw new UrlSecurityError();
+	}
+	if (range !== 'private' && range !== 'uniqueLocal' && range !== 'loopback') {
+		throw new UrlSecurityError();
+	}
+	return parsed.origin;
+}
+
 export function validateApplicationOrigin(value: string, production: boolean): string {
 	const protocols = production ? new Set(['https:']) : new Set(['http:', 'https:']);
 	return parseRootUrl(value, protocols).origin;

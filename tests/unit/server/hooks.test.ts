@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createHandle, handle } from '../../../src/hooks.server';
+import { createHandle, createServerInit, handle } from '../../../src/hooks.server';
 
 function cookies(value?: string) {
 	return {
@@ -23,6 +23,12 @@ function eventWithRequestId(requestId?: string) {
 }
 
 describe('server hooks', () => {
+	it('waits for integration credential rotation before server initialization completes', async () => {
+		const startup = vi.fn().mockResolvedValue('issued');
+		await createServerInit(startup)();
+		expect(startup).toHaveBeenCalledTimes(1);
+	});
+
 	it('propagates a valid request id and applies security headers', async () => {
 		const event = eventWithRequestId('req_valid-1');
 		const response = await handle({

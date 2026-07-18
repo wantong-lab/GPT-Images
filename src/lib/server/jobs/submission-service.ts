@@ -119,6 +119,8 @@ function repositoryError(error: SubmissionRepositoryError): AppError {
 			});
 		case 'SERVICE_PAUSED':
 			return new AppError('SERVICE_PAUSED', '生成服务已暂停。', 503);
+		case 'INTEGRATION_UNAVAILABLE':
+			return new AppError('INTEGRATION_UNAVAILABLE', 'New API 集成暂时不可用。', 503);
 		case 'USER_DISABLED':
 			return new AppError('USER_DISABLED', '当前账户已停用。', 403);
 		case 'COMMIT_OUTCOME_UNKNOWN':

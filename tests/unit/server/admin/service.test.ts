@@ -10,7 +10,6 @@ const config = {
 	imageStorageRoot: './data/images',
 	imageStorageRootConfigured: true,
 	logLevel: 'silent',
-	newApiBootstrapInternalUrl: 'http://new-api:3000',
 	nodeEnv: 'test',
 	redisUrl: 'redis://localhost:6379'
 } as const;
@@ -22,13 +21,14 @@ const baseSettings = new Map<string, unknown>([
 	['per_user_queued_limit', 3],
 	['worker_concurrency', 4],
 	['max_outputs_per_job', 10],
-	['generation_service_paused', false],
-	['new_api_public_url', 'https://api.example.test'],
-	['new_api_internal_url', 'http://new-api:3000']
+	['generation_service_paused', false]
 ]);
 
-function service(repository: Record<string, unknown> = {}) {
-	return new AdminService(repository as never, config);
+function service(
+	repository: Record<string, unknown> = {},
+	coordinator?: { reconcile: ReturnType<typeof vi.fn>; start: ReturnType<typeof vi.fn> }
+) {
+	return new AdminService(repository as never, config, coordinator as never);
 }
 
 describe('AdminService', () => {
@@ -47,43 +47,89 @@ describe('AdminService', () => {
 		});
 	});
 
-	it('returns URLs and only the HMAC configured state to SUPER_ADMIN', async () => {
+	it('returns only the HMAC configured state to SUPER_ADMIN settings reads', async () => {
 		const result = await service({ readSettings: vi.fn().mockResolvedValue({ values: baseSettings }) }).getSettings(USER_ROLES.SUPER_ADMIN);
-		expect(result).toEqual({
-			settings: expect.objectContaining({
-				new_api_internal_url: 'http://new-api:3000',
-				new_api_public_url: 'https://api.example.test'
-			}),
-			sso: { hmac_configured: true }
-		});
+		expect(result.sso).toEqual({ hmac_configured: true });
+		expect(result.settings).not.toHaveProperty('new_api_public_url');
 	});
 
-	it('rejects a low privilege URL update before repository mutation', async () => {
-		const updateSettings = vi.fn();
+	it('rejects a low privilege integration address read and update before repository access', async () => {
+		const getIntegrationAddresses = vi.fn();
+		const updateIntegrationAddresses = vi.fn();
+		const fixture = service({ getIntegrationAddresses, updateIntegrationAddresses });
+		await expect(fixture.getIntegrationAddresses(USER_ROLES.ADMIN)).rejects.toMatchObject({
+			code: 'FORBIDDEN',
+			status: 403
+		});
 		await expect(
-			service({ readSettings: vi.fn().mockResolvedValue({ values: baseSettings }), updateSettings }).updateSettings({
+			fixture.updateIntegrationAddresses({
 				actorId: crypto.randomUUID(),
-				patch: { new_api_public_url: 'https://attacker.example' },
+				patch: {
+					expected_candidate_version: 1,
+					new_api_public_url: 'https://attacker.example',
+					new_api_web_url: 'http://10.0.0.2:3000',
+					new_api_worker_url: 'http://10.0.0.2:3000'
+				},
 				requestId: 'req_admin_test',
 				role: USER_ROLES.ADMIN
 			})
 		).rejects.toMatchObject({ code: 'FORBIDDEN', status: 403 });
-		expect(updateSettings).not.toHaveBeenCalled();
+		expect(getIntegrationAddresses).not.toHaveBeenCalled();
+		expect(updateIntegrationAddresses).not.toHaveBeenCalled();
 	});
 
-	it('normalizes URLs and rejects equal public/internal origins', async () => {
-		const updateSettings = vi.fn();
+	it('allows the accepted same private IP test topology across all three addresses', async () => {
+		const updateIntegrationAddresses = vi.fn().mockResolvedValue({ candidate_version: 2 });
 		await expect(
-			service({ readSettings: vi.fn().mockResolvedValue({ values: baseSettings }), updateSettings }).updateSettings({
+			service({ updateIntegrationAddresses }).updateIntegrationAddresses({
 				actorId: crypto.randomUUID(),
 				patch: {
-					new_api_internal_url: 'https://api.example.test'
+					expected_candidate_version: 1,
+					new_api_public_url: 'http://10.0.0.2:3000',
+					new_api_web_url: 'http://10.0.0.2:3000',
+					new_api_worker_url: 'http://10.0.0.2:3000'
 				},
 				requestId: 'req_admin_test',
 				role: USER_ROLES.SUPER_ADMIN
 			})
-		).rejects.toMatchObject({ code: 'INVALID_REQUEST', status: 400 });
-		expect(updateSettings).not.toHaveBeenCalled();
+		).resolves.toEqual({ candidate_version: 2 });
+		expect(updateIntegrationAddresses).toHaveBeenCalledWith(
+			expect.objectContaining({
+				publicUrl: 'http://10.0.0.2:3000',
+				webUrl: 'http://10.0.0.2:3000',
+				workerUrl: 'http://10.0.0.2:3000'
+			})
+		);
+	});
+
+	it('starts and reconciles a persisted integration address promotion without rolling back the draft', async () => {
+		const getIntegrationAddresses = vi.fn().mockResolvedValue({ candidate_version: 2 });
+		const updateIntegrationAddresses = vi.fn().mockResolvedValue({ candidate_version: 2 });
+		const coordinator = {
+			reconcile: vi.fn().mockRejectedValue(new Error('participant unavailable')),
+			start: vi.fn().mockRejectedValue(new Error('participant unavailable'))
+		};
+		const fixture = service({ getIntegrationAddresses, updateIntegrationAddresses }, coordinator);
+
+		await expect(fixture.getIntegrationAddresses(USER_ROLES.SUPER_ADMIN)).resolves.toEqual({
+			candidate_version: 2
+		});
+		await expect(
+			fixture.updateIntegrationAddresses({
+				actorId: crypto.randomUUID(),
+				patch: {
+					expected_candidate_version: 1,
+					new_api_public_url: 'http://10.0.0.2:3000',
+					new_api_web_url: 'http://10.0.0.2:3000',
+					new_api_worker_url: 'http://10.0.0.2:3000'
+				},
+				requestId: 'req_promotion_start',
+				role: USER_ROLES.SUPER_ADMIN
+			})
+		).resolves.toEqual({ candidate_version: 2 });
+		expect(coordinator.reconcile).toHaveBeenCalledOnce();
+		expect(coordinator.start).toHaveBeenCalledWith('req_promotion_start');
+		expect(updateIntegrationAddresses).toHaveBeenCalledOnce();
 	});
 
 	it('requires fixed quota bytes and delegates the audited update', async () => {

@@ -122,6 +122,7 @@ export interface HmacClientOptions {
 	nonce?: () => string;
 	now?: () => number;
 	resolver?: DnsResolver;
+	revision: number;
 	secretReader?: (path: string) => Promise<Buffer>;
 	secretFile: string;
 	service: ImageServiceIdentity;
@@ -138,9 +139,10 @@ export function canonicalHmacRequest(
 	path: string,
 	timestamp: number,
 	nonce: string,
+	revision: number | string,
 	body: Uint8Array
 ): string {
-	return `${method.toUpperCase()}\n${path}\n${timestamp}\n${nonce}\n${sha256Hex(body)}`;
+	return `${method.toUpperCase()}\n${path}\n${timestamp}\n${nonce}\n${revision}\n${sha256Hex(body)}`;
 }
 
 class HmacRequestDeadline {
@@ -290,6 +292,7 @@ export class NewApiHmacClient {
 		const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
 		if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new HmacClientError();
 		if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0) throw new HmacClientError();
+		if (!Number.isSafeInteger(options.revision) || options.revision <= 0) throw new HmacClientError();
 		if (options.service !== 'web' && options.service !== 'worker') throw new HmacClientError();
 		this.#options = {
 			...options,
@@ -333,7 +336,7 @@ export class NewApiHmacClient {
 			let signature: string;
 			try {
 				signature = createHmac('sha256', secret)
-					.update(canonicalHmacRequest('POST', path, timestamp, nonce, body))
+					.update(canonicalHmacRequest('POST', path, timestamp, nonce, this.#options.revision, body))
 					.digest('hex');
 			} finally {
 				secret.fill(0);
@@ -350,7 +353,8 @@ export class NewApiHmacClient {
 					Accept: 'application/json',
 					'Content-Length': String(body.byteLength),
 					'Content-Type': 'application/json',
-					Host: target.requestHost,
+						Host: target.requestHost,
+						'X-Image-Integration-Revision': String(this.#options.revision),
 					'X-Image-Nonce': nonce,
 					'X-Image-Service': this.#options.service,
 					'X-Image-Signature': signature,

@@ -1,10 +1,17 @@
 import type { AppConfig } from '../config';
 import { AppError } from '../errors';
-import { validateInternalBaseUrl, validatePublicOrigin } from '../security/urls';
+import { validateInternalBaseUrl, validateNewApiPublicOrigin } from '../security/urls';
 import { USER_ROLES } from '../auth/roles';
 import { modelIdSchema } from '../token/model-capabilities';
-import { AdminRepository, AdminRepositoryError, AdminResourceNotFoundError } from './repository';
+import type { IntegrationPromotionCoordinator } from '../integration/coordinator';
 import {
+	AdminIntegrationConflictError,
+	AdminRepository,
+	AdminRepositoryError,
+	AdminResourceNotFoundError
+} from './repository';
+import {
+	integrationAddressesAdminSchema,
 	modelPatchSchema,
 	quotaUpdateSchema,
 	settingsPatchSchema,
@@ -32,6 +39,9 @@ function repositoryError(error: unknown): never {
 	if (error instanceof AdminResourceNotFoundError) {
 		throw new AppError('RESOURCE_NOT_FOUND', '请求的资源不存在。', 404);
 	}
+	if (error instanceof AdminIntegrationConflictError) {
+		throw new AppError('INTEGRATION_CONFLICT', '', 409);
+	}
 	throw new AppError('INTERNAL_ERROR', '服务器暂时无法处理请求。', 500, {}, { cause: error });
 }
 
@@ -54,17 +64,6 @@ function booleanSetting(values: ReadonlyMap<string, unknown>, key: string): bool
 	return value;
 }
 
-function urlSetting(values: ReadonlyMap<string, unknown>, key: 'new_api_public_url' | 'new_api_internal_url', validate: (value: string) => string): string | null {
-	const value = settingValue(values, key);
-	if (value === null) return null;
-	if (typeof value !== 'string') throw new AdminRepositoryError(`Invalid setting ${key}`);
-	try {
-		return validate(value);
-	} catch {
-		throw new AdminRepositoryError(`Invalid setting ${key}`);
-	}
-}
-
 function settingsResponse(values: ReadonlyMap<string, unknown>, role: number, config: AppConfig): AdminSettingsResponse {
 	const settings: AdminSettings = {
 		default_quota_bytes: integerSetting(values, 'default_quota_bytes', 0, Number.MAX_SAFE_INTEGER),
@@ -76,55 +75,28 @@ function settingsResponse(values: ReadonlyMap<string, unknown>, role: number, co
 		worker_concurrency: integerSetting(values, 'worker_concurrency', 1, Number.MAX_SAFE_INTEGER)
 	};
 	if (role === USER_ROLES.SUPER_ADMIN) {
-		settings.new_api_public_url = urlSetting(values, 'new_api_public_url', validatePublicOrigin);
-		settings.new_api_internal_url = urlSetting(values, 'new_api_internal_url', validateInternalBaseUrl);
 		return { settings, sso: { hmac_configured: Boolean(config.imageSsoHmacFile) } };
 	}
 	return { settings };
 }
 
-function checkDistinctUrls(publicUrl: string | null, internalUrl: string | null): void {
-	if (publicUrl !== null && internalUrl !== null && publicUrl === internalUrl) throw invalidRequest();
-}
-
-function normalizeSettingsPatch(patch: SettingsPatch, role: number, current: ReadonlyMap<string, unknown>): Readonly<Record<string, unknown>> {
+function normalizeSettingsPatch(patch: SettingsPatch): Readonly<Record<string, unknown>> {
 	const normalized: Record<string, unknown> = {};
 	for (const key of SETTING_FIELDS) {
 		if (key in patch) normalized[key] = patch[key];
 	}
-	const hasPublic = 'new_api_public_url' in patch;
-	const hasInternal = 'new_api_internal_url' in patch;
-	if ((hasPublic || hasInternal) && role !== USER_ROLES.SUPER_ADMIN) throw new AppError('FORBIDDEN', '当前账户无权执行此操作。', 403);
-	let nextPublic = hasPublic ? null : current.has('new_api_public_url') ? urlSetting(current, 'new_api_public_url', validatePublicOrigin) : null;
-	let nextInternal = hasInternal ? null : current.has('new_api_internal_url') ? urlSetting(current, 'new_api_internal_url', validateInternalBaseUrl) : null;
-	if (hasPublic) {
-		if (patch.new_api_public_url === null) normalized.new_api_public_url = null;
-		else {
-			try {
-				nextPublic = validatePublicOrigin(patch.new_api_public_url!);
-				normalized.new_api_public_url = nextPublic;
-			} catch {
-				throw invalidRequest();
-			}
-		}
-	}
-	if (hasInternal) {
-		if (patch.new_api_internal_url === null) normalized.new_api_internal_url = null;
-		else {
-			try {
-				nextInternal = validateInternalBaseUrl(patch.new_api_internal_url!);
-				normalized.new_api_internal_url = nextInternal;
-			} catch {
-				throw invalidRequest();
-			}
-		}
-	}
-	checkDistinctUrls(nextPublic, nextInternal);
 	return normalized;
 }
 
 export class AdminService {
-	constructor(private readonly repository: AdminRepository, private readonly config: AppConfig) {}
+	constructor(
+		private readonly repository: AdminRepository,
+		private readonly config: AppConfig,
+		private readonly integrationCoordinator?: Pick<
+			IntegrationPromotionCoordinator,
+			'reconcile' | 'start'
+		>
+	) {}
 
 	async getSettings(role: number): Promise<AdminSettingsResponse> {
 		try {
@@ -137,13 +109,7 @@ export class AdminService {
 	async updateSettings(input: { actorId: string; patch: unknown; requestId: string; role: number }): Promise<AdminSettingsResponse> {
 		const parsed = settingsPatchSchema.safeParse(input.patch);
 		if (!parsed.success) throw invalidRequest();
-		let current: ReadonlyMap<string, unknown>;
-		try {
-			current = (await this.repository.readSettings()).values;
-		} catch (error) {
-			repositoryError(error);
-		}
-		const patch = normalizeSettingsPatch(parsed.data, input.role, current!);
+		const patch = normalizeSettingsPatch(parsed.data);
 		try {
 			const result = await this.repository.updateSettings({
 				actorId: input.actorId,
@@ -153,6 +119,48 @@ export class AdminService {
 			return settingsResponse(result.values, input.role, this.config);
 		} catch (error) {
 			repositoryError(error);
+		}
+	}
+
+	async getIntegrationAddresses(role: number) {
+		if (role !== USER_ROLES.SUPER_ADMIN) {
+			throw new AppError('FORBIDDEN', '', 403);
+		}
+		try {
+			await this.integrationCoordinator?.reconcile().catch(() => undefined);
+			return await this.repository.getIntegrationAddresses();
+		} catch (error) {
+			repositoryError(error);
+		}
+	}
+
+	async updateIntegrationAddresses(input: {
+		actorId: string;
+		patch: unknown;
+		requestId: string;
+		role: number;
+	}) {
+		if (input.role !== USER_ROLES.SUPER_ADMIN) {
+			throw new AppError('FORBIDDEN', '', 403);
+		}
+		const parsed = integrationAddressesAdminSchema.safeParse(input.patch);
+		if (!parsed.success) throw invalidRequest();
+		try {
+			const updated = await this.repository.updateIntegrationAddresses({
+				actorId: input.actorId,
+				expectedCandidateVersion: parsed.data.expected_candidate_version,
+				publicUrl: validateNewApiPublicOrigin(parsed.data.new_api_public_url),
+				requestId: input.requestId,
+				webUrl: validateInternalBaseUrl(parsed.data.new_api_web_url),
+				workerUrl: validateInternalBaseUrl(parsed.data.new_api_worker_url)
+			});
+			await this.integrationCoordinator?.start(input.requestId).catch(() => undefined);
+			return updated;
+		} catch (error) {
+			if (error instanceof AdminRepositoryError || error instanceof AdminIntegrationConflictError) {
+				repositoryError(error);
+			}
+			throw invalidRequest();
 		}
 	}
 

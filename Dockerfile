@@ -1,3 +1,17 @@
+FROM node:22.12-bookworm-slim AS key-init
+WORKDIR /app
+COPY docker/init-service-keys.sh /usr/local/bin/init-service-keys
+RUN chmod 0755 /usr/local/bin/init-service-keys
+USER root
+ENTRYPOINT ["/usr/local/bin/init-service-keys"]
+
+FROM node:22.12-bookworm-slim AS pairing-agent
+WORKDIR /app
+COPY docker/pairing-agent.mjs ./pairing-agent.mjs
+USER node
+EXPOSE 3100
+CMD ["node", "pairing-agent.mjs"]
+
 FROM oven/bun:1.3.13 AS dependencies
 WORKDIR /app
 COPY package.json bun.lock ./

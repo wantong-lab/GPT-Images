@@ -51,7 +51,7 @@ export interface ExecutionServiceDependencies {
 	repository: ExecutionRepositoryPort;
 	sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 	storage: ExecutionStorage;
-	workerClientFor(baseUrl: string): WorkerClientPort;
+	workerClientFor(baseUrl: string, integrationRevision: number): WorkerClientPort;
 }
 
 export interface ImageExecutionServiceOptions {
@@ -63,7 +63,10 @@ export interface ImageExecutionServiceOptions {
 
 export type ExecutionRunResult =
 	| Readonly<{ kind: 'completed'; status: 'cancelled' | 'failed' | 'succeeded' | 'uncertain' }>
-	| Readonly<{ kind: 'deferred'; reason: 'global_limit' | 'paused' | 'user_limit' }>
+	| Readonly<{
+			kind: 'deferred';
+			reason: 'global_limit' | 'integration_unavailable' | 'paused' | 'user_limit';
+	  }>
 	| Readonly<{ kind: 'ignored'; status: string }>
 	| Readonly<{ kind: 'outcome_unknown' | 'stale' }>;
 
@@ -79,6 +82,11 @@ interface LoadedInputs {
 }
 
 class LeaseLostError extends Error {}
+class DispatchDeferredError extends Error {
+	constructor(readonly reason: 'integration_unavailable' | 'paused') {
+		super(reason);
+	}
+}
 class InputUnavailableError extends Error {}
 class OutputStorageError extends Error {}
 
@@ -323,10 +331,15 @@ export class ImageExecutionService {
 	): Promise<ExecutionRunResult> {
 		const first = await this.#dependencies.repository.startAttempt({
 			attemptId: this.#uuid(),
+			availabilityEpoch: job.availabilityEpoch,
+			integrationRevision: job.integrationRevision,
 			jobId: job.id,
 			leaseId: job.leaseId,
 			requestId: `img_${this.#uuid()}`
 		});
+		if (first.kind === 'integration_unavailable' || first.kind === 'paused') {
+			return { kind: 'deferred', reason: first.kind };
+		}
 		if (first.kind !== 'started') return { kind: 'stale' };
 		let attempt: ActiveAttempt = {
 			id: first.id,
@@ -340,7 +353,10 @@ export class ImageExecutionService {
 			const images: GeneratedImageSettlement[] = [];
 			let generated;
 			try {
-				const workerClient = this.#dependencies.workerClientFor(job.newApiInternalUrl);
+				const workerClient = this.#dependencies.workerClientFor(
+					job.newApiInternalUrl,
+					job.integrationRevision
+				);
 				generated = await workerClient.withTokenKey(
 					{
 						attemptId: attempt.id,
@@ -371,21 +387,30 @@ export class ImageExecutionService {
 							},
 							async () => {
 								if (controller.signal.aborted || leaseLost()) throw new LeaseLostError();
-								const marked = await this.#dependencies.repository.markDispatched({
-									attemptId: attempt.id,
+									const marked = await this.#dependencies.repository.markDispatched({
+										attemptId: attempt.id,
 									jobId: job.id,
 									leaseId: job.leaseId
 								});
-								if (!marked || controller.signal.aborted || leaseLost()) {
-									throw new LeaseLostError();
+									if (
+										marked.kind === 'integration_unavailable' ||
+										marked.kind === 'paused'
+									) {
+										throw new DispatchDeferredError(marked.kind);
+									}
+									if (marked.kind !== 'dispatched' || controller.signal.aborted || leaseLost()) {
+										throw new LeaseLostError();
 								}
 								dispatched = true;
 							}
 						)
 				);
-			} catch (error) {
-				if (images.length > 0) await this.#cleanupOutputs(job.id, images);
-				if (error instanceof LeaseLostError || leaseLost()) return { kind: 'stale' };
+				} catch (error) {
+					if (images.length > 0) await this.#cleanupOutputs(job.id, images);
+					if (error instanceof DispatchDeferredError) {
+						return { kind: 'deferred', reason: error.reason };
+					}
+					if (error instanceof LeaseLostError || leaseLost()) return { kind: 'stale' };
 				if (
 					error instanceof ExecutionRepositoryError &&
 					error.code === 'COMMIT_OUTCOME_UNKNOWN'
@@ -475,7 +500,11 @@ export class ImageExecutionService {
 		});
 		if (result.kind === 'cancelled') return { result: { kind: 'completed', status: 'cancelled' } };
 		if (result.kind === 'exhausted') return { result: { kind: 'completed', status: 'failed' } };
+		if (result.kind === 'integration_unavailable' || result.kind === 'paused') {
+			return { result: { kind: 'deferred', reason: result.kind } };
+		}
 		if (result.kind === 'stale') return { result: { kind: 'stale' } };
+		if (result.kind !== 'retried') return { result: { kind: 'stale' } };
 		await this.#dependencies.sleep!(Math.min(4_000, 500 * 2 ** (result.attempt.number - 2)), signal);
 		return {
 			attempt: {
@@ -643,6 +672,7 @@ export class ImageExecutionService {
 
 	#mapSettlement(result: SettlementResult): ExecutionRunResult {
 		if (result.kind === 'stale' || result.kind === 'cancel_requested') return { kind: 'stale' };
+		if (result.kind === 'deferred') return { kind: 'deferred', reason: result.reason };
 		return { kind: 'completed', status: result.status };
 	}
 }

@@ -6,6 +6,8 @@ upstream=${1:?usage: $0 /path/to/new-api-checkout}
 patch_dir="$root/integrations/new-api/patches"
 fixture_source="$root/integrations/new-api/fixtures/hmac-golden.json"
 fixture_target="middleware/testdata/image_hmac_golden.json"
+protocol_fixture_source="$root/integrations/new-api/fixtures/integration-protocol-golden.json"
+protocol_fixture_target="controller/testdata/image_integration_protocol_golden.json"
 
 test -d "$upstream/.git"
 expected_commit=$(sed -n 's/^commit=//p' "$root/integrations/new-api/UPSTREAM")
@@ -35,6 +37,16 @@ test "$actual_fixture_sha" = "$expected_fixture_sha"
 mkdir -p "$upstream/middleware/testdata"
 cp "$fixture_source" "$upstream/$fixture_target"
 git -C "$upstream" add "$fixture_target"
+
+test -f "$protocol_fixture_source"
+test ! -e "$upstream/$protocol_fixture_target"
+expected_protocol_fixture_sha=$(sed -n 's/^fixture_integration_protocol=//p' "$patch_dir/SHA256SUMS")
+actual_protocol_fixture_sha=$(shasum -a 256 "$protocol_fixture_source" | awk '{print $1}')
+test -n "$expected_protocol_fixture_sha"
+test "$actual_protocol_fixture_sha" = "$expected_protocol_fixture_sha"
+mkdir -p "$upstream/controller/testdata"
+cp "$protocol_fixture_source" "$upstream/$protocol_fixture_target"
+git -C "$upstream" add "$protocol_fixture_target"
 
 git -C "$upstream" diff --cached --check
 

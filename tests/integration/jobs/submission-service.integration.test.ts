@@ -17,6 +17,7 @@ import {
 } from '$lib/server/jobs/submission-service';
 import { FileStorage } from '$lib/server/storage';
 import type { ModelCapabilities } from '$lib/server/token/model-capabilities';
+import { setTestIntegrationAvailable } from './integration-gate-fixture';
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 const MODEL_ID = `submission-service-${randomUUID()}`;
@@ -368,6 +369,7 @@ describe('job submission service real chain', () => {
 		await pool.query(
 			"UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'generation_service_paused'"
 		);
+		await setTestIntegrationAvailable(pool);
 	});
 
 	afterEach(async () => {
