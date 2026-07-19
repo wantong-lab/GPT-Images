@@ -208,12 +208,12 @@ availability 变为可用时，在同一事务中递增 epoch 并插入唯一 (`
 | `model_id` | text PK | New API 模型 ID |
 | `enabled` | boolean | 是否向文生图用户开放 |
 | `display_name` | text | 页面名称 |
-| `capabilities` | jsonb | 支持的质量、尺寸、格式、背景等白名单 |
+| `capabilities` | jsonb | 支持的质量、尺寸、格式、背景等白名单及版本化任意尺寸策略 |
 | `reservation_bytes_per_output` | bigint | 单张输出预留值，默认 50 MiB |
 | `updated_by` | uuid | 最近操作者 |
 | `updated_at` | timestamptz | 更新时间 |
 
-`capabilities` 必须通过版本化 schema 校验，不能把任意 JSON 直接传给上游。
+`capabilities` 必须通过版本化 schema 校验，不能把任意 JSON 直接传给上游。V1 仅允许固定 `size` 白名单；V2 必须提供闭合的 `size_policy`，最终任务仍只持久化具体 `WIDTHxHEIGHT`，因此不需要新增任务列或数据库迁移。
 
 ### `model_catalog_state`
 
@@ -247,11 +247,13 @@ unique(`actor_user_id`, `idempotency_key`)。apply 前重新验证 Token 归属/
 | `enabled_model_count` | integer | 当前启用模型数 |
 | `ready` | boolean | 必须等于 `enabled_model_count > 0` |
 | `valid_until` | timestamptz | New API USER 门禁最多十分钟租约 |
+| `state` | text | `pending`、`leased`、`delivered` 或 `failed` |
 | `attempt_count` | integer | 投递次数 |
 | `next_attempt_at` | timestamptz | 退避时间 |
 | `delivered_at` | timestamptz nullable | 已确认时间 |
+| `terminal_at` | timestamptz nullable | 进入 `delivered/failed` 的时间；非终态必须为空 |
 
-模型事务和每五分钟心跳都 durable 写 outbox。单例投递器与周期扫描共同保证重启恢复；New API 缺失或过期 readiness 时只隐藏 USER 入口，不隐藏 ADMIN/SUPER_ADMIN 修复入口。
+模型事务和至少每五分钟一次的心跳都 durable 写 outbox。租约、`SKIP LOCKED` 投递器与周期扫描共同保证多副本和重启恢复；终态事件从 `terminal_at` 起保留 24 小时后按每轮最多 1000 条清理，旧 pending 行刚转为 failed 时不会立即删除。New API 缺失或过期 readiness 时只隐藏 USER 入口，不隐藏 ADMIN/SUPER_ADMIN 修复入口。
 
 ## 单独维护配额策略和实时账户
 

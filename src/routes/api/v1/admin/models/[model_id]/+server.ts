@@ -20,13 +20,14 @@ export const PATCH: RequestHandler = async ({ locals, params, request, url }) =>
 		requireCsrf(request, appOrigin, auth.csrfToken);
 		assertNoQuery(url);
 		const body = await readLimitedJsonBody(request, 131_072);
-		const model = await getAdminRuntime().service.updateModel({
+		const result = await getAdminRuntime().service.updateModel({
 			actorId: auth.user.id,
 			modelId: params.model_id,
 			patch: body,
-			requestId: locals.requestId
+			requestId: locals.requestId,
+			role: auth.user.role
 		});
-		return json({ model }, { headers: { 'Cache-Control': 'no-store' } });
+		return json(result, { headers: { 'Cache-Control': 'no-store' } });
 	} catch (error) {
 		return errorResponse(error, locals.requestId);
 	}

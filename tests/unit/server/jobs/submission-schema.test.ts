@@ -39,6 +39,27 @@ const completeCapabilities: ModelCapabilities = {
 	supports_mask: true
 };
 
+const arbitraryCapabilities: ModelCapabilities = {
+	...completeCapabilities,
+	schema_version: 2,
+	size: ['auto'],
+	size_policy: {
+		default_size: '1024x1024',
+		max_aspect_ratio: 3,
+		max_height: 3824,
+		max_pixels: 8_294_400,
+		max_width: 3824,
+		min_aspect_ratio: 1 / 3,
+		min_height: 512,
+		min_pixels: 655_360,
+		min_width: 512,
+		mode: 'arbitrary',
+		preset_ratios: ['auto', '1:1', '3:4', '4:3', '3:2', '2:3', '9:16', '16:9', '4:7'],
+		resolution_tiers: ['1k', '2k', '4k'],
+		step: 16
+	}
+};
+
 function context(overrides: Partial<SubmissionCapabilityContext> = {}): SubmissionCapabilityContext {
 	return {
 		capabilities: completeCapabilities,
@@ -174,6 +195,55 @@ describe('job submission request schema', () => {
 });
 
 describe('submission capability intersection', () => {
+	it('accepts arbitrary v2 sizes while preserving the independent quality field', () => {
+		for (const size of ['1024x1024', '2560x1440', '3824x2144', '2144x3824']) {
+			expect(
+				validateSubmissionAgainstCapabilities(
+					{ ...completeRequest, quality: 'high', size },
+					context({ capabilities: arbitraryCapabilities })
+				)
+			).toBe('edit');
+		}
+	});
+
+	it('rejects v2 sizes outside edge, step, pixel or aspect limits', () => {
+		for (const size of ['1025x1024', '512x512', '3824x512', '3840x2160', '3824x3824']) {
+			expectCombinationError(
+				() =>
+					validateSubmissionAgainstCapabilities(
+						{ ...completeRequest, size },
+						context({ capabilities: arbitraryCapabilities })
+					),
+				['size']
+			);
+		}
+	});
+
+	it('keeps auto and arbitrary sizing explicit in the capability version', () => {
+		expect(
+			validateSubmissionAgainstCapabilities(
+				{ ...completeRequest, size: 'auto' },
+				context({ capabilities: arbitraryCapabilities })
+			)
+		).toBe('edit');
+		expectCombinationError(
+			() =>
+				validateSubmissionAgainstCapabilities(
+					{ ...completeRequest, size: 'auto' },
+					context({ capabilities: { ...arbitraryCapabilities, size: undefined } })
+				),
+			['size']
+		);
+		expectCombinationError(
+			() =>
+				validateSubmissionAgainstCapabilities(
+					{ ...completeRequest, size: '1088x1088' },
+					context({ capabilities: completeCapabilities })
+				),
+			['size']
+		);
+	});
+
 	it('derives generation without references and edit with references', () => {
 		const generationRequest = { ...completeRequest };
 		delete generationRequest.input_fidelity;
@@ -181,6 +251,18 @@ describe('submission capability intersection', () => {
 			validateSubmissionAgainstCapabilities(generationRequest, context({ referenceImageCount: 0 }))
 		).toBe('generation');
 		expect(validateSubmissionAgainstCapabilities(completeRequest, context())).toBe('edit');
+	});
+
+	it('keeps omitted moderation compatible when the model does not declare that capability', () => {
+		const request = { ...completeRequest };
+		delete request.moderation;
+
+		expect(
+			validateSubmissionAgainstCapabilities(
+				jobSubmissionRequestSchema.parse(request),
+				context({ capabilities: { ...completeCapabilities, moderation: undefined } })
+			)
+		).toBe('edit');
 	});
 
 	it('rejects a mask without a reference, unsupported masks, and reference overflow', () => {

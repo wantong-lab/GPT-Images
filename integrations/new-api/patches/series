@@ -2,3 +2,6 @@
 0002-image-integration-frontend.patch
 0003-image-worker-relay-contract.patch
 0004-image-integration-pairing-readiness.patch
+0005-image-sso-login-entry.patch
+0006-image-integration-expired-candidate-probe.patch
+0007-image-sso-stale-session-loop.patch

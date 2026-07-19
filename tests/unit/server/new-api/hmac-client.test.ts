@@ -138,6 +138,59 @@ describe('New API HMAC client', () => {
 		expect(captured?.headers['X-Image-Signature']).toBe(expectedSignature);
 	});
 
+	it('signs model readiness as PUT and binds the route to the Web identity and method', async () => {
+		const secret = await secretFixture();
+		let captured: PinnedRequest | undefined;
+		const path = '/api/image-internal/v1/integration/model-readiness';
+		const payload = {
+			catalog_version: 8,
+			enabled_model_count: 1,
+			event_id: '11111111-1111-4111-8111-111111111111',
+			generated_at: '2026-07-18T10:00:00Z',
+			integration_revision: 7,
+			ready: true,
+			valid_until: '2026-07-18T10:10:00Z'
+		};
+		const transport = vi.fn(async (request: PinnedRequest) => {
+			captured = request;
+			return { body: Buffer.from('{"catalog_version":8}'), status: 200 };
+		});
+		const web = new NewApiHmacClient({
+			baseUrl: 'http://new-api:3000',
+			nonce: () => nonce,
+			now: () => 1_700_000_000_999,
+			resolver,
+			revision: 7,
+			secretFile: secret.path,
+			service: 'web',
+			transport
+		});
+
+		await expect(web.putJson(path, payload)).resolves.toEqual({ catalog_version: 8 });
+		expect(captured?.method).toBe('PUT');
+		const body = Buffer.from(JSON.stringify(payload));
+		expect(captured?.headers['X-Image-Signature']).toBe(
+			createHmac('sha256', secret.value)
+				.update(canonicalHmacRequest('PUT', path, 1_700_000_000, nonce, 7, body))
+				.digest('hex')
+		);
+
+		await expect(web.postJson(path, payload)).rejects.toBeInstanceOf(HmacClientError);
+		await expect(
+			web.putJson('/api/image-internal/v1/users/verify', payload)
+		).rejects.toBeInstanceOf(HmacClientError);
+		const worker = new NewApiHmacClient({
+			baseUrl: 'http://new-api:3000',
+			resolver,
+			revision: 7,
+			secretFile: secret.path,
+			service: 'worker',
+			transport
+		});
+		await expect(worker.putJson(path, payload)).rejects.toBeInstanceOf(HmacClientError);
+		expect(transport).toHaveBeenCalledTimes(1);
+	});
+
 	it('re-reads rotated secret files for every request', async () => {
 		const secret = await secretFixture('a'.repeat(32));
 		const signatures: string[] = [];

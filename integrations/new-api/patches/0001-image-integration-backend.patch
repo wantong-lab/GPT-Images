@@ -279,7 +279,7 @@ index 00000000..a3142c96
 +	publicURLValue := common.OptionMap["ImageGenerationPublicUrl"]
 +	common.OptionMapRWMutex.RUnlock()
 +	if publicURL, err := validateImagePublicOrigin(publicURLValue); err == nil {
-+		target, _ := url.Parse(publicURL + "/auth/logout")
++		target, _ := url.Parse(publicURL + "/auth/logout/complete")
 +		c.Redirect(http.StatusFound, target.String())
 +		return
 +	}
@@ -1461,7 +1461,7 @@ index 00000000..513530ff
 +			logoutRecorder := httptest.NewRecorder()
 +			router.ServeHTTP(logoutRecorder, logoutRequest)
 +			require.Equal(t, http.StatusFound, logoutRecorder.Code)
-+			assert.Equal(t, "https://images.example.test/auth/logout", logoutRecorder.Header().Get("Location"))
++			assert.Equal(t, "https://images.example.test/auth/logout/complete", logoutRecorder.Header().Get("Location"))
 +			require.NotEmpty(t, logoutRecorder.Result().Cookies())
 +
 +			sessionRequest := httptest.NewRequest(http.MethodGet, "/session", nil)

@@ -1,12 +1,16 @@
 	<script lang="ts">
 		import { onMount } from 'svelte';
-		import { LockKeyhole } from '@lucide/svelte';
+		import { History, SlidersHorizontal, WandSparkles } from '@lucide/svelte';
 		import GenerationWorkspace from '$lib/components/GenerationWorkspace.svelte';
 		import HistoryPanel from '$lib/components/HistoryPanel.svelte';
-		import ServiceStatus from '$lib/components/ServiceStatus.svelte';
 		import SetupWizard from '$lib/components/SetupWizard.svelte';
 
-		let bootstrapStatus: 'loading' | 'ready' | 'reconciling' | 'setup_required' | 'unavailable' = 'loading';
+		let bootstrapStatus: 'loading' | 'ready' | 'reconciling' | 'setup_required' | 'unavailable' = $state('loading');
+		let mobilePanel: 'history' | 'create' | 'settings' = $state('create');
+		let newSessionVersion = $state(0);
+		let editRequest: { imageId: string; title: string; version: number } | null = $state(null);
+		let jobRequest: { jobId: string; version: number } | null = $state(null);
+		let requestVersion = $state(0);
 
 		onMount(async () => {
 			try {
@@ -38,38 +42,41 @@
 {:else if bootstrapStatus === 'unavailable'}
 	<p class="bootstrap-state" role="alert">服务状态暂时不可用。</p>
 {:else}
-<section class="page-heading" aria-labelledby="page-title">
-	<p class="section-kicker">工作台</p>
-	<h1 id="page-title">文生图工作台</h1>
-	<p>创建、跟踪并管理图片任务。</p>
-</section>
-
-<div class="workspace-layout">
-	<div class="workspace-main-column">
-		<GenerationWorkspace />
-		<HistoryPanel />
-	</div>
-
-	<aside class="side-rail" aria-label="账户与服务信息">
-	<section class="status-panel" aria-labelledby="session-status-title">
-			<div class="panel-heading">
-				<div class="heading-icon">
-					<LockKeyhole aria-hidden="true" size={17} strokeWidth={1.8} />
-				</div>
-				<div>
-					<h2 id="session-status-title">账户会话</h2>
-					<p>单点登录</p>
-				</div>
-			</div>
-			<div class="status-row"><span class="status-dot status-idle"></span><span>会话状态见顶部账户入口</span></div>
-			<p class="panel-copy">提交任务前请确认已从 New API 完成单点登录。</p>
-		</section>
-
-		<ServiceStatus />
-	</aside>
+<div class="studio-page">
+		<HistoryPanel
+			mobileActive={mobilePanel === 'history'}
+			onedit={({ imageId, title }) => {
+				requestVersion += 1;
+				editRequest = { imageId, title, version: requestVersion };
+				mobilePanel = 'create';
+			}}
+			onnew={() => {
+				newSessionVersion += 1;
+				editRequest = null;
+				jobRequest = null;
+				mobilePanel = 'create';
+			}}
+			onregenerated={(jobId) => {
+				requestVersion += 1;
+				jobRequest = { jobId, version: requestVersion };
+				mobilePanel = 'create';
+			}}
+		/>
+		<GenerationWorkspace {editRequest} {jobRequest} mobilePanel={mobilePanel} {newSessionVersion} />
+	<nav class="studio-mobile-nav" aria-label="移动端工作区导航">
+		<button type="button" class:active={mobilePanel === 'history'} aria-current={mobilePanel === 'history' ? 'page' : undefined} onclick={() => (mobilePanel = 'history')}>
+			<History aria-hidden="true" size={17} /><span>历史</span>
+		</button>
+		<button type="button" class:active={mobilePanel === 'create'} aria-current={mobilePanel === 'create' ? 'page' : undefined} onclick={() => (mobilePanel = 'create')}>
+			<WandSparkles aria-hidden="true" size={17} /><span>创作</span>
+		</button>
+		<button type="button" class:active={mobilePanel === 'settings'} aria-current={mobilePanel === 'settings' ? 'page' : undefined} onclick={() => (mobilePanel = 'settings')}>
+			<SlidersHorizontal aria-hidden="true" size={17} /><span>参数</span>
+		</button>
+	</nav>
 </div>
 {/if}
 
 <style>
-	.bootstrap-state { margin: clamp(3rem, 12vh, 8rem) auto; text-align: center; color: #667080; }
+	.bootstrap-state { margin: clamp(3rem, 12vh, 8rem) auto; text-align: center; color: #aeb4bc; }
 </style>

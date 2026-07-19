@@ -106,7 +106,7 @@ New API 保存 Svelte/key candidate 时，先在自己的数据库写 candidate-
 
 管理员浏览器只提交自己的 `token_id`。image-web 从已验证 session 取得用户/角色，经 Web HMAC 向 New API 读取该 Token 的模型 ID，创建十分钟、actor/token/source-digest/catalog-version 绑定的 preview。apply 重新校验 Token 和 source digest，并以 catalog version CAS 只插入新的 pending/disabled 模型；从不覆盖、删除或停用既有能力。
 
-每个模型事务和五分钟心跳在同一 PostgreSQL 事务写入 readiness outbox。Web 以当前 integration revision 把 catalog version、enabled count、ready 和十分钟 `valid_until` 签名推送给 New API。New API 对 event/digest 幂等、对版本单调，USER sidebar 只在该 assertion 未过期且 `ready=true` 时显示；ADMIN/SUPER_ADMIN 始终可进入维护页面。
+每个模型事务和五分钟心跳在同一 PostgreSQL 事务写入 readiness outbox。Web 以当前 integration revision 把 catalog version、enabled count、ready 和十分钟 `valid_until` 签名推送给 New API。New API 对 event/digest 幂等、对目录版本以及同版本 `generated_at/valid_until` 单调，乱序旧心跳不能覆盖新租约。终态 outbox 从真实 `terminal_at` 起保留 24 小时后有界清理。USER sidebar 只在该 assertion 未过期且 `ready=true` 时显示；ADMIN/SUPER_ADMIN 始终可进入维护页面。
 
 ## 通过一次性票据建立 Svelte 会话
 

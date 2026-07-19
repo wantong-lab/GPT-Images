@@ -22,6 +22,8 @@ const CURSOR_MAX_LENGTH = 512;
 const ADMIN_PERMIT_TTL_SECONDS = 60;
 const PERMIT_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const ADMIN_PERMIT_PREFIX = 'admin-image-access:';
+const HISTORY_TITLE_FALLBACK = '历史创作';
+const HISTORY_TITLE_MAX_CHARACTERS = 32;
 
 type HistoryStorage = Pick<FileStorage, 'openRead' | 'stat'>;
 type PermitRedis = Pick<Redis, 'eval' | 'set'>;
@@ -146,6 +148,18 @@ function imageJson(image: HistoryImage): Record<string, unknown> {
 	};
 }
 
+export function historyTitle(prompt: string | null): string {
+	if (prompt === null) return HISTORY_TITLE_FALLBACK;
+	const firstContent = prompt
+		.split(/\r\n|[\n\r\u2028\u2029]/u)
+		.map((line) => line.replace(/\s+/gu, ' ').trim())
+		.find((line) => line.length > 0);
+	if (!firstContent) return HISTORY_TITLE_FALLBACK;
+	const characters = Array.from(firstContent);
+	if (characters.length <= HISTORY_TITLE_MAX_CHARACTERS) return firstContent;
+	return `${characters.slice(0, HISTORY_TITLE_MAX_CHARACTERS - 1).join('')}…`;
+}
+
 export function historySummaryJson(job: HistoryJobSummary): Record<string, unknown> {
 	return {
 		attempt_count: job.attemptCount,
@@ -160,6 +174,7 @@ export function historySummaryJson(job: HistoryJobSummary): Record<string, unkno
 		requested_outputs: job.requestedOutputs,
 		reserved_bytes: job.reservationBytes,
 		status: job.status,
+		title: historyTitle(job.prompt),
 		updated_at: job.updatedAt.toISOString()
 	};
 }

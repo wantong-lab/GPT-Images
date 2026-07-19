@@ -169,7 +169,7 @@ const responseItemSchema = z
 		revised_prompt: z.string().max(32_000).optional(),
 		url: z.string().max(8192).optional()
 	})
-	.refine((item) => (item.b64_json === undefined) !== (item.url === undefined));
+	.refine((item) => item.b64_json !== undefined || item.url !== undefined);
 
 function normalizedHeaders(headers: IncomingHttpHeaders): Record<string, string> {
 	const result: Record<string, string> = {};
@@ -452,7 +452,7 @@ function requestFields(input: GenerateImageInput): Record<string, string | numbe
 			? {}
 			: { output_compression: params.output_compression }),
 		...(params.background === undefined ? {} : { background: params.background }),
-		...(params.moderation === undefined ? {} : { moderation: params.moderation }),
+		moderation: params.moderation ?? 'auto',
 		...(input.mode !== 'edit' || params.input_fidelity === undefined
 			? {}
 			: { input_fidelity: params.input_fidelity })

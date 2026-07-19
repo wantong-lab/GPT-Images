@@ -7,7 +7,7 @@ import ts from 'typescript-eslint';
 import svelteConfig from './svelte.config.js';
 
 export default defineConfig(
-	{ ignores: ['.svelte-kit/**', 'build/**', 'node_modules/**', 'worker-dist/**'] },
+	{ ignores: ['.scratch/**', '.svelte-kit/**', 'build/**', 'node_modules/**', 'worker-dist/**'] },
 	js.configs.recommended,
 	ts.configs.recommended,
 	svelte.configs.recommended,

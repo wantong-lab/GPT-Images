@@ -6,16 +6,18 @@ import { modelIdSchema } from '../token/model-capabilities';
 import type { IntegrationPromotionCoordinator } from '../integration/coordinator';
 import {
 	AdminIntegrationConflictError,
+	AdminModelAlreadyExistsError,
+	AdminModelCatalogVersionConflictError,
 	AdminRepository,
 	AdminRepositoryError,
 	AdminResourceNotFoundError
 } from './repository';
 import {
 	integrationAddressesAdminSchema,
+	modelCreateSchema,
 	modelPatchSchema,
 	quotaUpdateSchema,
 	settingsPatchSchema,
-	type ModelPatch,
 	type QuotaUpdate,
 	type SettingsPatch
 } from './schemas';
@@ -42,7 +44,19 @@ function repositoryError(error: unknown): never {
 	if (error instanceof AdminIntegrationConflictError) {
 		throw new AppError('INTEGRATION_CONFLICT', '', 409);
 	}
+	if (error instanceof AdminModelCatalogVersionConflictError) {
+		throw new AppError('MODEL_CATALOG_VERSION_CONFLICT', '', 409);
+	}
+	if (error instanceof AdminModelAlreadyExistsError) {
+		throw new AppError('MODEL_ALREADY_EXISTS', '', 409);
+	}
 	throw new AppError('INTERNAL_ERROR', '服务器暂时无法处理请求。', 500, {}, { cause: error });
+}
+
+function requireModelAdministrator(role: number): void {
+	if (role !== USER_ROLES.ADMIN && role !== USER_ROLES.SUPER_ADMIN) {
+		throw new AppError('FORBIDDEN', '', 403);
+	}
 }
 
 function settingValue(values: ReadonlyMap<string, unknown>, key: string): unknown {
@@ -172,15 +186,46 @@ export class AdminService {
 		}
 	}
 
-	async updateModel(input: { actorId: string; modelId: string; patch: unknown; requestId: string }) {
+	async createModel(input: {
+		actorId: string;
+		model: unknown;
+		requestId: string;
+		role: number;
+	}) {
+		requireModelAdministrator(input.role);
+		const parsed = modelCreateSchema.safeParse(input.model);
+		if (!parsed.success) throw invalidRequest();
+		const { expected_catalog_version: expectedCatalogVersion, ...model } = parsed.data;
+		try {
+			return await this.repository.createModel({
+				actorId: input.actorId,
+				expectedCatalogVersion,
+				model,
+				requestId: input.requestId
+			});
+		} catch (error) {
+			repositoryError(error);
+		}
+	}
+
+	async updateModel(input: {
+		actorId: string;
+		modelId: string;
+		patch: unknown;
+		requestId: string;
+		role: number;
+	}) {
+		requireModelAdministrator(input.role);
 		if (!modelIdSchema.safeParse(input.modelId).success) throw invalidRequest();
 		const parsed = modelPatchSchema.safeParse(input.patch);
 		if (!parsed.success) throw invalidRequest();
+		const { expected_catalog_version: expectedCatalogVersion, ...patch } = parsed.data;
 		try {
 			return await this.repository.updateModel({
 				actorId: input.actorId,
+				expectedCatalogVersion,
 				modelId: input.modelId,
-				patch: parsed.data as ModelPatch,
+				patch,
 				requestId: input.requestId
 			});
 		} catch (error) {

@@ -685,13 +685,28 @@ index 0000000000000000000000000000000000000000..16d252869a77d9a18986f5952ac015bf
 +		imageControllerError(c, http.StatusServiceUnavailable)
 +		return
 +	}
++	// An expired draft is safe to supersede from the last acknowledged
++	// candidate. Prepared and committed candidates remain unresolved.
++	unresolvedCandidate := false
++	if state.CandidateVersion > 0 {
++		if state.CandidatePhase != model.ImageIntegrationCandidateDraft {
++			unresolvedCandidate = state.CandidatePhase != model.ImageIntegrationCandidateNone
++		} else {
++			var candidate model.ImageIntegrationCandidate
++			if err := model.DB.Where("version = ?", state.CandidateVersion).First(&candidate).Error; err != nil {
++				imageControllerError(c, http.StatusServiceUnavailable)
++				return
++			}
++			unresolvedCandidate = candidate.ExpiresAt > common.GetTimestamp()
++		}
++	}
 +	response := gin.H{
 +		"current_revision":          state.CurrentRevision,
 +		"new_api_candidate_version": state.CurrentCandidateVersion,
 +		"new_api_installation_id":   state.InstallationID,
 +		"protocol_version":          1,
 +		"svelte_public_url":         state.CurrentSvelteURL,
-+		"unresolved_candidate":      state.CandidateVersion > 0 && state.CandidatePhase != model.ImageIntegrationCandidateNone,
++		"unresolved_candidate":      unresolvedCandidate,
 +		"web_key_fingerprint":       strings.TrimPrefix(state.CurrentWebFingerprint, "sha256:"),
 +		"worker_key_fingerprint":    strings.TrimPrefix(state.CurrentWorkerFingerprint, "sha256:"),
 +	}
@@ -2204,8 +2219,31 @@ index 0000000000000000000000000000000000000000..3d49e7f3421d212270a70baf57a9599e
 +		if err != nil {
 +			return err
 +		}
-+		if state.CurrentRevision != input.ExpectedCurrentRevision || state.CandidateVersion != input.NewAPICandidateVersion ||
++		if state.CurrentRevision != input.ExpectedCurrentRevision ||
 +			state.InstallationID != input.NewAPIInstallationID || input.IntegrationRevision <= state.RevisionHighWater {
++			return ErrImageIntegrationConflict
++		}
++		// A local Svelte address change uses the last acknowledged New API
++		// candidate. An expired, never-committed draft must not block it.
++		usingCurrentCandidate := input.NewAPICandidateVersion == state.CurrentCandidateVersion && state.CurrentCandidateVersion > 0
++		if usingCurrentCandidate && state.CandidateVersion > 0 {
++			var pending ImageIntegrationCandidate
++			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("version = ?", state.CandidateVersion).First(&pending).Error; err != nil {
++				return err
++			}
++			if pending.Phase != ImageIntegrationCandidateDraft || pending.ExpiresAt > common.GetTimestamp() {
++				return ErrImageIntegrationConflict
++			}
++			if err := tx.Model(&pending).Updates(map[string]interface{}{"phase": ImageIntegrationCandidateSuperseded, "updated_at": common.GetTimestamp()}).Error; err != nil {
++				return err
++			}
++			state.CandidateVersion = 0
++			state.CandidatePhase = ImageIntegrationCandidateNone
++			state.UpdatedAt = common.GetTimestamp()
++			if err := tx.Save(state).Error; err != nil {
++				return err
++			}
++		} else if !usingCurrentCandidate && state.CandidateVersion != input.NewAPICandidateVersion {
 +			return ErrImageIntegrationConflict
 +		}
 +		now := common.GetTimestamp()
@@ -2234,7 +2272,9 @@ index 0000000000000000000000000000000000000000..3d49e7f3421d212270a70baf57a9599e
 +		if err := tx.Where("offer_id = ?", candidate.OfferID).First(&offer).Error; err != nil || offer.State != ImageIntegrationOfferDelivered {
 +			return ErrImageIntegrationConflict
 +		}
-+		if candidate.ExpectedCurrentRevision != input.ExpectedCurrentRevision || candidate.SveltePublicURL != input.SveltePublicURL ||
++		if (!usingCurrentCandidate && candidate.ExpectedCurrentRevision != input.ExpectedCurrentRevision) ||
++			(usingCurrentCandidate && (candidate.Version != state.CurrentCandidateVersion || candidate.Phase != model.ImageIntegrationCandidateAcked)) ||
++			candidate.SveltePublicURL != input.SveltePublicURL ||
 +			candidate.WebFingerprint != input.WebKeyFingerprint ||
 +			candidate.WorkerFingerprint != input.WorkerKeyFingerprint {
 +			return ErrImageIntegrationConflict
@@ -2352,7 +2392,8 @@ index 0000000000000000000000000000000000000000..3d49e7f3421d212270a70baf57a9599e
 +		if err != nil {
 +			return err
 +		}
-+		if state.CurrentRevision != promotion.ExpectedCurrentRevision || state.CandidateVersion != promotion.CandidateVersion {
++		if state.CurrentRevision != promotion.ExpectedCurrentRevision ||
++			(promotion.CandidateVersion != state.CurrentCandidateVersion && state.CandidateVersion != promotion.CandidateVersion) {
 +			return ErrImageIntegrationConflict
 +		}
 +		var candidate ImageIntegrationCandidate

@@ -95,6 +95,9 @@ services:
       target: web
     environment:
       NODE_ENV: production
+      # adapter-node defaults to 512 KiB; the application multipart parser
+      # enforces the stricter 52 MiB encoded request limit below this guard.
+      BODY_SIZE_LIMIT: ${BODY_SIZE_LIMIT:-53M}
       APP_ORIGIN: ${IMAGE_PUBLIC_ORIGIN:?set IMAGE_PUBLIC_ORIGIN}
       DATABASE_URL: postgres://${IMAGE_POSTGRES_USER:-image_app}:${IMAGE_POSTGRES_PASSWORD:?set IMAGE_POSTGRES_PASSWORD}@image-postgres:5432/${IMAGE_POSTGRES_DB:-image_platform}
       REDIS_URL: redis://image-redis:6379/0

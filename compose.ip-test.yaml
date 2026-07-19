@@ -1,0 +1,4 @@
+services:
+  image-web:
+    environment:
+      NODE_ENV: development

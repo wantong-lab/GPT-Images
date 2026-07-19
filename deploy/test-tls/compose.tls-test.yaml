@@ -1,0 +1,27 @@
+services:
+  image-web:
+    environment:
+      APP_ORIGIN: ${IMAGE_TLS_PUBLIC_ORIGIN:-https://10.121.0.244:3443}
+      NODE_EXTRA_CA_CERTS: /run/gpt-images-test-tls/server.crt
+    volumes:
+      - ./deploy/test-tls/server.crt:/run/gpt-images-test-tls/server.crt:ro
+
+  image-tls-proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      image-web:
+        condition: service_healthy
+    volumes:
+      - ./deploy/test-tls/nginx-host.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/test-tls/server.crt:/etc/nginx/tls/server.crt:ro
+      - ./deploy/test-tls/server.key:/etc/nginx/tls/server.key:ro
+    # The remote Docker engine does not publish ports for a container that is
+    # attached only to an `internal: true` bridge. The proxy has no secrets and
+    # uses the existing egress network solely to reach image-web:3000.
+    network_mode: host
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-check-certificate -q -O - https://127.0.0.1:3443/health/live | grep -q '\"status\":\"ok\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12

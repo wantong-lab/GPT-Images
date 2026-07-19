@@ -18,15 +18,27 @@ export const settingsPatchSchema = z
 	.partial()
 	.refine((value) => Object.keys(value).length > 0);
 
+const displayNameSchema = z.string().trim().min(1).max(255).refine(isSafeExternalText);
+const catalogVersionSchema = z.number().int().nonnegative().safe();
+
+export const modelCreateSchema = z.strictObject({
+	capabilities: modelCapabilitiesSchema,
+	display_name: displayNameSchema,
+	enabled: z.boolean(),
+	expected_catalog_version: catalogVersionSchema,
+	model_id: modelIdSchema,
+	reservation_bytes_per_output: safeBytes
+});
+
 export const modelPatchSchema = z
 	.strictObject({
-		capabilities: modelCapabilitiesSchema,
-		display_name: z.string().trim().min(1).max(255).refine(isSafeExternalText),
-		enabled: z.boolean(),
-		reservation_bytes_per_output: safeBytes
+		capabilities: modelCapabilitiesSchema.optional(),
+		display_name: displayNameSchema.optional(),
+		enabled: z.boolean().optional(),
+		expected_catalog_version: catalogVersionSchema,
+		reservation_bytes_per_output: safeBytes.optional()
 	})
-	.partial()
-	.refine((value) => Object.keys(value).length > 0);
+	.refine((value) => Object.keys(value).some((key) => key !== 'expected_catalog_version'));
 
 export const modelIdParamSchema = modelIdSchema;
 
@@ -42,6 +54,7 @@ export const integrationAddressesAdminSchema = z.strictObject({
 	new_api_worker_url: z.string().trim().min(1).max(2048)
 });
 
-export type ModelPatch = z.infer<typeof modelPatchSchema>;
+export type ModelCreate = z.infer<typeof modelCreateSchema>;
+export type ModelPatch = Omit<z.infer<typeof modelPatchSchema>, 'expected_catalog_version'>;
 export type QuotaUpdate = z.infer<typeof quotaUpdateSchema>;
 export type SettingsPatch = z.infer<typeof settingsPatchSchema>;

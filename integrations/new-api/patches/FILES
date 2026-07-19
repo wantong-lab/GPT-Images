@@ -42,6 +42,8 @@ service/text_quota.go
 service/violation_fee.go
 types/error.go
 web/classic/package.json
+web/classic/src/components/auth/LoginForm.jsx
+web/classic/src/components/auth/OAuth2Callback.jsx
 web/classic/src/components/layout/SiderBar.jsx
 web/classic/src/components/settings/OperationSetting.jsx
 web/classic/src/components/settings/PersonalSetting.jsx
@@ -49,6 +51,8 @@ web/classic/src/helpers/api.js
 web/classic/src/helpers/api.oauth.test.js
 web/classic/src/helpers/imageIntegration.js
 web/classic/src/helpers/imageIntegration.test.js
+web/classic/src/helpers/imageLoginRedirect.js
+web/classic/src/helpers/imageLoginRedirect.test.js
 web/classic/src/helpers/render.jsx
 web/classic/src/hooks/common/useHeaderBar.js
 web/classic/src/hooks/common/useSidebar.js
@@ -60,8 +64,14 @@ web/default/src/components/layout/components/nav-group.tsx
 web/default/src/components/layout/types.ts
 web/default/src/components/sign-out-dialog.tsx
 web/default/src/context/search-provider.tsx
+web/default/src/features/auth/hooks/use-auth-redirect.ts
 web/default/src/features/auth/hooks/use-oauth-login.test.ts
 web/default/src/features/auth/hooks/use-oauth-login.ts
+web/default/src/features/auth/lib/image-login-redirect.test.ts
+web/default/src/features/auth/lib/image-login-redirect.ts
+web/default/src/features/auth/otp/components/otp-form.tsx
+web/default/src/features/auth/otp/index.tsx
+web/default/src/features/auth/sign-in/components/user-auth-form.tsx
 web/default/src/features/profile/components/dialogs/delete-account-dialog.tsx
 web/default/src/features/system-settings/api.ts
 web/default/src/features/system-settings/integrations/image-integration-section.tsx
@@ -74,3 +84,6 @@ web/default/src/features/system-settings/types.ts
 web/default/src/hooks/use-sidebar-config.ts
 web/default/src/hooks/use-sidebar-data.ts
 web/default/src/i18n/static-keys.ts
+web/default/src/routes/(auth)/otp.tsx
+web/default/src/routes/(auth)/sign-in.tsx
+web/default/src/routes/oauth/$provider.tsx

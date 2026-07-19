@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import '../app.css';
 	import Footer from '$lib/components/Footer.svelte';
@@ -10,6 +11,9 @@
 	}
 
 	let { children }: Props = $props();
+	const isStudio = $derived(page.route.id === '/');
+	const isAdmin = $derived(page.route.id === '/admin');
+	const isImmersive = $derived(isStudio || isAdmin);
 
 	onMount(() => {
 		cleanupLegacyStorage();
@@ -18,10 +22,16 @@
 
 <a class="skip-link" href="#main-content">跳到主内容</a>
 
-<div class="app-shell">
-	<Header />
-	<main id="main-content" class="shell-container main-content" tabindex="-1">
+<div class="app-shell" class:immersive-shell={isImmersive}>
+	<Header studio={isImmersive} adminView={isAdmin} />
+	<main
+		id="main-content"
+		class:shell-container={!isImmersive}
+		class:main-content={!isImmersive}
+		class:immersive-main={isImmersive}
+		tabindex="-1"
+	>
 		{@render children?.()}
 	</main>
-	<Footer />
+	{#if !isImmersive}<Footer />{/if}
 </div>

@@ -1,0 +1,5 @@
+services:
+  image-web:
+    image: ${IMAGE_WEB_IMAGE:-gpt-images-image-web:three-issues-20260719-web}
+    environment:
+      BODY_SIZE_LIMIT: ${BODY_SIZE_LIMIT:-53M}

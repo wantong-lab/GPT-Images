@@ -1,0 +1,3 @@
+services:
+  new-api:
+    image: ${NEW_API_IMAGE:-local/new-api-image-integration:three-issues-20260719-v2}

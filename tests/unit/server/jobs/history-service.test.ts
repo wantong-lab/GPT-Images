@@ -3,12 +3,16 @@ import { Readable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 
 import { AppError } from '$lib/server/errors';
-import { HistoryRepositoryError } from '$lib/server/jobs/history-repository';
+import {
+	HistoryRepositoryError,
+	type HistoryJobSummary
+} from '$lib/server/jobs/history-repository';
 import {
 	decodeHistoryCursor,
 	encodeHistoryCursor,
 	ImageHistoryService,
-	imageContentResponse
+	imageContentResponse,
+	historySummaryJson
 } from '$lib/server/jobs/history-service';
 
 const userId = '11111111-1111-4111-8111-111111111111';
@@ -29,6 +33,26 @@ function authorizedImage() {
 		storageKey: key,
 		userId,
 		width: 2
+	};
+}
+
+function historySummary(prompt: string | null): HistoryJobSummary {
+	return {
+		attemptCount: 1,
+		cancelRequestedAt: null,
+		createdAt: now,
+		errorCode: null,
+		errorMessage: null,
+		finishedAt: now,
+		id: jobId,
+		imageCount: 1,
+		mode: 'generation',
+		model: 'gpt-image-1',
+		prompt,
+		requestedOutputs: 1,
+		reservationBytes: 0,
+		status: 'succeeded',
+		updatedAt: now
 	};
 }
 
@@ -89,6 +113,16 @@ describe('history cursor', () => {
 });
 
 describe('ImageHistoryService', () => {
+	it('publishes a bounded title from the first non-empty prompt line without exposing the prompt', () => {
+		const titled = historySummaryJson(historySummary('\n \t\n  未来主义   海边\t美术馆  \n不应进入标题'));
+		expect(titled).toMatchObject({ model: 'gpt-image-1', title: '未来主义 海边 美术馆' });
+		expect(titled).not.toHaveProperty('prompt');
+		expect(historySummaryJson(historySummary(null))).toMatchObject({ title: '历史创作' });
+		expect(historySummaryJson(historySummary('图'.repeat(40)))).toMatchObject({
+			title: `${'图'.repeat(31)}…`
+		});
+	});
+
 	it('maps owner-scoped misses to a path-independent 404', async () => {
 		const current = fixture();
 		current.repository.get.mockRejectedValueOnce(

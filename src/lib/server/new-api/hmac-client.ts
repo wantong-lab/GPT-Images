@@ -15,28 +15,38 @@ const INTERNAL_PATH_PREFIX = '/api/image-internal/v1/';
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
 const MAX_REQUEST_BYTES = 1024 * 1024;
-const SERVICE_PATHS: Readonly<Record<ImageServiceIdentity, ReadonlySet<string>>> = {
-	web: new Set([
-		'/api/image-internal/v1/sso/prepare',
-		'/api/image-internal/v1/sso/exchange',
-		'/api/image-internal/v1/users/verify',
-		'/api/image-internal/v1/tokens/list',
-		'/api/image-internal/v1/tokens/models'
-	]),
-	worker: new Set([
-		'/api/image-internal/v1/tokens/key',
-		'/api/image-internal/v1/logs/lookup'
-	])
+export type ImageServiceIdentity = 'web' | 'worker';
+export type HmacHttpMethod = 'POST' | 'PUT';
+
+const SERVICE_ROUTES: Readonly<
+	Record<ImageServiceIdentity, Readonly<Record<HmacHttpMethod, ReadonlySet<string>>>>
+> = {
+	web: {
+		POST: new Set([
+			'/api/image-internal/v1/sso/prepare',
+			'/api/image-internal/v1/sso/exchange',
+			'/api/image-internal/v1/users/verify',
+			'/api/image-internal/v1/tokens/list',
+			'/api/image-internal/v1/tokens/models'
+		]),
+		PUT: new Set(['/api/image-internal/v1/integration/model-readiness'])
+	},
+	worker: {
+		POST: new Set([
+			'/api/image-internal/v1/tokens/key',
+			'/api/image-internal/v1/logs/lookup'
+		]),
+		PUT: new Set()
+	}
 };
 
-export type ImageServiceIdentity = 'web' | 'worker';
 export type HmacHttpErrorCode = 'token_ip_not_allowed';
 
 export interface PinnedRequest {
 	body: Buffer;
 	headers: Readonly<Record<string, string>>;
 	maxResponseBytes: number;
-	method: 'POST';
+	method: HmacHttpMethod;
 	path: string;
 	target: PinnedTarget;
 	timeoutMs: number;
@@ -187,15 +197,19 @@ class HmacRequestDeadline {
 	}
 }
 
-function validateInternalPath(path: string, service: ImageServiceIdentity): void {
+function validateInternalRoute(
+	method: HmacHttpMethod,
+	path: string,
+	service: ImageServiceIdentity
+): void {
 	if (
 		!path.startsWith(INTERNAL_PATH_PREFIX) ||
 		!/^\/api\/image-internal\/v1\/[a-z0-9/-]+$/.test(path) ||
 		path.includes('//') ||
 		path.endsWith('/') ||
-		!SERVICE_PATHS[service].has(path)
+		!SERVICE_ROUTES[service][method].has(path)
 	) {
-		throw new HmacClientError('New API internal path is not allowed');
+		throw new HmacClientError('New API internal route is not allowed');
 	}
 }
 
@@ -305,8 +319,12 @@ export class NewApiHmacClient {
 		};
 	}
 
-	async #postJsonBuffer(path: string, payload: unknown): Promise<Buffer> {
-		validateInternalPath(path, this.#options.service);
+	async #requestJsonBuffer(
+		method: HmacHttpMethod,
+		path: string,
+		payload: unknown
+	): Promise<Buffer> {
+		validateInternalRoute(method, path, this.#options.service);
 		const deadline = new HmacRequestDeadline(this.#options.timeoutMs);
 		try {
 			const target = await deadline.wait(
@@ -336,7 +354,7 @@ export class NewApiHmacClient {
 			let signature: string;
 			try {
 				signature = createHmac('sha256', secret)
-					.update(canonicalHmacRequest('POST', path, timestamp, nonce, this.#options.revision, body))
+					.update(canonicalHmacRequest(method, path, timestamp, nonce, this.#options.revision, body))
 					.digest('hex');
 			} finally {
 				secret.fill(0);
@@ -347,25 +365,25 @@ export class NewApiHmacClient {
 				Promise.resolve()
 					.then(() => {
 						deadline.assertActive();
-						return this.#options.transport({
-				body,
-				headers: {
-					Accept: 'application/json',
-					'Content-Length': String(body.byteLength),
-					'Content-Type': 'application/json',
-						Host: target.requestHost,
-						'X-Image-Integration-Revision': String(this.#options.revision),
-					'X-Image-Nonce': nonce,
-					'X-Image-Service': this.#options.service,
-					'X-Image-Signature': signature,
-					'X-Image-Timestamp': String(timestamp)
-				},
-				maxResponseBytes: this.#options.maxResponseBytes,
-				method: 'POST',
-				path,
-				target,
-				timeoutMs: transportTimeoutMs
-						});
+							return this.#options.transport({
+								body,
+								headers: {
+									Accept: 'application/json',
+									'Content-Length': String(body.byteLength),
+									'Content-Type': 'application/json',
+									Host: target.requestHost,
+									'X-Image-Integration-Revision': String(this.#options.revision),
+									'X-Image-Nonce': nonce,
+									'X-Image-Service': this.#options.service,
+									'X-Image-Signature': signature,
+									'X-Image-Timestamp': String(timestamp)
+								},
+								maxResponseBytes: this.#options.maxResponseBytes,
+								method,
+								path,
+								target,
+								timeoutMs: transportTimeoutMs
+							});
 					})
 					.then((received) => {
 						if (deadline.expired) {
@@ -401,7 +419,7 @@ export class NewApiHmacClient {
 		payload: unknown,
 		consume: (body: Buffer) => T | Promise<T>
 	): Promise<T> {
-		const body = await this.#postJsonBuffer(path, payload);
+		const body = await this.#requestJsonBuffer('POST', path, payload);
 		try {
 			return await consume(body);
 		} finally {
@@ -417,5 +435,18 @@ export class NewApiHmacClient {
 				throw new HmacClientError('New API returned an invalid response');
 			}
 		});
+	}
+
+	async putJson(path: string, payload: unknown): Promise<unknown> {
+		const body = await this.#requestJsonBuffer('PUT', path, payload);
+		try {
+			try {
+				return JSON.parse(body.toString('utf8')) as unknown;
+			} catch {
+				throw new HmacClientError('New API returned an invalid response');
+			}
+		} finally {
+			body.fill(0);
+		}
 	}
 }

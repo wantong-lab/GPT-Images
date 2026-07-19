@@ -3,8 +3,10 @@ import type { Pool, PoolClient } from 'pg';
 import { withTransaction } from '../db/transaction';
 import { modelCapabilitiesSchema, modelIdSchema } from '../token/model-capabilities';
 import type {
-	AdminModel,
 	AdminIntegrationAddressesResponse,
+	AdminModel,
+	AdminModelCatalog,
+	AdminModelMutationResult,
 	AdminSettingKey,
 	AdminUserQuotaResponse
 } from './types';
@@ -27,6 +29,20 @@ export class AdminResourceNotFoundError extends Error {
 	}
 }
 
+export class AdminModelAlreadyExistsError extends Error {
+	constructor() {
+		super('Model capability already exists');
+		this.name = 'AdminModelAlreadyExistsError';
+	}
+}
+
+export class AdminModelCatalogVersionConflictError extends Error {
+	constructor() {
+		super('Model catalog version changed');
+		this.name = 'AdminModelCatalogVersionConflictError';
+	}
+}
+
 export class AdminIntegrationConflictError extends Error {
 	constructor() {
 		super('Integration address candidate changed or is frozen');
@@ -44,8 +60,16 @@ export interface SettingsUpdateInput {
 	requestId: string;
 }
 
+export interface ModelCreateInput {
+	actorId: string;
+	expectedCatalogVersion: number;
+	model: Readonly<Pick<AdminModel, 'capabilities' | 'display_name' | 'enabled' | 'model_id' | 'reservation_bytes_per_output'>>;
+	requestId: string;
+}
+
 export interface ModelUpdateInput {
 	actorId: string;
+	expectedCatalogVersion: number;
 	modelId: string;
 	patch: Readonly<Partial<Pick<AdminModel, 'capabilities' | 'display_name' | 'enabled' | 'reservation_bytes_per_output'>>>;
 	requestId: string;
@@ -63,6 +87,20 @@ interface ModelRow {
 	model_id: string;
 	reservation_bytes_per_output: string;
 	updated_at: Date;
+}
+
+interface ModelCatalogRow {
+	capabilities: unknown | null;
+	catalog_version: string;
+	display_name: string | null;
+	enabled: boolean | null;
+	model_id: string | null;
+	reservation_bytes_per_output: string | null;
+	updated_at: Date | null;
+}
+
+interface ModelCatalogStateRow {
+	catalog_version: string;
 }
 
 interface QuotaRow {
@@ -128,6 +166,75 @@ function modelFromRow(row: ModelRow): AdminModel {
 		reservation_bytes_per_output: safeNumber(row.reservation_bytes_per_output, 'model reservation'),
 		updated_at: row.updated_at.toISOString()
 	};
+}
+
+function modelFromCatalogRow(row: ModelCatalogRow): AdminModel | undefined {
+	if (row.model_id === null) return undefined;
+	if (
+		row.display_name === null ||
+		row.enabled === null ||
+		row.reservation_bytes_per_output === null ||
+		row.updated_at === null
+	) {
+		throw new AdminRepositoryError('Invalid model catalog row');
+	}
+	return modelFromRow({
+		capabilities: row.capabilities,
+		display_name: row.display_name,
+		enabled: row.enabled,
+		model_id: row.model_id,
+		reservation_bytes_per_output: row.reservation_bytes_per_output,
+		updated_at: row.updated_at
+	});
+}
+
+function isUniqueViolation(error: unknown): boolean {
+	return (
+		typeof error === 'object' &&
+		error !== null &&
+		'code' in error &&
+		(error as { code?: unknown }).code === '23505' &&
+		'constraint' in error &&
+		(error as { constraint?: unknown }).constraint === 'model_capabilities_pkey'
+	);
+}
+
+async function lockModelCatalogVersion(client: PoolClient): Promise<number> {
+	const result = await client.query<ModelCatalogStateRow>(
+		`SELECT catalog_version::text AS catalog_version
+		 FROM model_catalog_state
+		 WHERE singleton = true
+		 FOR UPDATE`
+	);
+	const row = result.rows[0];
+	if (!row) throw new AdminRepositoryError('Model catalog state is unavailable');
+	return safeNumber(row.catalog_version, 'model catalog version');
+}
+
+async function readModelCatalogVersion(client: PoolClient): Promise<number> {
+	const result = await client.query<ModelCatalogStateRow>(
+		`SELECT catalog_version::text AS catalog_version
+		 FROM model_catalog_state
+		 WHERE singleton = true`
+	);
+	const row = result.rows[0];
+	if (!row) throw new AdminRepositoryError('Model catalog state is unavailable');
+	return safeNumber(row.catalog_version, 'model catalog version');
+}
+
+function requireCatalogVersion(current: number, expected: number): void {
+	if (current !== expected) throw new AdminModelCatalogVersionConflictError();
+}
+
+async function requireAdvancedCatalogVersion(
+	client: PoolClient,
+	expectedCatalogVersion: number
+): Promise<number> {
+	const actual = await readModelCatalogVersion(client);
+	if (actual !== expectedCatalogVersion + 1) {
+		throw new AdminRepositoryError('Model catalog version did not advance exactly once');
+	}
+	return actual;
 }
 
 function quotaFromRow(row: QuotaRow): AdminUserQuotaResponse {
@@ -384,25 +491,98 @@ export class AdminRepository {
 		}
 	}
 
-	async listModels(): Promise<AdminModel[]> {
+	async listModels(): Promise<AdminModelCatalog> {
 		try {
-			const result = await this.pool.query<ModelRow>(
-				`SELECT model_id, enabled, display_name, capabilities,
-				        reservation_bytes_per_output::text AS reservation_bytes_per_output,
-				        updated_at
-				 FROM model_capabilities
-				 ORDER BY model_id`
+			const result = await this.pool.query<ModelCatalogRow>(
+				`SELECT state.catalog_version::text AS catalog_version,
+				        model.model_id, model.enabled, model.display_name, model.capabilities,
+				        model.reservation_bytes_per_output::text AS reservation_bytes_per_output,
+				        model.updated_at
+				 FROM model_catalog_state AS state
+				 LEFT JOIN model_capabilities AS model ON true
+				 WHERE state.singleton = true
+				 ORDER BY model.model_id`
 			);
-			return result.rows.map(modelFromRow);
+			const first = result.rows[0];
+			if (!first) throw new AdminRepositoryError('Model catalog state is unavailable');
+			const catalogVersion = safeNumber(first.catalog_version, 'model catalog version');
+			const models: AdminModel[] = [];
+			for (const row of result.rows) {
+				if (safeNumber(row.catalog_version, 'model catalog version') !== catalogVersion) {
+					throw new AdminRepositoryError('Inconsistent model catalog snapshot');
+				}
+				const model = modelFromCatalogRow(row);
+				if (model) models.push(model);
+			}
+			return { catalog_version: catalogVersion, models };
 		} catch (error) {
 			if (error instanceof AdminRepositoryError) throw error;
 			throw new AdminRepositoryError();
 		}
 	}
 
-	async updateModel(input: ModelUpdateInput): Promise<AdminModel> {
+	async createModel(input: ModelCreateInput): Promise<AdminModelMutationResult> {
 		try {
 			return await withTransaction(this.pool, async (client) => {
+				const catalogVersion = await lockModelCatalogVersion(client);
+				requireCatalogVersion(catalogVersion, input.expectedCatalogVersion);
+				const existing = await client.query('SELECT 1 FROM model_capabilities WHERE model_id = $1', [
+					input.model.model_id
+				]);
+				if (existing.rowCount !== 0) throw new AdminModelAlreadyExistsError();
+				const created = await client.query<ModelRow>(
+					`INSERT INTO model_capabilities
+					 (model_id, enabled, display_name, capabilities,
+					  reservation_bytes_per_output, updated_by)
+					 VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+					 RETURNING model_id, enabled, display_name, capabilities,
+					           reservation_bytes_per_output::text AS reservation_bytes_per_output,
+					           updated_at`,
+					[
+						input.model.model_id,
+						input.model.enabled,
+						input.model.display_name,
+						jsonValue(input.model.capabilities),
+						input.model.reservation_bytes_per_output,
+						input.actorId
+					]
+				);
+				const createdRow = created.rows[0];
+				if (!createdRow) throw new AdminRepositoryError('Unable to create model capability');
+				const model = modelFromRow(createdRow);
+				const nextCatalogVersion = await requireAdvancedCatalogVersion(
+					client,
+					input.expectedCatalogVersion
+				);
+				await insertAudit(client, {
+					action: 'model_capability.create',
+					after: { ...model, catalog_version: nextCatalogVersion },
+					actorId: input.actorId,
+					before: {},
+					requestId: input.requestId,
+					targetId: input.model.model_id,
+					targetType: 'setting'
+				});
+				return { catalog_version: nextCatalogVersion, model };
+			});
+		} catch (error) {
+			if (isUniqueViolation(error)) throw new AdminModelAlreadyExistsError();
+			if (
+				error instanceof AdminModelAlreadyExistsError ||
+				error instanceof AdminModelCatalogVersionConflictError ||
+				error instanceof AdminRepositoryError
+			) {
+				throw error;
+			}
+			throw new AdminRepositoryError();
+		}
+	}
+
+	async updateModel(input: ModelUpdateInput): Promise<AdminModelMutationResult> {
+		try {
+			return await withTransaction(this.pool, async (client) => {
+				const catalogVersion = await lockModelCatalogVersion(client);
+				requireCatalogVersion(catalogVersion, input.expectedCatalogVersion);
 				const currentResult = await client.query<ModelRow>(
 					`SELECT model_id, enabled, display_name, capabilities,
 					        reservation_bytes_per_output::text AS reservation_bytes_per_output,
@@ -432,6 +612,7 @@ export class AdminRepository {
 				}
 				assignments.push(`updated_by = $${values.length + 1}`);
 				values.push(input.actorId);
+				assignments.push('updated_at = now()');
 				const updated = await client.query<ModelRow>(
 					`UPDATE model_capabilities
 					 SET ${assignments.join(', ')}
@@ -444,19 +625,29 @@ export class AdminRepository {
 				const afterRow = updated.rows[0];
 				if (!afterRow) throw new AdminRepositoryError('Unable to update model capability');
 				const after = modelFromRow(afterRow);
+				const nextCatalogVersion = await requireAdvancedCatalogVersion(
+					client,
+					input.expectedCatalogVersion
+				);
 				await insertAudit(client, {
 					action: 'model_capability.update',
-					after: { ...after },
+					after: { ...after, catalog_version: nextCatalogVersion },
 					actorId: input.actorId,
-					before: { ...before },
+					before: { ...before, catalog_version: catalogVersion },
 					requestId: input.requestId,
 					targetId: input.modelId,
 					targetType: 'setting'
 				});
-				return after;
+				return { catalog_version: nextCatalogVersion, model: after };
 			});
 		} catch (error) {
-			if (error instanceof AdminRepositoryError || error instanceof AdminResourceNotFoundError) throw error;
+			if (
+				error instanceof AdminModelCatalogVersionConflictError ||
+				error instanceof AdminRepositoryError ||
+				error instanceof AdminResourceNotFoundError
+			) {
+				throw error;
+			}
 			throw new AdminRepositoryError();
 		}
 	}

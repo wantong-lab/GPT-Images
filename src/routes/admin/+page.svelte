@@ -5,6 +5,7 @@
 		CheckCircle2,
 		Database,
 		LoaderCircle,
+		Plus,
 		RefreshCw,
 		Save,
 		Search,
@@ -12,7 +13,9 @@
 		Settings2,
 		ShieldCheck,
 		SlidersHorizontal,
-		UserRound
+		UserRound,
+		UsersRound,
+		X
 	} from '@lucide/svelte';
 
 	type Role = 1 | 10 | 100;
@@ -53,6 +56,9 @@
 		enabled: boolean;
 		reservation_bytes_per_output: number;
 	};
+	type NewModelDraft = ModelDraft & { model_id: string };
+	type ModelCatalogResponse = { catalog_version: number; models: Model[] };
+	type ModelWriteResponse = { catalog_version: number; model: Model };
 	type QuotaResponse = {
 		quota: {
 			effective_quota_bytes: number | null;
@@ -76,6 +82,35 @@
 		retention_days: 0,
 		worker_concurrency: 4
 	};
+	const DEFAULT_MODEL_CAPABILITIES = {
+		background: ['auto', 'opaque', 'transparent'],
+		input_fidelity: ['high', 'low'],
+		max_reference_images: 10,
+		modes: ['generation', 'edit'],
+		n: { default: 1, max: 10, min: 1 },
+		output_compression: { default: 100, max: 100, min: 0, step: 1 },
+		output_format: ['png', 'jpeg', 'webp'],
+		quality: ['auto', 'low', 'medium', 'high'],
+		schema_version: 2,
+		size: ['auto', '1024x1024', '1536x1024', '1024x1536'],
+		size_policy: {
+			default_size: '1024x1024',
+			max_aspect_ratio: 3,
+			max_height: 3824,
+			max_pixels: 8_294_400,
+			max_width: 3824,
+			min_aspect_ratio: 1 / 3,
+			min_height: 512,
+			min_pixels: 655_360,
+			min_width: 512,
+			mode: 'arbitrary',
+			preset_ratios: ['auto', '1:1', '3:4', '4:3', '3:2', '2:3', '9:16', '16:9', '4:7'],
+			resolution_tiers: ['1k', '2k', '4k'],
+			step: 16
+		},
+		supports_mask: true
+	};
+	const MODEL_ID_HTML_PATTERN = '[A-Za-z0-9][A-Za-z0-9._:\\/\\-]{0,254}';
 
 	let me: MeResponse | null = $state(null);
 		let settings: Settings = $state({ ...EMPTY_SETTINGS });
@@ -90,7 +125,10 @@
 		});
 	let ssoConfigured = $state(false);
 	let models: Model[] = $state([]);
+	let catalogVersion = $state(0);
 	let modelDrafts: Record<string, ModelDraft> = $state({});
+	let newModel: NewModelDraft = $state(emptyNewModelDraft());
+	let showCreateModel = $state(false);
 	let quotaUserId = $state('');
 	let quotaMode = $state<'fixed' | 'inherit' | 'unlimited'>('inherit');
 	let quotaBytes = $state(0);
@@ -99,12 +137,14 @@
 		let savingSettings = $state(false);
 		let savingIntegration = $state(false);
 	let savingModel = $state<string | null>(null);
+	let creatingModel = $state(false);
 	let loadingQuota = $state(false);
 	let savingQuota = $state(false);
 	let error = $state('');
 	let success = $state('');
 	let quotaError = $state('');
 	let modelError = $state('');
+	let modelSuccess = $state('');
 
 	const currentUser = $derived.by(() => (me === null ? null : me.user));
 	const isAdmin = $derived(Boolean(currentUser && currentUser.role >= 10));
@@ -124,18 +164,48 @@
 			cache: 'no-store',
 			headers: { Accept: 'application/json', ...(init.headers ?? {}) }
 		});
+		let payload: unknown;
 		try {
-			const payload = await response.json();
-			if (!response.ok) throw new Error(apiErrorMessage(payload, `请求失败（${response.status}）。`));
-			return payload as T;
+			payload = await response.json();
 		} catch {
 			if (!response.ok) throw new Error(`请求失败（${response.status}）。`);
 			throw new Error('服务返回了无效响应。');
 		}
+		if (!response.ok) throw new Error(apiErrorMessage(payload, `请求失败（${response.status}）。`));
+		return payload as T;
 	}
 
 	function writeJson(value: unknown): string {
 		return JSON.stringify(value, null, 2);
+	}
+
+	function emptyNewModelDraft(): NewModelDraft {
+		return {
+			capabilities: writeJson(DEFAULT_MODEL_CAPABILITIES),
+			display_name: '',
+			enabled: false,
+			model_id: '',
+			reservation_bytes_per_output: 52_428_800
+		};
+	}
+
+	function draftFromModel(model: Model): ModelDraft {
+		return {
+			capabilities: writeJson(model.capabilities),
+			display_name: model.display_name,
+			enabled: model.enabled,
+			reservation_bytes_per_output: model.reservation_bytes_per_output
+		};
+	}
+
+	function parseCapabilities(value: string): Record<string, unknown> {
+		try {
+			const parsed = JSON.parse(value) as unknown;
+			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+			return parsed as Record<string, unknown>;
+		} catch {
+			throw new Error('模型能力必须是有效的 JSON 对象。');
+		}
 	}
 
 	function formatBytes(value: number | null): string {
@@ -174,11 +244,12 @@
 			if (!isAdmin) throw new Error('当前账户没有管理权限。');
 			const [settingsResponse, modelsResponse] = await Promise.all([
 				requestJson<SettingsResponse>('/api/v1/admin/settings'),
-				requestJson<{ models: Model[] }>('/api/v1/admin/models')
+				requestJson<ModelCatalogResponse>('/api/v1/admin/models')
 			]);
 			settings = { ...EMPTY_SETTINGS, ...settingsResponse.settings };
 				ssoConfigured = settingsResponse.sso?.hmac_configured ?? false;
 				models = modelsResponse.models;
+				catalogVersion = modelsResponse.catalog_version;
 				if (currentUser?.role === 100) {
 					integrationAddresses = await requestJson<IntegrationAddresses>(
 						'/api/v1/admin/integration/addresses'
@@ -187,12 +258,7 @@
 			modelDrafts = Object.fromEntries(
 				models.map((model) => [
 					model.model_id,
-					{
-						capabilities: writeJson(model.capabilities),
-						display_name: model.display_name,
-						enabled: model.enabled,
-						reservation_bytes_per_output: model.reservation_bytes_per_output
-					} satisfies ModelDraft
+					draftFromModel(model)
 				])
 			);
 		} catch (caught) {
@@ -267,38 +333,71 @@
 		modelDrafts[modelId] = { ...current, [field]: value } as ModelDraft;
 	}
 
+	function cancelCreateModel(): void {
+		showCreateModel = false;
+		newModel = emptyNewModelDraft();
+		modelError = '';
+		modelSuccess = '';
+	}
+
+	function submitCreateModel(event: SubmitEvent): void {
+		event.preventDefault();
+		void createModel();
+	}
+
+	async function createModel(): Promise<void> {
+		if (!me || !isAdmin || creatingModel) return;
+		modelError = '';
+		modelSuccess = '';
+		creatingModel = true;
+		try {
+			const result = await requestJson<ModelWriteResponse>('/api/v1/admin/models', {
+				body: JSON.stringify({
+					capabilities: parseCapabilities(newModel.capabilities),
+					display_name: newModel.display_name,
+					enabled: newModel.enabled,
+					expected_catalog_version: catalogVersion,
+					model_id: newModel.model_id,
+					reservation_bytes_per_output: newModel.reservation_bytes_per_output
+				}),
+				headers: headers(),
+				method: 'POST'
+			});
+			catalogVersion = result.catalog_version;
+			models = [...models, result.model].sort((left, right) => left.model_id.localeCompare(right.model_id));
+			modelDrafts[result.model.model_id] = draftFromModel(result.model);
+			showCreateModel = false;
+			newModel = emptyNewModelDraft();
+			modelSuccess = '模型已创建。';
+		} catch (caught) {
+			modelError = caught instanceof Error ? caught.message : '模型创建失败。';
+		} finally {
+			creatingModel = false;
+		}
+	}
+
 	async function saveModel(modelId: string): Promise<void> {
 		const draft = modelDrafts[modelId];
 		if (!draft) return;
 		modelError = '';
+		modelSuccess = '';
 		savingModel = modelId;
 		try {
-			let capabilities: Record<string, unknown>;
-			try {
-				const parsed = JSON.parse(draft.capabilities) as unknown;
-				if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
-				capabilities = parsed as Record<string, unknown>;
-			} catch {
-				throw new Error('模型能力必须是有效的 JSON 对象。');
-			}
-			const result = await requestJson<{ model: Model }>(`/api/v1/admin/models/${encodeURIComponent(modelId)}`, {
+			const result = await requestJson<ModelWriteResponse>(`/api/v1/admin/models/${encodeURIComponent(modelId)}`, {
 				body: JSON.stringify({
-					capabilities,
+					capabilities: parseCapabilities(draft.capabilities),
 					display_name: draft.display_name,
 					enabled: draft.enabled,
+					expected_catalog_version: catalogVersion,
 					reservation_bytes_per_output: draft.reservation_bytes_per_output
 				}),
 				headers: headers(),
 				method: 'PATCH'
 			});
+			catalogVersion = result.catalog_version;
 			models = models.map((model) => (model.model_id === modelId ? result.model : model));
-			modelDrafts[modelId] = {
-				capabilities: writeJson(result.model.capabilities),
-				display_name: result.model.display_name,
-				enabled: result.model.enabled,
-				reservation_bytes_per_output: result.model.reservation_bytes_per_output
-			};
-			modelError = '模型配置已保存。';
+			modelDrafts[modelId] = draftFromModel(result.model);
+			modelSuccess = '模型配置已保存。';
 		} catch (caught) {
 			modelError = caught instanceof Error ? caught.message : '模型配置保存失败。';
 		} finally {
@@ -353,9 +452,20 @@
 </svelte:head>
 
 <section class="admin-page" aria-labelledby="admin-page-title">
+	<aside class="admin-service-sidebar" aria-label="管理模块">
+		<div class="admin-service-intro"><span>NOEMA</span><strong>服务目录</strong></div>
+		<nav>
+			<a href="#settings-title" class="active"><span class="admin-service-icon"><Settings2 size={16} /></span><span><strong>运行策略</strong><small>配额、并发与连接</small></span></a>
+			<a href="#models-title"><span class="admin-service-icon"><SlidersHorizontal size={16} /></span><span><strong>模型目录</strong><small>{models.length} 个模型</small></span></a>
+			<a href="#quota-title"><span class="admin-service-icon"><UsersRound size={16} /></span><span><strong>用户配额</strong><small>单用户覆盖策略</small></span></a>
+		</nav>
+		<div class="admin-service-footer"><span class="status-dot status-ready"></span><span>服务配置可用</span></div>
+	</aside>
+	<div class="admin-editor-scroll">
+	<div class="admin-editor">
 	<header class="admin-page-heading">
 		<div>
-			<p class="section-kicker">管理控制台</p>
+			<p class="section-kicker">管理控制台 / PLATFORM</p>
 			<h1 id="admin-page-title">服务配置</h1>
 			<p>维护生成策略、模型能力和用户存储配额。</p>
 		</div>
@@ -394,8 +504,9 @@
 		</section>
 
 		<section class="admin-section" aria-labelledby="models-title">
-			<header class="admin-section-header"><div class="admin-section-title"><SlidersHorizontal aria-hidden="true" size={18} /><div><h2 id="models-title">模型能力目录</h2><p>控制模型是否开放，并维护上游参数白名单。</p></div></div>{#if modelError}<span class="admin-inline-message" role="status">{modelError}</span>{/if}</header>
-			{#if models.length === 0}<p class="admin-empty">暂无模型能力记录。</p>{:else}<div class="model-list">{#each models as model (model.model_id)}{@const draft = modelDrafts[model.model_id]}<article class="model-row"><div class="model-row-heading"><div><p class="model-id">{model.model_id}</p><p class="model-updated">更新于 {new Date(model.updated_at).toLocaleString()}</p></div><label class="admin-toggle model-toggle" for={`model-enabled-${model.model_id}`}><input id={`model-enabled-${model.model_id}`} type="checkbox" checked={draft?.enabled ?? model.enabled} onchange={(event) => updateDraft(model.model_id, 'enabled', (event.currentTarget as HTMLInputElement).checked)} /><span><strong>开放</strong></span></label></div>{#if draft}<div class="admin-form-grid admin-form-grid-model"><div class="admin-field"><label for={`model-name-${model.model_id}`}>显示名称</label><input id={`model-name-${model.model_id}`} value={draft.display_name} oninput={(event) => updateDraft(model.model_id, 'display_name', (event.currentTarget as HTMLInputElement).value)} /></div><div class="admin-field"><label for={`model-reservation-${model.model_id}`}>单张预留字节</label><input id={`model-reservation-${model.model_id}`} type="number" min="0" max="9007199254740991" step="1" value={draft.reservation_bytes_per_output} oninput={(event) => updateDraft(model.model_id, 'reservation_bytes_per_output', Number((event.currentTarget as HTMLInputElement).value))} /><small>{formatBytes(draft.reservation_bytes_per_output)}</small></div><div class="admin-field admin-field-wide"><label for={`model-capabilities-${model.model_id}`}>能力 JSON</label><textarea id={`model-capabilities-${model.model_id}`} rows="8" value={draft.capabilities} oninput={(event) => updateDraft(model.model_id, 'capabilities', (event.currentTarget as HTMLTextAreaElement).value)}></textarea></div></div><div class="model-row-actions"><button class="secondary-button" type="button" onclick={() => void saveModel(model.model_id)} disabled={savingModel === model.model_id}><Save aria-hidden="true" size={15} />{savingModel === model.model_id ? '保存中…' : '保存模型'}</button></div>{/if}</article>{/each}</div>{/if}
+			<header class="admin-section-header"><div class="admin-section-title"><SlidersHorizontal aria-hidden="true" size={18} /><div><h2 id="models-title">模型能力目录</h2><p>目录版本 {catalogVersion} · 控制模型是否开放，并维护上游参数白名单。</p></div></div><div class="model-catalog-actions">{#if modelSuccess}<span class="admin-inline-message" role="status">{modelSuccess}</span>{/if}{#if modelError}<span class="admin-inline-message admin-inline-error" role="alert">{modelError}</span>{/if}<button class="secondary-button" type="button" onclick={() => (showCreateModel = true)} disabled={showCreateModel || creatingModel}><Plus aria-hidden="true" size={15} />新增模型</button></div></header>
+			{#if showCreateModel}<form class="model-row model-create-row" onsubmit={submitCreateModel}><div class="model-row-heading"><div><p class="model-id">新增模型</p><p class="model-updated">新模型默认停用，确认能力后再开放。</p></div><button class="icon-button" type="button" onclick={cancelCreateModel} aria-label="取消新增模型" title="取消"><X aria-hidden="true" size={16} /></button></div><div class="admin-form-grid admin-form-grid-model"><div class="admin-field"><label for="new-model-id">模型 ID</label><input id="new-model-id" bind:value={newModel.model_id} required maxlength="255" pattern={MODEL_ID_HTML_PATTERN} autocomplete="off" placeholder="gpt-image-2" /></div><div class="admin-field"><label for="new-model-name">显示名称</label><input id="new-model-name" bind:value={newModel.display_name} required maxlength="255" autocomplete="off" placeholder="GPT Image 2" /></div><div class="admin-field"><label for="new-model-reservation">单张预留字节</label><input id="new-model-reservation" bind:value={newModel.reservation_bytes_per_output} type="number" min="0" max="9007199254740991" step="1" required /><small>{formatBytes(newModel.reservation_bytes_per_output)}</small></div><label class="admin-toggle model-toggle" for="new-model-enabled"><input id="new-model-enabled" type="checkbox" bind:checked={newModel.enabled} /><span><strong>创建后开放</strong><small>建议完成能力确认后再开启。</small></span></label><div class="admin-field admin-field-wide"><label for="new-model-capabilities">能力 JSON</label><textarea id="new-model-capabilities" rows="8" bind:value={newModel.capabilities} required></textarea></div></div><div class="model-row-actions"><button class="primary-button" type="submit" disabled={creatingModel}><Save aria-hidden="true" size={15} />{creatingModel ? '创建中…' : '创建模型'}</button></div></form>{/if}
+			{#if models.length === 0}<p class="admin-empty">暂无模型能力记录，请手动新增或从 New API 同步。</p>{:else}<div class="model-list">{#each models as model (model.model_id)}{@const draft = modelDrafts[model.model_id]}<article class="model-row"><div class="model-row-heading"><div><p class="model-id">{model.model_id}</p><p class="model-updated">更新于 {new Date(model.updated_at).toLocaleString()}</p></div><label class="admin-toggle model-toggle" for={`model-enabled-${model.model_id}`}><input id={`model-enabled-${model.model_id}`} type="checkbox" checked={draft?.enabled ?? model.enabled} onchange={(event) => updateDraft(model.model_id, 'enabled', (event.currentTarget as HTMLInputElement).checked)} /><span><strong>开放</strong></span></label></div>{#if draft}<div class="admin-form-grid admin-form-grid-model"><div class="admin-field"><label for={`model-name-${model.model_id}`}>显示名称</label><input id={`model-name-${model.model_id}`} value={draft.display_name} oninput={(event) => updateDraft(model.model_id, 'display_name', (event.currentTarget as HTMLInputElement).value)} /></div><div class="admin-field"><label for={`model-reservation-${model.model_id}`}>单张预留字节</label><input id={`model-reservation-${model.model_id}`} type="number" min="0" max="9007199254740991" step="1" value={draft.reservation_bytes_per_output} oninput={(event) => updateDraft(model.model_id, 'reservation_bytes_per_output', Number((event.currentTarget as HTMLInputElement).value))} /><small>{formatBytes(draft.reservation_bytes_per_output)}</small></div><div class="admin-field admin-field-wide"><label for={`model-capabilities-${model.model_id}`}>能力 JSON</label><textarea id={`model-capabilities-${model.model_id}`} rows="8" value={draft.capabilities} oninput={(event) => updateDraft(model.model_id, 'capabilities', (event.currentTarget as HTMLTextAreaElement).value)}></textarea></div></div><div class="model-row-actions"><button class="secondary-button" type="button" onclick={() => void saveModel(model.model_id)} disabled={savingModel === model.model_id}><Save aria-hidden="true" size={15} />{savingModel === model.model_id ? '保存中…' : '保存模型'}</button></div>{/if}</article>{/each}</div>{/if}
 		</section>
 
 		<section class="admin-section" aria-labelledby="quota-title">
@@ -405,4 +516,6 @@
 			{#if quotaResult}<div class="quota-result"><div class="quota-user"><UserRound aria-hidden="true" size={17} /><div><strong>{quotaResult.user.username}</strong><span>{quotaResult.user.id} · New API 用户 {quotaResult.user.new_api_user_id}</span></div></div><div class="quota-stats"><span>已用 {formatBytes(quotaResult.quota.result_bytes)}</span><span>临时 {formatBytes(quotaResult.quota.temporary_bytes)}</span><span>预留 {formatBytes(quotaResult.quota.reserved_bytes)}</span><strong class:quota-over={quotaResult.quota.over_quota}>{quotaResult.quota.over_quota ? '已超额' : `有效配额 ${formatBytes(quotaResult.quota.effective_quota_bytes)}`}</strong></div><div class="quota-edit"><div class="admin-field"><label for="quota-mode">配额模式</label><select id="quota-mode" bind:value={quotaMode}><option value="inherit">继承全局默认</option><option value="fixed">固定字节数</option><option value="unlimited">无限制</option></select></div>{#if quotaMode === 'fixed'}<div class="admin-field"><label for="quota-bytes">固定配额（字节）</label><input id="quota-bytes" type="number" min="0" max="9007199254740991" step="1" bind:value={quotaBytes} /><small>{formatBytes(quotaBytes)}</small></div>{/if}<button class="secondary-button quota-save-button" type="button" onclick={() => void saveQuota()} disabled={savingQuota}><Save aria-hidden="true" size={15} />{savingQuota ? '保存中…' : '保存配额'}</button></div></div>{/if}
 		</section>
 	{/if}
+	</div>
+	</div>
 </section>

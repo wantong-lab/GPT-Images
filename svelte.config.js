@@ -24,7 +24,11 @@ const config = {
 				'img-src': ['self', 'data:', 'blob:'],
 				'object-src': ['none'],
 				'script-src': ['self'],
-				'style-src': ['self']
+				'style-src': [
+					'self',
+					'unsafe-hashes',
+					'sha256-S8qMpvofolR8Mpjy4kQvEm7m1q8clzU4dfDH0AmvZjo='
+				]
 			}
 		}
 	}

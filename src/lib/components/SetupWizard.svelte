@@ -2,6 +2,10 @@
 	import { onDestroy } from 'svelte';
 	import { CircleCheck, Copy, Eye, KeyRound, LoaderCircle, PlugZap, Save } from '@lucide/svelte';
 
+	const PROMOTION_RETRY_DELAY_MS = 3_000;
+	const PROMOTION_WAIT_WINDOW_MS = 9 * 60_000;
+	const MAX_FAILED_PROBE_RETRIES = 3;
+
 	interface SetupState {
 		address_draft: {
 			new_api_public_url: string;
@@ -48,8 +52,16 @@
 	let promotionPhase: PromotionProgress['phase'] | '' = '';
 	let probeSummary = '';
 	let pollTimer: ReturnType<typeof setTimeout> | undefined;
+	let promotionWaitDeadline = 0;
+	let failedProbeRetries = 0;
+	let promotionLoopGeneration = 0;
+	let promotionRequest: AbortController | undefined;
+	let destroyed = false;
 
 	onDestroy(() => {
+		destroyed = true;
+		promotionLoopGeneration += 1;
+		promotionRequest?.abort();
 		if (pollTimer) clearTimeout(pollTimer);
 	});
 
@@ -85,64 +97,155 @@
 			: '';
 	}
 
-	async function pollPromotion(): Promise<void> {
-		if (!promotionId) return;
+	function hasFailedProbe(progress: PromotionProgress): boolean {
+		return Boolean(progress.probes && Object.values(progress.probes).includes('failed'));
+	}
+
+	function loopIsActive(generation: number): boolean {
+		return !destroyed && generation === promotionLoopGeneration;
+	}
+
+	function clearPollTimer(): void {
+		if (pollTimer) clearTimeout(pollTimer);
+		pollTimer = undefined;
+	}
+
+	function schedulePromotionTimer(
+		generation: number,
+		callback: () => void,
+		delayMs: number
+	): void {
+		if (!loopIsActive(generation)) return;
+		clearPollTimer();
+		pollTimer = setTimeout(() => {
+			pollTimer = undefined;
+			if (loopIsActive(generation)) callback();
+		}, delayMs);
+	}
+
+	function beginPromotionLoop(): number {
+		promotionLoopGeneration += 1;
+		promotionRequest?.abort();
+		promotionRequest = undefined;
+		clearPollTimer();
+		return promotionLoopGeneration;
+	}
+
+	function schedulePromotionStart(generation: number): void {
+		if (Date.now() >= promotionWaitDeadline) {
+			message = '等待 New API 超时，请在 New API 中重新保存配置后再试。';
+			return;
+		}
+		schedulePromotionTimer(
+			generation,
+			() => void startPromotion(false, generation),
+			PROMOTION_RETRY_DELAY_MS
+		);
+	}
+
+	function retryFailedProbes(progress: PromotionProgress, generation: number): boolean {
+		if (!hasFailedProbe(progress)) return false;
+		if (failedProbeRetries >= MAX_FAILED_PROBE_RETRIES) {
+			message = '连接验证未通过，请检查地址后重试。';
+			return true;
+		}
+		failedProbeRetries += 1;
+		message = 'New API 已收到候选，正在重试连接验证。';
+		schedulePromotionStart(generation);
+		return true;
+	}
+
+	async function pollPromotion(generation: number): Promise<void> {
+		if (!loopIsActive(generation) || !promotionId) return;
+		const controller = new AbortController();
+		promotionRequest = controller;
 		try {
 			const response = await fetch(`/api/v1/setup/promotions/${encodeURIComponent(promotionId)}`, {
-				cache: 'no-store'
+				cache: 'no-store',
+				signal: controller.signal
 			});
+			if (!loopIsActive(generation)) return;
 			if (response.status === 410) {
 				window.location.reload();
 				return;
 			}
 			if (!response.ok) throw new Error(await readMessage(response));
 			const progress = (await response.json()) as PromotionProgress;
+			if (!loopIsActive(generation)) return;
 			applyProgress(progress);
 			if (progress.phase === 'acked') {
 				message = 'New API 连接已启用。';
-				pollTimer = setTimeout(() => window.location.reload(), 600);
+				schedulePromotionTimer(generation, () => window.location.reload(), 600);
 				return;
 			}
 			if (progress.phase === 'expired' || progress.phase === 'failed') {
 				message = '连接验证未通过，请检查地址后重试。';
 				return;
 			}
-			pollTimer = setTimeout(() => void pollPromotion(), 1_500);
+			if (retryFailedProbes(progress, generation)) return;
+			schedulePromotionTimer(generation, () => void pollPromotion(generation), 1_500);
 		} catch (error) {
-			message = error instanceof Error ? error.message : '连接状态读取失败。';
+			if (loopIsActive(generation) && !controller.signal.aborted) {
+				message = error instanceof Error ? error.message : '连接状态读取失败。';
+			}
+		} finally {
+			if (promotionRequest === controller) promotionRequest = undefined;
 		}
 	}
 
-	async function startPromotion(): Promise<void> {
-		if (!csrfToken || busy || candidateVersion < 1) return;
+	async function startPromotion(manual: boolean, existingGeneration?: number): Promise<void> {
+		if (!csrfToken || candidateVersion < 1) return;
+		if (busy) {
+			if (!manual && existingGeneration !== undefined) schedulePromotionStart(existingGeneration);
+			return;
+		}
+		const generation = manual ? beginPromotionLoop() : existingGeneration;
+		if (generation === undefined || !loopIsActive(generation)) return;
+		if (manual) {
+			promotionWaitDeadline = Date.now() + PROMOTION_WAIT_WINDOW_MS;
+			failedProbeRetries = 0;
+		}
 		busy = true;
 		message = '';
-		if (pollTimer) clearTimeout(pollTimer);
+		clearPollTimer();
+		const controller = new AbortController();
+		promotionRequest = controller;
 		try {
 			const response = await fetch('/api/v1/setup/promotions', {
 				headers: { 'X-CSRF-Token': csrfToken },
-				method: 'POST'
+				method: 'POST',
+				signal: controller.signal
 			});
+			if (!loopIsActive(generation)) return;
 			if (response.status === 410) {
 				window.location.reload();
 				return;
 			}
 			if (!response.ok) throw new Error(await readMessage(response));
 			const progress = (await response.json()) as PromotionProgress;
+			if (!loopIsActive(generation)) return;
 			applyProgress(progress);
 			if (progress.phase === 'waiting') {
 				message = '等待 New API 提交配对候选。';
+				schedulePromotionStart(generation);
 			} else if (progress.phase === 'acked') {
 				message = 'New API 连接已启用。';
-				pollTimer = setTimeout(() => window.location.reload(), 600);
+				schedulePromotionTimer(generation, () => window.location.reload(), 600);
+			} else if (progress.phase === 'expired' || progress.phase === 'failed') {
+				message = '连接验证未通过，请检查地址后重试。';
+			} else if (retryFailedProbes(progress, generation)) {
+				return;
 			} else if (promotionId) {
 				message = '正在验证 New API 连接。';
-				pollTimer = setTimeout(() => void pollPromotion(), 1_000);
+				schedulePromotionTimer(generation, () => void pollPromotion(generation), 1_000);
 			}
 		} catch (error) {
-			message = error instanceof Error ? error.message : '连接验证失败。';
+			if (loopIsActive(generation) && !controller.signal.aborted) {
+				message = error instanceof Error ? error.message : '连接验证失败。';
+			}
 		} finally {
-			busy = false;
+			if (promotionRequest === controller) promotionRequest = undefined;
+			if (loopIsActive(generation)) busy = false;
 		}
 	}
 
@@ -273,7 +376,7 @@
 				<Eye aria-hidden="true" size={17} />
 				<span>查看服务密钥</span>
 			</button>
-			<button class="secondary" disabled={busy || candidateVersion < 1} onclick={startPromotion} type="button">
+			<button class="secondary" disabled={busy || candidateVersion < 1} onclick={() => void startPromotion(true)} type="button">
 				{#if busy && promotionPhase}<LoaderCircle class="spin" aria-hidden="true" size={17} />{:else}<PlugZap aria-hidden="true" size={17} />{/if}
 				<span>验证并启用</span>
 			</button>

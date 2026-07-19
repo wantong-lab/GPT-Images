@@ -1,0 +1,28 @@
+services:
+  new-api:
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        cp /run/gpt-images-test-tls/server.crt
+        /usr/local/share/ca-certificates/gpt-images-test-tls.crt
+        && update-ca-certificates
+        && exec /new-api --log-dir /app/logs
+    volumes:
+      - ./deploy/test-tls/server.crt:/run/gpt-images-test-tls/server.crt:ro
+
+  new-api-tls-proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      new-api:
+        condition: service_healthy
+    volumes:
+      - ./deploy/test-tls/new-api-nginx-host.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/test-tls/server.crt:/etc/nginx/tls/server.crt:ro
+      - ./deploy/test-tls/server.key:/etc/nginx/tls/server.key:ro
+    network_mode: host
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-check-certificate -q -O - https://127.0.0.1:3444/api/status | grep -q '\"success\":true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12

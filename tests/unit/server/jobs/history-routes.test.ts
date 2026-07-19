@@ -26,6 +26,7 @@ import {
 	GET as getJob
 } from '../../../../src/routes/api/v1/jobs/[job_id]/+server';
 import { POST as cancelJob } from '../../../../src/routes/api/v1/jobs/[job_id]/cancel/+server';
+import { POST as regenerateJob } from '../../../../src/routes/api/v1/jobs/[job_id]/regenerate/+server';
 import { POST as retryJob } from '../../../../src/routes/api/v1/jobs/[job_id]/retry/+server';
 import type { RequestAuth, UserRole } from '$lib/server/auth/types';
 import { AppError } from '$lib/server/errors';
@@ -88,7 +89,7 @@ function serviceFixture() {
 		deleteJob: vi.fn(async () => ({ pendingFiles: 2 })),
 		get: vi.fn(async () => ({ id: JOB_ID, images: [], status: 'succeeded' })),
 		list: vi.fn(async () => ({
-			jobs: [{ id: JOB_ID, status: 'succeeded' }],
+			jobs: [{ id: JOB_ID, status: 'succeeded', title: '未来主义海边美术馆' }],
 			nextCursor: 'next_cursor'
 		})),
 		openAdminImage: vi.fn(async () => ({
@@ -116,16 +117,18 @@ interface RetryRouteResult {
 }
 
 function submissionServiceFixture() {
+	const result = async (): Promise<RetryRouteResult> => ({
+		disposition: 'created' as const,
+		job: {
+			createdAt: new Date('2026-07-17T12:00:00.123Z'),
+			id: '99999999-9999-4999-8999-999999999999',
+			reservationBytes: 8_388_608,
+			status: 'queued' as const
+		}
+	});
 	return {
-		retry: vi.fn(async (): Promise<RetryRouteResult> => ({
-			disposition: 'created' as const,
-			job: {
-				createdAt: new Date('2026-07-17T12:00:00.123Z'),
-				id: '99999999-9999-4999-8999-999999999999',
-				reservationBytes: 8_388_608,
-				status: 'queued' as const
-			}
-		}))
+		regenerate: vi.fn(result),
+		retry: vi.fn(result)
 	};
 }
 
@@ -349,6 +352,93 @@ describe('POST /api/v1/jobs/{job_id}/retry', () => {
 	});
 });
 
+describe('POST /api/v1/jobs/{job_id}/regenerate', () => {
+	it.each([
+		['created', 202],
+		['replayed', 200]
+	] as const)('returns a %s regenerated job with status %i', async (disposition, status) => {
+		submissionService.regenerate.mockResolvedValueOnce({
+			disposition,
+			job: {
+				createdAt: new Date('2026-07-17T12:00:00.123Z'),
+				id: '99999999-9999-4999-8999-999999999999',
+				reservationBytes: 8_388_608,
+				status: 'queued'
+			}
+		});
+		const response = await regenerateJob(
+			mutationEvent({
+				headers: { 'Idempotency-Key': IDEMPOTENCY_KEY },
+				method: 'POST',
+				params: { job_id: JOB_ID },
+				path: `/api/v1/jobs/${JOB_ID}/regenerate`
+			}) as never
+		);
+
+		expect(response.status).toBe(status);
+		expect(response.headers.get('Cache-Control')).toBe('no-store');
+		expect(await response.json()).toEqual({
+			job: {
+				created_at: '2026-07-17T12:00:00.123Z',
+				id: '99999999-9999-4999-8999-999999999999',
+				reserved_bytes: 8_388_608,
+				status: 'queued'
+			},
+			poll_after_ms: 1500
+		});
+		expect(submissionService.regenerate).toHaveBeenCalledWith({
+			idempotencyKey: IDEMPOTENCY_KEY,
+			identity: { newApiUserId: 7, userId: USER_ID },
+			requestId: 'req_history_route',
+			sourceJobId: JOB_ID
+		});
+	});
+
+	it('preserves the succeeded-source state conflict without attempting another operation', async () => {
+		submissionService.regenerate.mockRejectedValueOnce(
+			new AppError('INVALID_JOB_STATE', 'internal detail', 409)
+		);
+		const response = await regenerateJob(
+			mutationEvent({
+				headers: { 'Idempotency-Key': IDEMPOTENCY_KEY },
+				method: 'POST',
+				params: { job_id: JOB_ID },
+				path: `/api/v1/jobs/${JOB_ID}/regenerate`
+			}) as never
+		);
+
+		await expectError(response, 409, 'INVALID_JOB_STATE');
+		expect(submissionService.retry).not.toHaveBeenCalled();
+	});
+
+	it('rejects missing idempotency, query parameters, and a non-empty body before service access', async () => {
+		for (const event of [
+			mutationEvent({
+				method: 'POST',
+				params: { job_id: JOB_ID },
+				path: `/api/v1/jobs/${JOB_ID}/regenerate`
+			}),
+			mutationEvent({
+				headers: { 'Idempotency-Key': IDEMPOTENCY_KEY },
+				method: 'POST',
+				params: { job_id: JOB_ID },
+				path: `/api/v1/jobs/${JOB_ID}/regenerate`,
+				query: '?force=1'
+			}),
+			mutationEvent({
+				body: '{}',
+				headers: { 'Idempotency-Key': IDEMPOTENCY_KEY },
+				method: 'POST',
+				params: { job_id: JOB_ID },
+				path: `/api/v1/jobs/${JOB_ID}/regenerate`
+			})
+		]) {
+			await expectError(await regenerateJob(event as never), 400, 'INVALID_REQUEST');
+		}
+		expect(submissionService.regenerate).not.toHaveBeenCalled();
+	});
+});
+
 describe('GET /api/v1/jobs', () => {
 	it.each([
 		['USER', 1 as const, USER_ID],
@@ -365,7 +455,7 @@ describe('GET /api/v1/jobs', () => {
 		expect(response.status).toBe(200);
 		expect(response.headers.get('Cache-Control')).toBe('no-store');
 		expect(await response.json()).toEqual({
-			jobs: [{ id: JOB_ID, status: 'succeeded' }],
+			jobs: [{ id: JOB_ID, status: 'succeeded', title: '未来主义海边美术馆' }],
 			next_cursor: 'next_cursor'
 		});
 		expect(service.list).toHaveBeenCalledWith({
@@ -777,6 +867,19 @@ describe('user-route authentication and CSRF boundaries', () => {
 				)
 		],
 		[
+			'job regeneration',
+			(auth: RequestAuth) =>
+				regenerateJob(
+					mutationEvent({
+						auth,
+						headers: { 'Idempotency-Key': IDEMPOTENCY_KEY },
+						method: 'POST',
+						params: { job_id: JOB_ID },
+						path: `/api/v1/jobs/${JOB_ID}/regenerate`
+					}) as never
+				)
+		],
+		[
 			'job deletion',
 			(auth: RequestAuth) =>
 				deleteJob(
@@ -842,6 +945,19 @@ describe('user-route authentication and CSRF boundaries', () => {
 					}) as never
 				),
 			() => submissionService.retry
+		],
+		[
+			'job regeneration',
+			(headers: Record<string, string>) =>
+				regenerateJob(
+					mutationEvent({
+						headers: { 'Idempotency-Key': IDEMPOTENCY_KEY, ...headers },
+						method: 'POST',
+						params: { job_id: JOB_ID },
+						path: `/api/v1/jobs/${JOB_ID}/regenerate`
+					}) as never
+				),
+			() => submissionService.regenerate
 		],
 		[
 			'job deletion',

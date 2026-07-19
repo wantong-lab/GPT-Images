@@ -12,12 +12,15 @@ const configMocks = vi.hoisted(() => ({
 	}))
 }));
 const runtimeMocks = vi.hoisted(() => ({ getAuthRuntime: vi.fn() }));
+const integrationRuntimeMocks = vi.hoisted(() => ({ getIntegrationRuntime: vi.fn() }));
 vi.mock('$lib/server/config', () => configMocks);
 vi.mock('$lib/server/auth/runtime', () => runtimeMocks);
+vi.mock('$lib/server/integration/runtime', () => integrationRuntimeMocks);
 
 import { GET as startSso } from '../../../../src/routes/auth/start/+server';
 import { GET as callbackSso } from '../../../../src/routes/auth/callback/+server';
 import { GET as linkedLogout } from '../../../../src/routes/auth/logout/+server';
+import { GET as authLogin } from '../../../../src/routes/auth/login/+server';
 import { POST as apiLogout } from '../../../../src/routes/api/v1/auth/logout/+server';
 import { deriveCsrfToken } from '$lib/server/auth/csrf';
 import type { AuthenticatedRequestAuth, RequestAuth } from '$lib/server/auth/types';
@@ -48,6 +51,105 @@ beforeEach(() => {
 	configMocks.getConfig.mockReset();
 	configMocks.getConfig.mockReturnValue({ appOrigin, logLevel: 'silent' });
 	runtimeMocks.getAuthRuntime.mockReset();
+	integrationRuntimeMocks.getIntegrationRuntime.mockReset();
+});
+
+describe('New API login entry route', () => {
+	it('redirects only to the confirmed public New API origin', async () => {
+		const repository = {
+			getCurrentConfiguration: vi.fn().mockResolvedValue({
+				availability: 'available',
+				publicUrl: 'https://new-api.example.test',
+				webUrl: 'http://172.18.0.7:3000',
+				workerUrl: 'http://172.18.0.8:3000'
+			})
+		};
+		integrationRuntimeMocks.getIntegrationRuntime.mockReturnValue({ repository });
+
+		const response = await authLogin({
+			locals: locals(),
+			url: new URL(`${appOrigin}/auth/login`)
+		} as never);
+
+		expect(response.status).toBe(303);
+		expect(response.headers.get('Location')).toBe(
+			'https://new-api.example.test/api/image-sso/authorize'
+		);
+		expect(response.headers.get('Location')).not.toContain('172.18.0.7');
+		expect(response.headers.get('Location')).not.toContain('172.18.0.8');
+		expect(repository.getCurrentConfiguration).toHaveBeenCalledOnce();
+	});
+
+	it('supports private HTTP public origins used by isolated test deployments', async () => {
+		const repository = {
+			getCurrentConfiguration: vi.fn().mockResolvedValue({
+				availability: 'available',
+				publicUrl: 'http://10.121.0.244:3444',
+				webUrl: 'http://172.18.0.7:3000',
+				workerUrl: 'http://172.18.0.8:3000'
+			})
+		};
+		integrationRuntimeMocks.getIntegrationRuntime.mockReturnValue({ repository });
+
+		const response = await authLogin({
+			locals: locals(),
+			url: new URL(`${appOrigin}/auth/login`)
+		} as never);
+
+		expect(response.status).toBe(303);
+		expect(response.headers.get('Location')).toBe(
+			'http://10.121.0.244:3444/api/image-sso/authorize'
+		);
+	});
+
+	it('still uses the confirmed public origin while an integration probe is unavailable', async () => {
+		const repository = {
+			getCurrentConfiguration: vi.fn().mockResolvedValue({
+				availability: 'unavailable',
+				publicUrl: 'https://new-api.example.test',
+				webUrl: 'http://172.18.0.7:3000',
+				workerUrl: 'http://172.18.0.8:3000'
+			})
+		};
+		integrationRuntimeMocks.getIntegrationRuntime.mockReturnValue({ repository });
+
+		const response = await authLogin({
+			locals: locals(),
+			url: new URL(`${appOrigin}/auth/login`)
+		} as never);
+
+		expect(response.status).toBe(303);
+		expect(response.headers.get('Location')).toBe(
+			'https://new-api.example.test/api/image-sso/authorize'
+		);
+	});
+
+	it('fails closed when no confirmed configuration is available', async () => {
+		const repository = { getCurrentConfiguration: vi.fn().mockResolvedValue(undefined) };
+		integrationRuntimeMocks.getIntegrationRuntime.mockReturnValue({ repository });
+
+		const response = await authLogin({
+			locals: locals(),
+			url: new URL(`${appOrigin}/auth/login`)
+		} as never);
+
+		expect(response.status).toBe(303);
+		expect(response.headers.get('Location')).toBe('/auth/error');
+	});
+
+	it('does not accept a caller-supplied redirect query', async () => {
+		const repository = { getCurrentConfiguration: vi.fn() };
+		integrationRuntimeMocks.getIntegrationRuntime.mockReturnValue({ repository });
+
+		const response = await authLogin({
+			locals: locals(),
+			url: new URL(`${appOrigin}/auth/login?return_to=https://attacker.example`)
+		} as never);
+
+		expect(response.status).toBe(303);
+		expect(response.headers.get('Location')).toBe('/auth/error');
+		expect(repository.getCurrentConfiguration).not.toHaveBeenCalled();
+	});
 });
 
 describe('SSO HTTP routes', () => {
@@ -264,8 +366,14 @@ describe('logout HTTP routes', () => {
 		const cookies = cookieJar();
 		cookies.get.mockReturnValue(sessionToken);
 		const sessions = { logout: vi.fn().mockResolvedValue(undefined) };
-		const repository = { getSetting: vi.fn().mockResolvedValue('https://api.example.test') };
-		runtimeMocks.getAuthRuntime.mockReturnValue({ repository, sessions });
+		const repository = { getCurrentConfiguration: vi.fn().mockResolvedValue({
+			availability: 'available',
+			publicUrl: 'https://api.example.test',
+			webUrl: 'http://172.18.0.7:3000',
+			workerUrl: 'http://172.18.0.8:3000'
+		}) };
+		runtimeMocks.getAuthRuntime.mockReturnValue({ sessions });
+		integrationRuntimeMocks.getIntegrationRuntime.mockReturnValue({ repository });
 
 		const response = await linkedLogout({
 			cookies,
@@ -273,7 +381,7 @@ describe('logout HTTP routes', () => {
 			url: new URL(`${appOrigin}/auth/logout`)
 		} as never);
 		expect(response.status).toBe(303);
-		expect(response.headers.get('Location')).toBe('https://api.example.test');
+		expect(response.headers.get('Location')).toBe('https://api.example.test/api/image-sso/logout');
 		expect(sessions.logout).toHaveBeenCalledWith(sessionToken);
 
 		const rejected = await linkedLogout({
@@ -283,5 +391,24 @@ describe('logout HTTP routes', () => {
 		} as never);
 		expect(rejected.headers.get('Location')).toBe('/auth/error');
 		expect(sessions.logout).toHaveBeenCalledTimes(2);
+	});
+
+	it('completes linked logout without redirecting back to New API', async () => {
+		const { GET: completeLogout } = await import('../../../../src/routes/auth/logout/complete/+server');
+		const cookies = cookieJar();
+		cookies.get.mockReturnValue(sessionToken);
+		const sessions = { logout: vi.fn().mockResolvedValue(undefined) };
+		runtimeMocks.getAuthRuntime.mockReturnValue({ sessions });
+
+		const response = await completeLogout({
+			cookies,
+			locals: locals(),
+			url: new URL(`${appOrigin}/auth/logout/complete`)
+		} as never);
+
+		expect(response.status).toBe(303);
+		expect(response.headers.get('Location')).toBe('/');
+		expect(sessions.logout).toHaveBeenCalledWith(sessionToken);
+		expect(cookies.delete).toHaveBeenCalled();
 	});
 });

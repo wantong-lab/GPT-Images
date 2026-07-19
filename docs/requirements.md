@@ -15,7 +15,7 @@
 - 文生图。
 - 多参考图编辑。
 - PNG 蒙版编辑。
-- 尺寸、质量、数量、输出格式、压缩率、背景、审核级别和输入保真度等现有图片参数。
+- 尺寸、生成质量、数量、输出格式、压缩率、背景、审核级别和输入保真度等现有图片参数；支持任意尺寸的模型另提供 1K/2K/4K 分辨率档位、常用画面比例和自定义宽高，分辨率不能替代生成质量。
 - `/v1/images/generations` 和 `/v1/images/edits` 两类上游请求。
 - New API 单点登录、角色同步和退出联动。
 - 用户从自己的 New API Key 列表中选择 `token_id`。
@@ -60,7 +60,7 @@
 - 集成未配置且尚无 commit decision 时，首页直接显示初始化令牌登录，验证后在同一网页进入地址和密钥配对；decision 落库后首页只显示不含秘密的对账状态、setup 接口返回 `410` 且重启不得重新签发；ACK 收敛后首页恢复为正常界面。恢复模式不替换首页，只通过 `image-recovery` 日志中的专用链接进入。
 - 初始化完成后普通 Web 容器重启不得重新生成初始化令牌。若地址失效造成登录闭锁，部署操作者只能显式运行 `recovery` Compose profile 中配置了 `restart: "no"` 的 `image-recovery` 一次性容器；普通 Compose 启动、重启和 1Panel 重新部署不得创建恢复容器或签发令牌。日志中的恢复 token 必须位于 URL fragment，浏览器只用 POST body 交换一次 15 分钟受限 Cookie/CSRF session；恢复页面仍只能修改和验证三个 New API 地址。
 - 初始化完成后的地址修改也必须先进入集成配置草稿。候选地址验证失败时保留当前有效地址和运行状态；验证成功后按版本化提升协议替换本端当前地址。任一侧已 commit 后只能向前恢复，不能单侧回滚或用新候选覆盖。
-- 集成配置验证必须同时覆盖公网入口、`image-web` 的 Web HMAC 内网探测和 `image-worker` 的 Worker HMAC 内网探测。公网入口由 New API 到精确 Svelte public origin 的短 HMAC offer 投递，以及 image-web 对 New API URL 策略、TLS、固定 authorize 路径和禁跟随重定向形状的检查共同证明；不代表完整用户 SSO，真实浏览器 SSO 在配对激活后单独验收。
+- 集成配置验证必须同时覆盖公网入口、`image-web` 的 Web HMAC 内网探测和 `image-worker` 的 Worker HMAC 内网探测。公网入口由 New API 到精确 Svelte public origin 的短 HMAC offer 投递，以及 image-web 对 New API URL 策略、TLS、固定 authorize 路径和无会话固定 `401` 或禁跟随安全重定向形状的检查共同证明；不代表完整用户 SSO，真实浏览器 SSO 在配对激活后单独验收。
 - 集成生命周期、候选阶段、当前可用性、管理员主动暂停和 break-glass 凭据是五个正交状态维度。候选失败、自动恢复和恢复令牌都不能覆盖当前配置或清除管理员暂停。
 
 ## New API 提供入口和身份
@@ -124,6 +124,8 @@ Web 与 Worker 服务密钥必须保持不同且权限隔离。New API 只在尚
 - 真实 Key 只能短暂存在于 Worker 内存，不能写入 PostgreSQL、Redis、文件、日志或错误响应。
 - Key 失效时任务失败且不重试，也不能自动切换到其他 Key。
 - 模型列表由所选 Key 的可用模型和管理员模型能力目录取交集。
+- ADMIN 和 SUPER_ADMIN 可以手工新增模型能力记录；新记录默认停用，必须明确配置能力和单张输出预留字节后才能开放。
+- 模型能力 V1 保留固定尺寸白名单；只有管理员明确配置 V2 任意尺寸策略的模型才显示分辨率档位、比例和自定义尺寸。浏览器最终提交具体 `WIDTHxHEIGHT`，不向上游发送 `1K`、`2K` 或 `4K` 字符串。
 - ADMIN 和 SUPER_ADMIN 可以选择自己的 New API Token 同步上游模型标识；浏览器只提交 `token_id`，真实 Key 不进入文生图平台浏览器或持久化层。
 - 同步必须先展示新增、已存在和本次未返回的差异。preview 绑定操作者、Token、source digest、catalog version 和十分钟 TTL；apply 前再次验证归属/状态/摘要并执行版本 CAS。新标识进入待配置区，不能自动启用；同步不能覆盖现有能力，也不能因单个 Token 未返回某模型而自动删除或停用该模型。
 - 模型目录每次变更和至少五分钟一次的心跳必须通过 durable outbox 把 `integration_revision + catalog_version + ready + valid_until` HMAC 推送给 New API。普通 USER 入口对缺失、过期或 revision 不匹配的 readiness fail closed；ADMIN/SUPER_ADMIN 入口保持可见以便修复。

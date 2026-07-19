@@ -22,6 +22,27 @@ const capabilities = {
 	supports_mask: true
 } as const;
 
+const arbitraryCapabilities = {
+	...capabilities,
+	schema_version: 2,
+	size: ['auto'],
+	size_policy: {
+		default_size: '1024x1024',
+		max_aspect_ratio: 3,
+		max_height: 3824,
+		max_pixels: 8_294_400,
+		max_width: 3824,
+		min_aspect_ratio: 1 / 3,
+		min_height: 512,
+		min_pixels: 655_360,
+		min_width: 512,
+		mode: 'arbitrary',
+		preset_ratios: ['auto', '1:1', '3:4', '4:3', '3:2', '2:3', '9:16', '16:9', '4:7'],
+		resolution_tiers: ['1k', '2k', '4k'],
+		step: 16
+	}
+} as const;
+
 function repositoryWith(rows: unknown[]) {
 	const query = vi.fn().mockResolvedValue({ rows });
 	return { query, repository: new TokenRepository({ query } as unknown as Pool) };
@@ -30,6 +51,37 @@ function repositoryWith(rows: unknown[]) {
 describe('model capability schema', () => {
 	it('accepts the versioned, closed v1 shape', () => {
 		expect(modelCapabilitiesSchema.parse(capabilities)).toEqual(capabilities);
+	});
+
+	it('accepts a closed v2 arbitrary size policy without weakening v1', () => {
+		expect(modelCapabilitiesSchema.parse(arbitraryCapabilities)).toEqual(arbitraryCapabilities);
+		expect(
+			modelCapabilitiesSchema.safeParse({ ...capabilities, size_policy: arbitraryCapabilities.size_policy })
+				.success
+		).toBe(false);
+		expect(modelCapabilitiesSchema.safeParse({ ...arbitraryCapabilities, size_policy: undefined }).success).toBe(
+			false
+		);
+	});
+
+	it.each([
+		{ ...arbitraryCapabilities, size_policy: { ...arbitraryCapabilities.size_policy, max_width: 3839 } },
+		{ ...arbitraryCapabilities, size_policy: { ...arbitraryCapabilities.size_policy, min_pixels: 9_000_000 } },
+		{ ...arbitraryCapabilities, size_policy: { ...arbitraryCapabilities.size_policy, default_size: '1025x1024' } },
+		{ ...arbitraryCapabilities, size_policy: { ...arbitraryCapabilities.size_policy, max_pixels: 1_048_576 } },
+		{
+			...arbitraryCapabilities,
+			size_policy: { ...arbitraryCapabilities.size_policy, max_width: 1024, preset_ratios: ['1:1'] }
+		},
+		{
+			...arbitraryCapabilities,
+			size_policy: { ...arbitraryCapabilities.size_policy, resolution_tiers: ['4k', '2k'] }
+		},
+		{ ...arbitraryCapabilities, size_policy: { ...arbitraryCapabilities.size_policy, preset_ratios: ['auto'] } },
+		{ ...arbitraryCapabilities, size_policy: { ...arbitraryCapabilities.size_policy, resolution_tiers: ['1k', '1k'] } },
+		{ ...arbitraryCapabilities, size_policy: { ...arbitraryCapabilities.size_policy, preset_ratios: ['16:9', '16:9'] } }
+	])('rejects an inconsistent v2 arbitrary size policy', (value) => {
+		expect(modelCapabilitiesSchema.safeParse(value).success).toBe(false);
 	});
 
 	it.each([

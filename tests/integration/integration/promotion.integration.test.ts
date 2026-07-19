@@ -204,7 +204,13 @@ describe('recoverable integration promotion', () => {
 				webSecretFile: '/unused'
 			});
 
-		await expect(coordinator().receiveOffer(offer, 1, randomUUID())).resolves.toBe('accepted');
+		const activeCoordinator = coordinator();
+		await expect(activeCoordinator.receiveOffer(offer, 1, randomUUID())).resolves.toBe('accepted');
+		expect(await repository.getActivePromotion()).toBeUndefined();
+		await expect(activeCoordinator.start(randomUUID())).resolves.toMatchObject({
+			phase: 'probing',
+			probes: { public: 'succeeded', web: 'succeeded', worker: 'pending' }
+		});
 		const pending = await repository.getActivePromotion();
 		expect(pending).toMatchObject({
 			phase: 'probing',
@@ -272,5 +278,55 @@ describe('recoverable integration promotion', () => {
 			 WHERE control.singleton = true`
 		);
 		expect(durable.rows[0]).toMatchObject({ availability_epoch: '1', count: '1', phase: 'acked' });
+	});
+
+	it('acknowledges an exact offer retry after expiry without reviving it', async () => {
+		const integrationRepository = new IntegrationRepository(pool);
+		await integrationRepository.recordServiceKeyFingerprints({
+			webFingerprint: createHash('sha256').update(WEB_KEY).digest(),
+			workerFingerprint: createHash('sha256').update(WORKER_KEY).digest()
+		});
+		const offer: CandidateOfferWire = {
+			candidate_phase: 'draft',
+			expected_current_revision: null,
+			expires_at: new Date(NOW.getTime() + 10 * 60_000).toISOString(),
+			new_api_candidate_version: 1,
+			new_api_installation_id: 'a14cb66d-347e-48ba-9cb9-869c66dd78b4',
+			offer_id: '4aba01ad-2e07-4bef-8032-20e6d05f6765',
+			protocol_version: 1,
+			svelte_public_url: APP_ORIGIN,
+			web_key_fingerprint: createHash('sha256').update(WEB_KEY).digest('hex'),
+			worker_key_fingerprint: createHash('sha256').update(WORKER_KEY).digest('hex')
+		};
+		const repository = new IntegrationPromotionRepository(pool);
+		const coordinatorAt = (now: Date) =>
+			new IntegrationPromotionCoordinator({
+				appOrigin: APP_ORIGIN,
+				now: () => now,
+				repository,
+				webSecretFile: '/unused'
+			});
+
+		await expect(coordinatorAt(NOW).receiveOffer(offer, 1, randomUUID())).resolves.toBe(
+			'accepted'
+		);
+		const afterExpiry = new Date(NOW.getTime() + 11 * 60_000);
+		await expect(coordinatorAt(afterExpiry).receiveOffer(offer, 1, randomUUID())).resolves.toBe(
+			'duplicate'
+		);
+
+		const neverAccepted = {
+			...offer,
+			new_api_candidate_version: 2,
+			offer_id: 'ba66dfb4-9d33-4bf7-922e-22dadfef8fc2'
+		};
+		await expect(
+			coordinatorAt(afterExpiry).receiveOffer(neverAccepted, 2, randomUUID())
+		).rejects.toMatchObject({ code: 'candidate_offer_expired' });
+		const counts = await pool.query<{ offers: string; revisions: string }>(
+			`SELECT (SELECT count(*)::text FROM integration_remote_offers) AS offers,
+			        (SELECT count(*)::text FROM integration_revisions) AS revisions`
+		);
+		expect(counts.rows[0]).toEqual({ offers: '1', revisions: '0' });
 	});
 });

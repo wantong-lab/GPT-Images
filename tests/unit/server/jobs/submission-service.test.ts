@@ -48,7 +48,7 @@ const rawRequest = {
 	token_id: 42
 };
 
-function retrySource() {
+function retrySource(status: 'failed' | 'succeeded' | 'uncertain' = 'failed') {
 	return {
 		id: existingJobId,
 		inputFiles: [
@@ -84,7 +84,7 @@ function retrySource() {
 			request: rawRequest as never
 		}),
 		requestedOutputs: rawRequest.n,
-		status: 'failed' as const,
+		status,
 		tokenId: rawRequest.token_id
 	};
 }
@@ -192,6 +192,15 @@ function retry(service: JobSubmissionService) {
 	});
 }
 
+function regenerate(service: JobSubmissionService) {
+	return service.regenerate({
+		idempotencyKey,
+		identity: { newApiUserId: 7, userId },
+		requestId: 'req_regenerate_service',
+		sourceJobId: existingJobId
+	});
+}
+
 let dependencies: ReturnType<typeof createDependencies>;
 
 beforeEach(() => {
@@ -208,13 +217,15 @@ describe('JobSubmissionService', () => {
 		expect(dependencies.repository.findRetryIdempotent).toHaveBeenCalledWith(
 			userId,
 			idempotencyKey,
-			existingJobId
+			existingJobId,
+			'retry'
 		);
 		expect(dependencies.tokens.listModels).toHaveBeenCalledWith(7, 42);
 		expect(dependencies.repository.acquireRetrySourceLease).toHaveBeenCalledWith({
 			idempotencyKey,
 			leaseDurationMs: 120_000,
 			leaseId: expect.any(String),
+			sourceCopyPurpose: 'retry',
 			sourceJobId: existingJobId,
 			userId
 		});
@@ -225,6 +236,7 @@ describe('JobSubmissionService', () => {
 			mode: 'edit',
 			retryOfJobId: existingJobId,
 			retrySourceLeaseId: sourceLeaseId,
+			sourceCopyPurpose: 'retry',
 			tokenId: 42,
 			userId
 		});
@@ -234,13 +246,86 @@ describe('JobSubmissionService', () => {
 			Buffer.from(retrySource().requestFingerprint)
 		);
 		expect(dependencies.storage.delete).not.toHaveBeenCalled();
-		expect(dependencies.repository.renewRetrySourceLease).toHaveBeenCalledOnce();
+		expect(dependencies.repository.renewRetrySourceLease).toHaveBeenCalledWith({
+			leaseDurationMs: 120_000,
+			leaseId: sourceLeaseId,
+			sourceCopyPurpose: 'retry',
+			sourceJobId: existingJobId,
+			userId
+		});
 		expect(dependencies.repository.releaseRetrySourceLease).toHaveBeenCalledWith({
 			leaseId: sourceLeaseId,
+			sourceCopyPurpose: 'retry',
 			sourceJobId: existingJobId,
 			userId
 		});
 		expect(dependencies.enqueue).toHaveBeenCalledWith(result.job.id);
+	});
+
+	it('regenerates a succeeded source through the same leased copy pipeline with an explicit purpose', async () => {
+		dependencies.repository.acquireRetrySourceLease.mockResolvedValueOnce({
+			kind: 'lease',
+			lease: {
+				expiresAt: new Date('2026-07-17T10:02:00.000Z'),
+				leaseId: sourceLeaseId,
+				source: retrySource('succeeded')
+			}
+		});
+		const service = new JobSubmissionService(dependencies);
+
+		const result = await regenerate(service);
+
+		expect(result.disposition).toBe('created');
+		expect(dependencies.repository.findRetryIdempotent).toHaveBeenCalledWith(
+			userId,
+			idempotencyKey,
+			existingJobId,
+			'regenerate'
+		);
+		expect(dependencies.repository.acquireRetrySourceLease).toHaveBeenCalledWith({
+			idempotencyKey,
+			leaseDurationMs: 120_000,
+			leaseId: expect.any(String),
+			sourceCopyPurpose: 'regenerate',
+			sourceJobId: existingJobId,
+			userId
+		});
+		expect(dependencies.repository.renewRetrySourceLease).toHaveBeenCalledWith({
+			leaseDurationMs: 120_000,
+			leaseId: sourceLeaseId,
+			sourceCopyPurpose: 'regenerate',
+			sourceJobId: existingJobId,
+			userId
+		});
+		expect(dependencies.repository.submit).toHaveBeenCalledWith(
+			expect.objectContaining({
+				retryOfJobId: existingJobId,
+				retrySourceLeaseId: sourceLeaseId,
+				sourceCopyPurpose: 'regenerate'
+			})
+		);
+		expect(dependencies.repository.releaseRetrySourceLease).toHaveBeenCalledWith({
+			leaseId: sourceLeaseId,
+			sourceCopyPurpose: 'regenerate',
+			sourceJobId: existingJobId,
+			userId
+		});
+		expect(dependencies.enqueue).toHaveBeenCalledWith(result.job.id);
+	});
+
+	it('rejects regeneration of a non-succeeded source before Token or file access', async () => {
+		dependencies.repository.acquireRetrySourceLease.mockRejectedValueOnce(
+			new SubmissionRepositoryError('RETRY_INVALID_STATE', 'source is not succeeded')
+		);
+		const service = new JobSubmissionService(dependencies);
+
+		await expect(regenerate(service)).rejects.toMatchObject({
+			code: 'INVALID_JOB_STATE',
+			status: 409
+		});
+		expect(dependencies.tokens.listModels).not.toHaveBeenCalled();
+		expect(dependencies.storage.openRead).not.toHaveBeenCalled();
+		expect(dependencies.repository.submit).not.toHaveBeenCalled();
 	});
 
 	it('replays a committed retry without requiring the source inputs or Token service', async () => {

@@ -47,6 +47,16 @@ export interface AdminModel {
 	updated_at: string;
 }
 
+export interface AdminModelCatalog {
+	catalog_version: number;
+	models: AdminModel[];
+}
+
+export interface AdminModelMutationResult {
+	catalog_version: number;
+	model: AdminModel;
+}
+
 export interface AdminUserQuota {
 	effective_quota_bytes: number | null;
 	over_quota: boolean;

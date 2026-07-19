@@ -61,6 +61,7 @@ export interface HistoryJobSummary {
 	imageCount: number;
 	mode: 'edit' | 'generation';
 	model: string;
+	prompt: string | null;
 	requestedOutputs: number;
 	reservationBytes: number;
 	status: ImageJobStatus;
@@ -103,7 +104,6 @@ export interface HistoryJobDetail extends HistoryJobSummary {
 	attempts: HistoryAttempt[];
 	images: HistoryImage[];
 	params: Readonly<Record<string, unknown>> | null;
-	prompt: string | null;
 	retryOfJobId: string | null;
 	tokenId: number;
 }
@@ -141,6 +141,7 @@ interface JobSummaryRow {
 	image_count: string;
 	mode: 'edit' | 'generation';
 	model: string;
+	prompt: string | null;
 	requested_outputs: number;
 	reservation_bytes: string;
 	status: ImageJobStatus;
@@ -149,7 +150,6 @@ interface JobSummaryRow {
 
 interface JobDetailRow extends JobSummaryRow {
 	params: unknown;
-	prompt: string | null;
 	retry_of_job_id: string | null;
 	token_id: string;
 }
@@ -296,6 +296,7 @@ function mapSummary(row: JobSummaryRow): HistoryJobSummary {
 		imageCount: safeNumber(row.image_count, 'image count'),
 		mode: row.mode,
 		model: row.model,
+		prompt: row.prompt,
 		requestedOutputs: row.requested_outputs,
 		reservationBytes: safeNumber(row.reservation_bytes, 'job reservation'),
 		status: historyStatus(row.status),
@@ -446,7 +447,7 @@ export class HistoryRepository {
 		}
 		try {
 			const result = await this.pool.query<JobSummaryRow>(
-					`SELECT j.id, j.status, j.mode, j.model, j.requested_outputs,
+					`SELECT j.id, j.status, j.mode, j.model, j.prompt, j.requested_outputs,
 					        j.reservation_bytes::text, j.attempt_count, j.error_code, j.error_message,
 					        j.cancel_requested_at, j.finished_at, j.created_at, j.updated_at,
 					        to_char(j.created_at AT TIME ZONE 'UTC',

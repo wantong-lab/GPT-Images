@@ -10,6 +10,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3
 const MAX_RETRY_SOURCE_LEASE_MS = 30 * 60 * 1_000;
 
 export type SubmissionMode = 'edit' | 'generation';
+export type SourceCopyPurpose = 'regenerate' | 'retry';
 export type SubmissionJobStatus =
 	| 'cancelled'
 	| 'failed'
@@ -43,6 +44,7 @@ export interface SubmitImageJobInput {
 	requestFingerprint: Uint8Array;
 	requestedOutputs: number;
 	retryOfJobId: string | null;
+	sourceCopyPurpose?: SourceCopyPurpose | null;
 	retrySourceFingerprint?: Uint8Array | null;
 	retrySourceLeaseId?: string | null;
 	tokenId: number;
@@ -90,7 +92,7 @@ export interface RetrySourceJob {
 	prompt: string;
 	requestFingerprint: Uint8Array;
 	requestedOutputs: number;
-	status: 'failed' | 'uncertain';
+	status: 'failed' | 'succeeded' | 'uncertain';
 	tokenId: number;
 }
 
@@ -103,6 +105,7 @@ export interface RetrySourceLease {
 export interface RetrySourceLeaseInput {
 	leaseDurationMs: number;
 	leaseId: string;
+	sourceCopyPurpose: SourceCopyPurpose;
 	sourceJobId: string;
 	userId: string;
 }
@@ -330,6 +333,27 @@ function uuid(value: string, field: string): string {
 	return value;
 }
 
+function sourceCopyPurpose(value: unknown): SourceCopyPurpose {
+	if (value === 'retry') return 'retry';
+	if (value === 'regenerate') return 'regenerate';
+	throw policyChanged('Source copy purpose is invalid');
+}
+
+function sourceStatusAllowed(status: SubmissionJobStatus, purpose: SourceCopyPurpose): boolean {
+	return purpose === 'regenerate'
+		? status === 'succeeded'
+		: status === 'failed' || status === 'uncertain';
+}
+
+function requireSourceStatus(
+	status: SubmissionJobStatus,
+	purpose: SourceCopyPurpose
+): asserts status is RetrySourceJob['status'] {
+	if (!sourceStatusAllowed(status, purpose)) {
+		throw repositoryError('RETRY_INVALID_STATE', 'Source job is not valid for this operation');
+	}
+}
+
 function checkedNow(source: () => Date): Date {
 	const value = source();
 	if (!(value instanceof Date) || !Number.isFinite(value.getTime())) throw policyChanged('Clock is invalid');
@@ -397,7 +421,8 @@ async function readRetryIdempotency(
 	database: Pool | PoolClient,
 	userId: string,
 	idempotencyKey: string,
-	retryOfJobId: string
+	retryOfJobId: string,
+	purpose: SourceCopyPurpose
 ): Promise<IdempotencyLookupResult> {
 	const result = await database.query<IdempotencyRow>(
 		`SELECT id, status, created_at, reservation_bytes::text,
@@ -408,9 +433,17 @@ async function readRetryIdempotency(
 	);
 	const row = result.rows[0];
 	if (!row) return { kind: 'missing' };
-	return row.retry_of_job_id === retryOfJobId
-		? { job: mapJob(row), kind: 'match' }
-		: { kind: 'conflict' };
+	if (row.retry_of_job_id !== retryOfJobId) return { kind: 'conflict' };
+	const sourceResult = await database.query<{ status: SubmissionJobStatus }>(
+		`SELECT status
+		 FROM image_jobs
+		 WHERE id = $1 AND user_id = $2`,
+		[retryOfJobId, userId]
+	);
+	const source = sourceResult.rows[0];
+	if (!source) throw repositoryError('RETRY_NOT_FOUND', 'Source job was not found');
+	requireSourceStatus(source.status, purpose);
+	return { job: mapJob(row), kind: 'match' };
 }
 
 async function lockSubmissionUser(client: PoolClient, userId: string): Promise<void> {
@@ -468,7 +501,8 @@ async function readRetrySource(
 	userId: string,
 	jobId: string,
 	lock: boolean,
-	now: Date
+	now: Date,
+	purpose: SourceCopyPurpose
 ): Promise<RetrySourceJob> {
 	const lockClause = lock ? ' FOR SHARE' : '';
 	const jobResult = await database.query<RetrySourceJobRow>(
@@ -480,9 +514,7 @@ async function readRetrySource(
 	);
 	const job = jobResult.rows[0];
 	if (!job) throw repositoryError('RETRY_NOT_FOUND', 'Retry source job was not found');
-	if (job.status !== 'failed' && job.status !== 'uncertain') {
-		throw repositoryError('RETRY_INVALID_STATE', 'Retry source job is not retryable');
-	}
+	requireSourceStatus(job.status, purpose);
 	if (job.prompt === null || job.params === null) {
 		throw repositoryError('RETRY_INPUTS_UNAVAILABLE', 'Retry source content is unavailable');
 	}
@@ -689,6 +721,7 @@ function checkedInput(input: SubmitImageJobInput): {
 	paramsJson: string;
 	retrySourceFingerprint: Buffer | null;
 	retrySourceLeaseId: string | null;
+	sourceCopyPurpose: SourceCopyPurpose | null;
 	temporaryBytes: bigint;
 } {
 	if (!input || typeof input !== 'object') throw policyChanged('Submission input is invalid');
@@ -704,8 +737,10 @@ function checkedInput(input: SubmitImageJobInput): {
 	}
 	let retrySourceFingerprint: Buffer | null = null;
 	let retrySourceLeaseId: string | null = null;
+	let copyPurpose: SourceCopyPurpose | null = null;
 	if (input.retryOfJobId === null) {
 		if (
+			(input.sourceCopyPurpose !== undefined && input.sourceCopyPurpose !== null) ||
 			(input.retrySourceFingerprint !== undefined && input.retrySourceFingerprint !== null) ||
 			(input.retrySourceLeaseId !== undefined && input.retrySourceLeaseId !== null)
 		) {
@@ -713,6 +748,7 @@ function checkedInput(input: SubmitImageJobInput): {
 		}
 	} else {
 		uuid(input.retryOfJobId, 'retry source job ID');
+		copyPurpose = sourceCopyPurpose(input.sourceCopyPurpose);
 		if (!input.retrySourceFingerprint) throw policyChanged('Retry source fingerprint is missing');
 		if (!input.retrySourceLeaseId) throw policyChanged('Retry source lease ID is missing');
 		retrySourceFingerprint = validatedDigest(
@@ -739,6 +775,7 @@ function checkedInput(input: SubmitImageJobInput): {
 		paramsJson: jsonValue(input.params, 'Submission parameters'),
 		retrySourceFingerprint,
 		retrySourceLeaseId,
+		sourceCopyPurpose: copyPurpose,
 		temporaryBytes
 	};
 }
@@ -765,10 +802,10 @@ export class SubmissionRepository {
 		try {
 			return await readIdempotency(
 				this.pool,
-					userId,
-					idempotencyKey,
-					validatedDigest(requestFingerprint, 'Request fingerprint'),
-					null
+				userId,
+				idempotencyKey,
+				validatedDigest(requestFingerprint, 'Request fingerprint'),
+				null
 			);
 		} catch (error) {
 			throw normalizeRepositoryError(error);
@@ -778,22 +815,29 @@ export class SubmissionRepository {
 	async findRetryIdempotent(
 		userIdValue: string,
 		idempotencyKey: string,
-		retryOfJobIdValue: string
+		retryOfJobIdValue: string,
+		purposeValue: SourceCopyPurpose
 	): Promise<IdempotencyLookupResult> {
 		const userId = uuid(userIdValue, 'user ID');
 		const retryOfJobId = uuid(retryOfJobIdValue, 'retry source job ID');
+		const purpose = sourceCopyPurpose(purposeValue);
 		try {
-			return await readRetryIdempotency(this.pool, userId, idempotencyKey, retryOfJobId);
+			return await readRetryIdempotency(this.pool, userId, idempotencyKey, retryOfJobId, purpose);
 		} catch (error) {
 			throw normalizeRepositoryError(error);
 		}
 	}
 
-	async getRetrySource(userIdValue: string, jobIdValue: string): Promise<RetrySourceJob> {
+	async getRetrySource(
+		userIdValue: string,
+		jobIdValue: string,
+		purposeValue: SourceCopyPurpose
+	): Promise<RetrySourceJob> {
 		const userId = uuid(userIdValue, 'user ID');
 		const jobId = uuid(jobIdValue, 'retry source job ID');
+		const purpose = sourceCopyPurpose(purposeValue);
 		try {
-			return await readRetrySource(this.pool, userId, jobId, false, checkedNow(this.now));
+			return await readRetrySource(this.pool, userId, jobId, false, checkedNow(this.now), purpose);
 		} catch (error) {
 			throw normalizeRepositoryError(error);
 		}
@@ -805,6 +849,7 @@ export class SubmissionRepository {
 		const leaseId = uuid(input.leaseId, 'retry source lease ID');
 		const idempotencyKey = uuid(input.idempotencyKey, 'idempotency key');
 		const duration = retrySourceLeaseDuration(input.leaseDurationMs);
+		const purpose = sourceCopyPurpose(input.sourceCopyPurpose);
 		try {
 			return await withTransaction(this.pool, async (client) => {
 				const integrationGate = await lockSubmissionGate(client);
@@ -813,7 +858,8 @@ export class SubmissionRepository {
 					client,
 					userId,
 					idempotencyKey,
-					sourceJobId
+					sourceJobId,
+					purpose
 				);
 				if (existing.kind === 'match') return { job: existing.job, kind: 'replay' };
 				if (existing.kind === 'conflict') {
@@ -824,7 +870,8 @@ export class SubmissionRepository {
 					userId,
 					sourceJobId,
 					true,
-					checkedNow(this.now)
+					checkedNow(this.now),
+					purpose
 				);
 				const temporaryBytes = source.inputFiles.reduce(
 					(total, file) => total + BigInt(file.sizeBytes),
@@ -851,7 +898,7 @@ export class SubmissionRepository {
 				const now = checkedNow(this.now);
 				// Revalidate after every potentially blocking lock and grant a full lease
 				// from this point, not from the pre-lock request timestamp.
-				source = await readRetrySource(client, userId, sourceJobId, true, now);
+				source = await readRetrySource(client, userId, sourceJobId, true, now, purpose);
 				const expiresAt = new Date(now.getTime() + duration);
 				const activeLease = await client.query(
 					'SELECT 1 FROM job_input_read_leases WHERE user_id = $1',
@@ -912,6 +959,7 @@ export class SubmissionRepository {
 		const sourceJobId = uuid(input.sourceJobId, 'retry source job ID');
 		const leaseId = uuid(input.leaseId, 'retry source lease ID');
 		const duration = retrySourceLeaseDuration(input.leaseDurationMs);
+		const purpose = sourceCopyPurpose(input.sourceCopyPurpose);
 		try {
 			return await withTransaction(this.pool, async (client) => {
 				await lockSubmissionUser(client, userId);
@@ -926,7 +974,7 @@ export class SubmissionRepository {
 				if (
 					!sourceRow ||
 					sourceRow.hidden_at !== null ||
-					(sourceRow.status !== 'failed' && sourceRow.status !== 'uncertain')
+					!sourceStatusAllowed(sourceRow.status, purpose)
 				) {
 					return false;
 				}
@@ -1124,9 +1172,10 @@ export class SubmissionRepository {
 			if (!source || source.hidden_at !== null) {
 				throw repositoryError('RETRY_NOT_FOUND', 'Retry source job was not found');
 			}
-			if (source.status !== 'failed' && source.status !== 'uncertain') {
-				throw repositoryError('RETRY_INVALID_STATE', 'Retry source job is not retryable');
+			if (prepared.sourceCopyPurpose === null) {
+				throw policyChanged('Source copy purpose is missing');
 			}
+			requireSourceStatus(source.status, prepared.sourceCopyPurpose);
 			if (source.prompt === null || source.params === null || prepared.retrySourceFingerprint === null) {
 				throw repositoryError('RETRY_INPUTS_UNAVAILABLE', 'Retry source content is unavailable');
 			}

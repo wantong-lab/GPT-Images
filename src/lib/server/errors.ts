@@ -59,6 +59,7 @@ const PUBLIC_ERRORS = {
 	AUTHENTICATION_REQUIRED: { message: '请先登录。', status: 401 },
 	AUTH_REQUIRED: { message: '请先登录。', status: 401 },
 	AUTH_SERVICE_UNAVAILABLE: { message: '身份服务暂时不可用。', status: 503 },
+	CANDIDATE_OFFER_EXPIRED: { message: 'New API 配对候选已过期，请重新保存配置。', status: 410 },
 	CSRF_REJECTED: { message: '请求验证失败。', status: 403 },
 	DELETE_PENDING: { message: '删除操作正在处理中。', status: 409 },
 	DEPENDENCIES_NOT_READY: {
@@ -82,6 +83,8 @@ const PUBLIC_ERRORS = {
 	INVALID_REQUEST: { message: '请求参数无效。', status: 400 },
 	INVALID_SESSION: { message: '会话无效。', status: 401 },
 	INVALID_TICKET: { message: '登录凭证无效或已过期。', status: 401 },
+	MODEL_ALREADY_EXISTS: { message: '该模型已存在。', status: 409 },
+	MODEL_CATALOG_VERSION_CONFLICT: { message: '模型目录已变化，请刷新后重试。', status: 409 },
 	MODEL_NOT_ALLOWED: { message: '所选密钥不能使用该模型。', status: 422 },
 	PAIRING_BUNDLE_ALREADY_VIEWED: { message: '本次初始化的服务密钥已经查看。', status: 410 },
 	PAIRING_SERVICE_UNAVAILABLE: { message: '服务密钥暂时无法读取。', status: 503 },

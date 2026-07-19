@@ -6,6 +6,10 @@ dist/
 dist-ssr/
 worker-dist/
 *.local
+.scratch/
+output/
+deploy/test-tls/server.crt
+deploy/test-tls/server.key
 
 # Logs
 logs

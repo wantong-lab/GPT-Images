@@ -69,6 +69,7 @@
 | D-061 | New API 候选通过自己的 durable offer outbox 向 Svelte 候选公网 origin 投递不含密钥的 HMAC manifest | 让两个独立管理页可靠发现同一候选；投递失败只保留草稿并重试，绝不启用流量 |
 | D-062 | 初始化/恢复令牌只交换各自短期、CSRF 保护的受限会话 | token 一次消费、fragment 传递恢复 token、commit decision 后 setup 410，避免令牌泄漏和普通 session 越权 |
 | D-063 | 模型同步采用 preview/apply CAS，模型 readiness 用带 TTL 的 durable HMAC outbox 推送 | 用户入口对缺失/过期状态 fail closed，管理员始终可修复；同步不覆盖或删除已审阅能力 |
+| D-064 | 1K/2K/4K 是独立分辨率档位，不能替换 `quality`；仅 V2 任意尺寸模型按像素预算和比例换算成具体 `WIDTHxHEIGHT` | 保持上游协议兼容和旧模型固定白名单；`gpt-image-2` 使用 16 px 步进、官方像素/比例边界，4K 16:9 保守请求 `3824x2144` |
 
 ## 作为实现基线的技术决策
 

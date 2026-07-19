@@ -1,0 +1,302 @@
+diff --git a/controller/image_integration_protocol.go b/controller/image_integration_protocol.go
+index ad37485c15c9218e1d4041d63456040f8591255e..e726d8919bfaa20bf93a3a4cd3e9738f98071e64 100644
+--- a/controller/image_integration_protocol.go
++++ b/controller/image_integration_protocol.go
+@@ -447,9 +447,9 @@ func imageIntegrationProbe(c *gin.Context, expectedService string) {
+ 		imageControllerError(c, http.StatusBadRequest)
+ 		return
+ 	}
+-	state, candidate, offer, _, err := model.GetImageIntegrationSnapshot()
++	state, candidate, offer, err := model.GetImageIntegrationProbeCandidate(input.NewAPICandidateVersion)
+ 	if err != nil || candidate == nil || offer == nil || offer.State != model.ImageIntegrationOfferDelivered ||
+-		state.InstallationID != input.NewAPIInstallationID || state.CandidateVersion != input.NewAPICandidateVersion ||
++		state.InstallationID != input.NewAPIInstallationID || candidate.Version != input.NewAPICandidateVersion ||
+ 		candidate.SveltePublicURL != input.SveltePublicURL || candidate.WebFingerprint != input.WebKeyFingerprint ||
+ 		candidate.WorkerFingerprint != input.WorkerKeyFingerprint {
+ 		imageControllerCodeError(c, http.StatusConflict, "INTEGRATION_CANDIDATE_MISMATCH")
+@@ -621,19 +621,21 @@ func ImageIntegrationCurrentManifest(c *gin.Context) {
+ 		imageControllerError(c, http.StatusServiceUnavailable)
+ 		return
+ 	}
+-	// An expired draft is safe to supersede from the last acknowledged
+-	// candidate. Prepared and committed candidates remain unresolved.
++	// A draft candidate is only unresolved while its lease is still alive. An
++	// expired draft can be safely superseded by a promotion based on the last
++	// acknowledged candidate; prepared/committed candidates remain blocking.
+ 	unresolvedCandidate := false
+ 	if state.CandidateVersion > 0 {
+ 		if state.CandidatePhase != model.ImageIntegrationCandidateDraft {
+ 			unresolvedCandidate = state.CandidatePhase != model.ImageIntegrationCandidateNone
+ 		} else {
+ 			var candidate model.ImageIntegrationCandidate
+-			if err := model.DB.Where("version = ?", state.CandidateVersion).First(&candidate).Error; err != nil {
++			if err := model.DB.Where("version = ?", state.CandidateVersion).First(&candidate).Error; err == nil {
++				unresolvedCandidate = candidate.ExpiresAt > common.GetTimestamp()
++			} else {
+ 				imageControllerError(c, http.StatusServiceUnavailable)
+ 				return
+ 			}
+-			unresolvedCandidate = candidate.ExpiresAt > common.GetTimestamp()
+ 		}
+ 	}
+ 	response := gin.H{
+@@ -787,3 +789,18 @@ func deliverImageIntegrationOffer(ctx context.Context, offer *model.ImageIntegra
+ 		permanent := response.StatusCode >= 400 && response.StatusCode < 500 && response.StatusCode != http.StatusTooManyRequests
+ 		return "", fmt.Sprintf("http_%d", response.StatusCode), permanent, errors.New("candidate offer was rejected")
+ 	}
++	var receipt imageOfferReceipt
++	decoder := json.NewDecoder(bytes.NewReader(responseBody))
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&receipt); err != nil || !validImageReceiptID(receipt.ReceiptID) {
++		return "", "invalid_receipt", false, errors.New("invalid candidate offer receipt")
++	}
++	return receipt.ReceiptID, "accepted", false, nil
++}
++
++func validImageReceiptID(value string) bool {
++	if parsed, err := uuid.Parse(value); err == nil && parsed.String() == value {
++		return true
++	}
++	return len(value) >= 16 && len(value) <= 128 && !strings.ContainsAny(value, " \t\r\n")
++}
+diff --git a/model/image_integration_protocol.go b/model/image_integration_protocol.go
+index 9e8247dfd164bb46e9004029f7b01bc540b519a8..eeb5bd65040445eed8327760c10472917abcd514 100644
+--- a/model/image_integration_protocol.go
++++ b/model/image_integration_protocol.go
+@@ -631,6 +631,45 @@ func GetImageIntegrationSnapshot() (*ImageIntegrationState, *ImageIntegrationCan
+ 	return state, candidate, offer, promotion, nil
+ }
+ 
++// GetImageIntegrationProbeCandidate resolves the candidate named by a
++// promotion probe. A local platform address change is based on the last
++// acknowledged New API candidate, so an expired draft must not hide that
++// candidate during the probe phase.
++func GetImageIntegrationProbeCandidate(candidateVersion int64) (*ImageIntegrationState, *ImageIntegrationCandidate, *ImageIntegrationOfferOutbox, error) {
++	if candidateVersion <= 0 {
++		return nil, nil, nil, ErrImageIntegrationConflict
++	}
++	state, candidate, offer, _, err := GetImageIntegrationSnapshot()
++	if err != nil {
++		return nil, nil, nil, err
++	}
++	if state.CandidateVersion == candidateVersion {
++		if candidate == nil || offer == nil {
++			return nil, nil, nil, ErrImageIntegrationUnavailable
++		}
++		return state, candidate, offer, nil
++	}
++	if candidateVersion != state.CurrentCandidateVersion || state.CurrentCandidateVersion <= 0 {
++		return nil, nil, nil, ErrImageIntegrationConflict
++	}
++	if state.CandidateVersion > 0 && (candidate == nil || candidate.Phase != ImageIntegrationCandidateDraft || candidate.ExpiresAt > common.GetTimestamp()) {
++		return nil, nil, nil, ErrImageIntegrationConflict
++	}
++
++	var currentCandidate ImageIntegrationCandidate
++	if err := DB.Where("version = ?", candidateVersion).First(&currentCandidate).Error; err != nil {
++		return nil, nil, nil, err
++	}
++	if currentCandidate.Phase != ImageIntegrationCandidateAcked {
++		return nil, nil, nil, ErrImageIntegrationConflict
++	}
++	var currentOffer ImageIntegrationOfferOutbox
++	if err := DB.Where("offer_id = ?", currentCandidate.OfferID).First(&currentOffer).Error; err != nil {
++		return nil, nil, nil, err
++	}
++	return state, &currentCandidate, &currentOffer, nil
++}
++
+ func ImageIntegrationAuthentication(serviceName string, path string, revision int64) (string, error) {
+ 	state, err := EnsureImageIntegrationState()
+ 	if err != nil {
+@@ -813,26 +852,30 @@ func PrepareImageIntegrationPromotion(input ImageIntegrationPromotionInput) (*Im
+ 			return ErrImageIntegrationConflict
+ 		}
+ 		// A local Svelte address change uses the last acknowledged New API
+-		// candidate. An expired, never-committed draft must not block it.
++		// candidate. It must not be blocked by an expired, never-committed draft
++		// left behind by an earlier settings save. A live draft or any prepared /
++		// committed candidate remains a real concurrent promotion and conflicts.
+ 		usingCurrentCandidate := input.NewAPICandidateVersion == state.CurrentCandidateVersion && state.CurrentCandidateVersion > 0
+-		if usingCurrentCandidate && state.CandidateVersion > 0 {
+-			var pending ImageIntegrationCandidate
+-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("version = ?", state.CandidateVersion).First(&pending).Error; err != nil {
+-				return err
+-			}
+-			if pending.Phase != ImageIntegrationCandidateDraft || pending.ExpiresAt > common.GetTimestamp() {
+-				return ErrImageIntegrationConflict
+-			}
+-			if err := tx.Model(&pending).Updates(map[string]interface{}{"phase": ImageIntegrationCandidateSuperseded, "updated_at": common.GetTimestamp()}).Error; err != nil {
+-				return err
+-			}
+-			state.CandidateVersion = 0
+-			state.CandidatePhase = ImageIntegrationCandidateNone
+-			state.UpdatedAt = common.GetTimestamp()
+-			if err := tx.Save(state).Error; err != nil {
+-				return err
++		if usingCurrentCandidate {
++			if state.CandidateVersion > 0 {
++				var pending ImageIntegrationCandidate
++				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("version = ?", state.CandidateVersion).First(&pending).Error; err != nil {
++					return err
++				}
++				if pending.Phase != ImageIntegrationCandidateDraft || pending.ExpiresAt > common.GetTimestamp() {
++					return ErrImageIntegrationConflict
++				}
++				if err := tx.Model(&pending).Updates(map[string]interface{}{"phase": ImageIntegrationCandidateSuperseded, "updated_at": common.GetTimestamp()}).Error; err != nil {
++					return err
++				}
++				state.CandidateVersion = 0
++				state.CandidatePhase = ImageIntegrationCandidateNone
++				state.UpdatedAt = common.GetTimestamp()
++				if err := tx.Save(state).Error; err != nil {
++					return err
++				}
+ 			}
+-		} else if !usingCurrentCandidate && state.CandidateVersion != input.NewAPICandidateVersion {
++		} else if state.CandidateVersion != input.NewAPICandidateVersion {
+ 			return ErrImageIntegrationConflict
+ 		}
+ 		now := common.GetTimestamp()
+@@ -862,7 +905,7 @@ func PrepareImageIntegrationPromotion(input ImageIntegrationPromotionInput) (*Im
+ 			return ErrImageIntegrationConflict
+ 		}
+ 		if (!usingCurrentCandidate && candidate.ExpectedCurrentRevision != input.ExpectedCurrentRevision) ||
+-			(usingCurrentCandidate && (candidate.Version != state.CurrentCandidateVersion || candidate.Phase != model.ImageIntegrationCandidateAcked)) ||
++			(usingCurrentCandidate && (candidate.Version != state.CurrentCandidateVersion || candidate.Phase != ImageIntegrationCandidateAcked)) ||
+ 			candidate.SveltePublicURL != input.SveltePublicURL ||
+ 			candidate.WebFingerprint != input.WebKeyFingerprint ||
+ 			candidate.WorkerFingerprint != input.WorkerKeyFingerprint {
+@@ -1088,3 +1131,29 @@ func SaveImageModelReadiness(input ImageModelReadinessInput) (*ImageIntegrationS
+ 			state.ModelEventDigest = input.BodyDigest
+ 			state.UpdatedAt = common.GetTimestamp()
+ 			if err := tx.Save(state).Error; err != nil {
++				return err
++			}
++		}
++		result = *state
++		return nil
++	})
++	return &result, err
++}
++
++func ReadImageIntegrationSecret(path string) ([]byte, error) {
++	file, err := os.Open(path)
++	if err != nil {
++		return nil, ErrImageIntegrationUnavailable
++	}
++	defer file.Close()
++	info, err := file.Stat()
++	if err != nil || !info.Mode().IsRegular() || info.Size() < imageIntegrationSecretMinSize || info.Size() > imageIntegrationSecretMaxSize || info.Mode().Perm()&0o022 != 0 {
++		return nil, ErrImageIntegrationUnavailable
++	}
++	secret, err := io.ReadAll(io.LimitReader(file, imageIntegrationSecretMaxSize+1))
++	if err != nil || len(secret) < imageIntegrationSecretMinSize || len(secret) > imageIntegrationSecretMaxSize {
++		clear(secret)
++		return nil, ErrImageIntegrationUnavailable
++	}
++	return secret, nil
++}
+diff --git a/model/image_integration_protocol_test.go b/model/image_integration_protocol_test.go
+index f4af9c0c8bfaf15339e58321cc1853f9d3dc0d65..ca709f86774718a2e3773b55c9b2d179a23ecf20 100644
+--- a/model/image_integration_protocol_test.go
++++ b/model/image_integration_protocol_test.go
+@@ -179,6 +179,98 @@ func TestImageIntegrationCandidatePromotionAndReadinessAreDurable(t *testing.T)
+ 	assert.ErrorIs(t, err, ErrImageIntegrationServiceKeyRotationDeferred)
+ }
+ 
++func TestImageIntegrationLocalAddressPromotionSupersedesExpiredDraft(t *testing.T) {
++	setupImageIntegrationProtocolTest(t)
++	now := common.GetTimestamp()
++	webFingerprint := imageProtocolDigest("web-current")
++	workerFingerprint := imageProtocolDigest("worker-current")
++	installationID := uuid.NewString()
++	currentOfferID := uuid.NewString()
++	draftOfferID := uuid.NewString()
++	currentURL := "https://images.example.test"
++	require.NoError(t, DB.Create(&ImageIntegrationState{
++		ID: 1, InstallationID: installationID, CurrentRevision: 2,
++		CurrentCandidateVersion: 3, RevisionHighWater: 2, CandidateVersion: 4,
++		CandidateHighWater: 4, CurrentKeyVersion: 1, KeyHighWater: 1,
++		CurrentSvelteURL: currentURL, CurrentWebFingerprint: webFingerprint,
++		CurrentWorkerFingerprint: workerFingerprint, CandidatePhase: ImageIntegrationCandidateDraft,
++	}).Error)
++	require.NoError(t, DB.Create(&ImageIntegrationCandidate{
++		Version: 3, ExpectedCurrentRevision: 0, SveltePublicURL: currentURL,
++		WebFingerprint: webFingerprint, WorkerFingerprint: workerFingerprint,
++		KeyVersion: 1, Phase: ImageIntegrationCandidateAcked, OfferID: currentOfferID,
++		ManifestDigest: imageProtocolDigest("current-manifest"), ExpiresAt: now + 600,
++		CreatedAt: now, UpdatedAt: now,
++	}).Error)
++	require.NoError(t, DB.Create(&ImageIntegrationOfferOutbox{
++		OfferID: currentOfferID, CandidateVersion: 3, Manifest: "{}",
++		ManifestDigest: imageProtocolDigest("current-manifest"), State: ImageIntegrationOfferDelivered,
++		DeliveredAt: now, CreatedAt: now, UpdatedAt: now,
++	}).Error)
++	require.NoError(t, DB.Create(&ImageIntegrationCandidate{
++		Version: 4, ExpectedCurrentRevision: 2, SveltePublicURL: currentURL,
++		WebFingerprint: webFingerprint, WorkerFingerprint: workerFingerprint,
++		KeyVersion: 1, Phase: ImageIntegrationCandidateDraft, OfferID: draftOfferID,
++		ManifestDigest: imageProtocolDigest("expired-draft"), ExpiresAt: now - 1,
++		CreatedAt: now - 10, UpdatedAt: now - 10,
++	}).Error)
++	require.NoError(t, DB.Create(&ImageIntegrationOfferOutbox{
++		OfferID: draftOfferID, CandidateVersion: 4, Manifest: "{}",
++		ManifestDigest: imageProtocolDigest("expired-draft"), State: ImageIntegrationOfferDelivered,
++		DeliveredAt: now - 10, CreatedAt: now - 10, UpdatedAt: now - 10,
++	}).Error)
++
++	probeState, probeCandidate, probeOffer, err := GetImageIntegrationProbeCandidate(3)
++	require.NoError(t, err)
++	assert.Equal(t, installationID, probeState.InstallationID)
++	assert.Equal(t, int64(3), probeCandidate.Version)
++	assert.Equal(t, currentOfferID, probeOffer.OfferID)
++
++	var liveDraft ImageIntegrationCandidate
++	require.NoError(t, DB.Where("version = ?", 4).First(&liveDraft).Error)
++	liveDraft.ExpiresAt = now + 600
++	require.NoError(t, DB.Save(&liveDraft).Error)
++	_, _, _, err = GetImageIntegrationProbeCandidate(3)
++	assert.ErrorIs(t, err, ErrImageIntegrationConflict)
++	liveDraft.ExpiresAt = now - 1
++	require.NoError(t, DB.Save(&liveDraft).Error)
++
++	promotionInput := ImageIntegrationPromotionInput{
++		PromotionID: uuid.NewString(), IntegrationRevision: 3, ExpectedCurrentRevision: 2,
++		NewAPICandidateVersion: 3, PlatformCandidateVersion: 5,
++		ImageInstallationID: uuid.NewString(), NewAPIInstallationID: installationID,
++		NewAPIPublicURL: "https://new-api.example.test", NewAPIWebURL: "http://10.20.30.40:3000",
++		NewAPIWorkerURL: "http://10.20.30.41:3000", ProtocolVersion: 1,
++		SveltePublicURL: currentURL, CandidateDigest: imageProtocolDigest("local-address-change"),
++		WebKeyFingerprint: webFingerprint, WorkerKeyFingerprint: workerFingerprint,
++		PromotionNonce: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{'n'}, 32)),
++		ExpiresAt:      now + 600,
++	}
++	prepared, err := PrepareImageIntegrationPromotion(promotionInput)
++	require.NoError(t, err)
++	assert.Equal(t, ImageIntegrationPromotionPrepared, prepared.Phase)
++	var superseded ImageIntegrationCandidate
++	require.NoError(t, DB.Where("version = ?", 4).First(&superseded).Error)
++	assert.Equal(t, ImageIntegrationCandidateSuperseded, superseded.Phase)
++	var preparedState ImageIntegrationState
++	require.NoError(t, DB.First(&preparedState, 1).Error)
++	assert.Zero(t, preparedState.CandidateVersion)
++
++	committed, err := CommitImageIntegrationPromotion(prepared.PromotionID, prepared.Revision, prepared.PrepareReceipt)
++	require.NoError(t, err)
++	acked, publicURL, err := AckImageIntegrationPromotion(
++		committed.PromotionID, committed.Revision, committed.CommitReceipt, "platform_"+uuid.NewString(),
++	)
++	require.NoError(t, err)
++	assert.Equal(t, ImageIntegrationPromotionAcked, acked.Phase)
++	assert.Equal(t, currentURL, publicURL)
++	var state ImageIntegrationState
++	require.NoError(t, DB.First(&state, 1).Error)
++	assert.Equal(t, int64(3), state.CurrentRevision)
++	assert.Equal(t, int64(3), state.CurrentCandidateVersion)
++	assert.Zero(t, state.CandidateVersion)
++}
++
+ func TestImageModelReadinessHeartbeatAndRevisionFences(t *testing.T) {
+ 	setupImageIntegrationProtocolTest(t)
+ 	state, err := EnsureImageIntegrationState()

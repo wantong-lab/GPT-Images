@@ -1,0 +1,159 @@
+diff --git a/controller/image_integration.go b/controller/image_integration.go
+index 990c96262bd381066650e53b559161aa93b986ec..ba72f9fec1457492b13002ff69473ba0a3c478bd 100644
+--- a/controller/image_integration.go
++++ b/controller/image_integration.go
+@@ -230,6 +230,7 @@ func UpdateImageIntegrationSettings(c *gin.Context) {
+ // browser.
+ func ImageSSOLogout(c *gin.Context) {
+ 	setImageRedirectHeaders(c)
++	c.Header("Clear-Site-Data", `"storage"`)
+ 	session := sessions.Default(c)
+ 	bindingReference, _ := session.Get(imageSessionBindingReferenceKey).(string)
+ 	session.Clear()
+diff --git a/controller/image_integration_test.go b/controller/image_integration_test.go
+index b15c6e7b5369bfcce4b4f5bef257d7a76c88314c..34b6b28b841da5f2b8686b4f9531b96441c11258 100644
+--- a/controller/image_integration_test.go
++++ b/controller/image_integration_test.go
+@@ -425,6 +425,7 @@ func TestImageSSOLogoutRejectsReturnQuery(t *testing.T) {
+ 	logoutRecorder := httptest.NewRecorder()
+ 	router.ServeHTTP(logoutRecorder, logoutRequest)
+ 	require.Equal(t, http.StatusBadRequest, logoutRecorder.Code)
++	assert.Equal(t, `"storage"`, logoutRecorder.Header().Get("Clear-Site-Data"))
+ 	require.NotEmpty(t, logoutRecorder.Result().Cookies())
+ 
+ 	sessionRequest := httptest.NewRequest(http.MethodGet, "/session", nil)
+@@ -473,6 +474,7 @@ func TestImageSSOLogoutRedirectsToConfiguredSvelteOrigin(t *testing.T) {
+ 			logoutRecorder := httptest.NewRecorder()
+ 			router.ServeHTTP(logoutRecorder, logoutRequest)
+ 			require.Equal(t, http.StatusFound, logoutRecorder.Code)
++			assert.Equal(t, `"storage"`, logoutRecorder.Header().Get("Clear-Site-Data"))
+ 			assert.Equal(t, "https://images.example.test/auth/logout/complete", logoutRecorder.Header().Get("Location"))
+ 			require.NotEmpty(t, logoutRecorder.Result().Cookies())
+ 
+diff --git a/web/default/src/features/auth/lib/image-login-redirect.test.ts b/web/default/src/features/auth/lib/image-login-redirect.test.ts
+index 8fd2ad9a090fb5516ff6cd86ce83c62178493cbe..435493888bcc8a6e72c6f5a7a6e63f36a8a0d4fb 100644
+--- a/web/default/src/features/auth/lib/image-login-redirect.test.ts
++++ b/web/default/src/features/auth/lib/image-login-redirect.test.ts
+@@ -3,6 +3,7 @@ import { describe, test } from 'node:test'
+ 
+ import {
+   IMAGE_SSO_AUTHORIZE_PATH,
++  beginImageLogin,
+   consumeImageLoginRedirect,
+   imageLoginRedirect,
+   rememberImageLoginRedirect,
+@@ -53,4 +54,43 @@ describe('default image login redirect', () => {
+       })
+     }
+   })
++
++  test('clears stale local auth only when starting the fixed image login', () => {
++    const values = new Map<string, string>()
++    const originalWindow = globalThis.window
++    Object.defineProperty(globalThis, 'window', {
++      configurable: true,
++      value: {
++        sessionStorage: {
++          getItem: (key: string) => values.get(key) ?? null,
++          removeItem: (key: string) => values.delete(key),
++          setItem: (key: string, value: string) => values.set(key, value),
++        },
++      },
++    })
++    let clearCount = 0
++    try {
++      assert.equal(
++        beginImageLogin(IMAGE_SSO_AUTHORIZE_PATH, () => {
++          clearCount += 1
++        }),
++        IMAGE_SSO_AUTHORIZE_PATH
++      )
++      assert.equal(clearCount, 1)
++      assert.equal(consumeImageLoginRedirect(), IMAGE_SSO_AUTHORIZE_PATH)
++
++      assert.equal(
++        beginImageLogin('/dashboard', () => {
++          clearCount += 1
++        }),
++        null
++      )
++      assert.equal(clearCount, 1)
++    } finally {
++      Object.defineProperty(globalThis, 'window', {
++        configurable: true,
++        value: originalWindow,
++      })
++    }
++  })
+ })
+diff --git a/web/default/src/features/auth/lib/image-login-redirect.ts b/web/default/src/features/auth/lib/image-login-redirect.ts
+index daf28fb8cb4d69ca7f1d44643ee2728f3e506b50..a031a9b88efe34f23d7a128268b33184a46c6023 100644
+--- a/web/default/src/features/auth/lib/image-login-redirect.ts
++++ b/web/default/src/features/auth/lib/image-login-redirect.ts
+@@ -21,9 +21,7 @@ export const IMAGE_SSO_AUTHORIZE_PATH = '/api/image-sso/authorize'
+ const IMAGE_SSO_PENDING_KEY = 'newapi_image_sso_login'
+ 
+ export function imageLoginRedirect(value: unknown): string | null {
+-  return value === IMAGE_SSO_AUTHORIZE_PATH
+-    ? IMAGE_SSO_AUTHORIZE_PATH
+-    : null
++  return value === IMAGE_SSO_AUTHORIZE_PATH ? IMAGE_SSO_AUTHORIZE_PATH : null
+ }
+ 
+ export function rememberImageLoginRedirect(value: unknown): string | null {
+@@ -37,6 +35,15 @@ export function rememberImageLoginRedirect(value: unknown): string | null {
+   return target
+ }
+ 
++export function beginImageLogin(
++  value: unknown,
++  clearStaleUser: () => void
++): string | null {
++  const target = rememberImageLoginRedirect(value)
++  if (target) clearStaleUser()
++  return target
++}
++
+ export function consumeImageLoginRedirect(): string | null {
+   if (typeof window === 'undefined') return null
+   try {
+diff --git a/web/default/src/routes/(auth)/sign-in.tsx b/web/default/src/routes/(auth)/sign-in.tsx
+index 8068309ffe50394fecc12828a112fa2b46e14b90..eeb234f74c54945c22ec438c4eb66e7147a41ae9 100644
+--- a/web/default/src/routes/(auth)/sign-in.tsx
++++ b/web/default/src/routes/(auth)/sign-in.tsx
+@@ -19,11 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
+ import { createFileRoute, redirect } from '@tanstack/react-router'
+ import { z } from 'zod'
+ 
++import { beginImageLogin } from '@/features/auth/lib/image-login-redirect'
+ import { SignIn } from '@/features/auth/sign-in'
+-import {
+-  imageLoginRedirect,
+-  rememberImageLoginRedirect,
+-} from '@/features/auth/lib/image-login-redirect'
+ import { useAuthStore } from '@/stores/auth-store'
+ 
+ const searchSchema = z.object({
+@@ -34,17 +31,15 @@ export const Route = createFileRoute('/(auth)/sign-in')({
+   component: SignIn,
+   validateSearch: searchSchema,
+   beforeLoad: async ({ search }) => {
+-    rememberImageLoginRedirect(search?.redirect)
+     const { auth } = useAuthStore.getState()
+ 
++    // Reaching this fixed return path means the server session is anonymous.
++    // Discard cached user data instead of bouncing back to authorize forever.
++    if (beginImageLogin(search?.redirect, auth.reset)) return
++
+     // 如果已经有用户信息，说明已登录
+     if (auth.user) {
+-		const imageTarget = imageLoginRedirect(search?.redirect)
+-		if (imageTarget && typeof window !== 'undefined') {
+-			window.location.assign(imageTarget)
+-			return
+-		}
+-		throw redirect({ to: '/dashboard' })
++      throw redirect({ to: '/dashboard' })
+     }
+   },
+ })

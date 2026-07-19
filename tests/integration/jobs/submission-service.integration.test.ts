@@ -269,6 +269,20 @@ describe('job submission service real chain', () => {
 		});
 	}
 
+	async function regenerate(
+		service: JobSubmissionService,
+		identity: TestIdentity,
+		sourceJobId: string,
+		idempotencyKey = randomUUID()
+	) {
+		return service.regenerate({
+			idempotencyKey,
+			identity,
+			requestId: `req_regenerate_${randomUUID()}`,
+			sourceJobId
+		});
+	}
+
 	async function persistedState(userId: string) {
 		const jobs = await pool.query<{
 			id: string;
@@ -506,6 +520,59 @@ describe('job submission service real chain', () => {
 		});
 	});
 
+	it('regenerates a succeeded edit through leased input copy while retry remains state-restricted', async () => {
+		const identity = await createUser();
+		const fixture = createService();
+		const source = await submit(fixture.service, identity, {
+			mask: png,
+			prompt: 'regenerate this product image',
+			references: [png]
+		});
+		await pool.query(
+			`UPDATE image_jobs
+			 SET status = 'succeeded', reservation_bytes = 0, finished_at = now()
+			 WHERE id = $1`,
+			[source.job.id]
+		);
+		await pool.query(
+			"UPDATE job_input_files SET expires_at = now() + interval '24 hours' WHERE job_id = $1",
+			[source.job.id]
+		);
+		await pool.query('UPDATE storage_accounts SET reserved_bytes = 0 WHERE user_id = $1', [
+			identity.userId
+		]);
+		await expect(retry(fixture.service, identity, source.job.id)).rejects.toMatchObject({
+			code: 'INVALID_JOB_STATE',
+			status: 409
+		});
+		const idempotencyKey = randomUUID();
+
+		const created = await regenerate(fixture.service, identity, source.job.id, idempotencyKey);
+		const replayed = await regenerate(fixture.service, identity, source.job.id, idempotencyKey);
+
+		expect(created).toMatchObject({ disposition: 'created', job: { status: 'queued' } });
+		expect(replayed).toMatchObject({ disposition: 'replayed', job: { id: created.job.id } });
+		const state = await persistedState(identity.userId);
+		expect(state.jobs).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ id: source.job.id, retry_of_job_id: null, status: 'succeeded' }),
+				expect.objectContaining({
+					id: created.job.id,
+					prompt: 'regenerate this product image',
+					retry_of_job_id: source.job.id,
+					status: 'queued'
+				})
+			])
+		);
+		expect(state.inputs).toHaveLength(4);
+		expect(state.account).toEqual({
+			reserved_bytes: String(RESERVATION_BYTES),
+			result_bytes: '0',
+			temporary_bytes: String(png.byteLength * 4)
+		});
+		expect(await storedFiles(storageRoot)).toHaveLength(4);
+	});
+
 	it('releases PostgreSQL before copy I/O and lets one durable per-user retry lease win', async () => {
 		const identity = await createUser();
 		const sourceFixture = createService();
@@ -605,6 +672,7 @@ describe('job submission service real chain', () => {
 				idempotencyKey: randomUUID(),
 				leaseDurationMs: 120_000,
 				leaseId: randomUUID(),
+				sourceCopyPurpose: 'retry',
 				sourceJobId: source.job.id,
 				userId: identity.userId
 			});
@@ -659,6 +727,7 @@ describe('job submission service real chain', () => {
 				idempotencyKey: randomUUID(),
 				leaseDurationMs: 1_000,
 				leaseId: randomUUID(),
+				sourceCopyPurpose: 'retry',
 				sourceJobId: source.job.id,
 				userId: identity.userId
 			});
@@ -697,6 +766,7 @@ describe('job submission service real chain', () => {
 			idempotencyKey: randomUUID(),
 			leaseDurationMs: 1_000,
 			leaseId: randomUUID(),
+			sourceCopyPurpose: 'retry',
 			sourceJobId: source.job.id,
 			userId: identity.userId
 		});
@@ -731,6 +801,7 @@ describe('job submission service real chain', () => {
 				idempotencyKey: randomUUID(),
 				leaseDurationMs: 1_000,
 				leaseId: randomUUID(),
+				sourceCopyPurpose: 'retry',
 				sourceJobId: sources[index]!.job.id,
 				userId: identities[index]!.userId
 			});
@@ -744,6 +815,7 @@ describe('job submission service real chain', () => {
 		});
 		await repositories[0]!.releaseRetrySourceLease({
 			leaseId: first.lease.leaseId,
+			sourceCopyPurpose: 'retry',
 			sourceJobId: sources[0]!.job.id,
 			userId: identities[0]!.userId
 		});
@@ -778,6 +850,7 @@ describe('job submission service real chain', () => {
 			idempotencyKey: randomUUID(),
 			leaseDurationMs: 1_000,
 			leaseId: randomUUID(),
+			sourceCopyPurpose: 'retry',
 			sourceJobId: sources[0]!.job.id,
 			userId: identities[0]!.userId
 		});
@@ -786,6 +859,7 @@ describe('job submission service real chain', () => {
 			idempotencyKey: randomUUID(),
 			leaseDurationMs: 10_000,
 			leaseId: randomUUID(),
+			sourceCopyPurpose: 'retry',
 			sourceJobId: sources[1]!.job.id,
 			userId: identities[1]!.userId
 		});
@@ -802,6 +876,7 @@ describe('job submission service real chain', () => {
 				idempotencyKey: randomUUID(),
 				leaseDurationMs: 1_000,
 				leaseId: randomUUID(),
+				sourceCopyPurpose: 'retry',
 				sourceJobId: sources[2]!.job.id,
 				userId: identities[2]!.userId
 			});

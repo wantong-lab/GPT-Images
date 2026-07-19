@@ -438,7 +438,12 @@ describe('BullMQ processor integration with dedicated PostgreSQL and Redis', () 
 				expect(request.headers['X-Image-Job-Id']).toBe(jobId);
 				expect(request.headers['X-Image-Attempt-Id']).toMatch(/^[0-9a-f-]{36}$/);
 				expect(request.headers['X-Image-Request-Id']).toMatch(/^img_[0-9a-f-]{36}$/);
-				expect(Buffer.from(request.body as Uint8Array).toString('utf8')).not.toContain(rawKey);
+				const relayBodyText = Buffer.from(request.body as Uint8Array).toString('utf8');
+				expect(relayBodyText).not.toContain(rawKey);
+				expect(JSON.parse(relayBodyText)).toMatchObject({
+					moderation: 'auto',
+					output_format: 'png'
+				});
 				const response = Buffer.from(JSON.stringify({ data: [{ b64_json: outputBase64 }] }));
 				return {
 					body: Readable.from([response]),

@@ -1,5 +1,6 @@
 export type IntegrationStateErrorCode =
 	| 'candidate_offer_conflict'
+	| 'candidate_offer_expired'
 	| 'candidate_version_conflict'
 	| 'invalid_credential'
 	| 'invalid_session'

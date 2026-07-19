@@ -37,18 +37,12 @@
 	});
 </script>
 
-<section class="status-panel" aria-labelledby="service-status-title">
-	<div class="panel-heading">
-		<div class="heading-icon">
-			<Activity aria-hidden="true" size={17} strokeWidth={1.8} />
-		</div>
-		<div>
-			<h2 id="service-status-title">服务状态</h2>
-			<p>应用接口</p>
-		</div>
+<section class="studio-service-status" aria-labelledby="service-status-title">
+	<div class="studio-panel-heading">
+		<h2 id="service-status-title"><Activity aria-hidden="true" size={15} strokeWidth={1.8} />服务状态</h2>
 		<button
 			type="button"
-			class="icon-button"
+			class="studio-icon-button"
 			onclick={() => void checkHealth()}
 			disabled={healthState === 'checking'}
 			aria-label="重新检查服务状态"
@@ -63,7 +57,7 @@
 		</button>
 	</div>
 
-	<div class="status-row" aria-live="polite" aria-atomic="true">
+	<div class="studio-service-row" aria-live="polite" aria-atomic="true">
 		<span class="status-dot" class:status-ready={healthState === 'available'} class:status-error={healthState === 'unavailable'}></span>
 		<span>{statusLabel[healthState]}</span>
 	</div>

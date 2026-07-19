@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { IntegrationStateError } from './errors';
+import { getModelReadinessRuntime } from './model-readiness-runtime';
 import { getIntegrationRuntime } from './runtime';
 import type { IssuedRestrictedCredential } from './service';
 
@@ -12,6 +13,10 @@ export interface IntegrationWebStartupOptions {
 	issueCredential?: InitializationCredentialIssuer;
 	requestIdFactory?: () => string;
 	writeInitializationLine?: (line: string) => void;
+}
+
+export interface IntegrationWebProcessStartupOptions extends IntegrationWebStartupOptions {
+	startReadiness?: () => void;
 }
 
 export type IntegrationWebStartupResult = 'closed' | 'issued';
@@ -45,4 +50,16 @@ export async function initializeIntegrationOnWebStartup(
 		if (error instanceof IntegrationStateError && error.code === 'setup_closed') return 'closed';
 		throw error;
 	}
+}
+
+function startReadiness(): void {
+	getModelReadinessRuntime().dispatcher.start();
+}
+
+export async function initializeIntegrationWebProcess(
+	options: IntegrationWebProcessStartupOptions = {}
+): Promise<IntegrationWebStartupResult> {
+	const result = await initializeIntegrationOnWebStartup(options);
+	(options.startReadiness ?? startReadiness)();
+	return result;
 }

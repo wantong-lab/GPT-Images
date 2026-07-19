@@ -1,5 +1,6 @@
 import * as z from 'zod';
 
+import { isImageSizeAllowedByPolicy } from '$lib/image-size';
 import { AppError } from '../errors';
 import { containsSensitiveText } from '../security/sensitive-text';
 import {
@@ -136,7 +137,12 @@ export function validateSubmissionAgainstCapabilities(
 	if (request.quality !== undefined && !capabilities.quality?.includes(request.quality)) {
 		invalid.add('quality');
 	}
-	if (request.size !== undefined && !capabilities.size?.includes(request.size)) {
+	if (
+		request.size !== undefined &&
+		!capabilities.size?.includes(request.size) &&
+		(capabilities.schema_version !== 2 ||
+			!isImageSizeAllowedByPolicy(request.size, capabilities.size_policy))
+	) {
 		invalid.add('size');
 	}
 	if (

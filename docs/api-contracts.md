@@ -161,7 +161,7 @@ X-Image-Integration-Revision: candidate-offer:<new_api_candidate_version>
 
 请求使用候选 Web key（首次）或已确认当前 Web key（后续地址/Svelte URL修改）签名，且只包含：`offer_id`、`new_api_installation_id`、`new_api_candidate_version`、`expected_current_revision`、`svelte_public_url`、Web/Worker 指纹、候选 phase、expiry 和 `protocol_version`。接收端根据完整规范 JSON 自行计算 manifest digest；请求不携带自声明 digest，也不包含 service key、用户、Token、ticket、Cookie 或图片数据。
 
-Svelte 接收端在 HMAC 校验后，使用可信反向代理解析出的 canonical public origin 校验 `svelte_public_url` 精确匹配；按 `offer_id + manifest_digest` 持久化并返回 `202` 接收回执。相同 offer 重投返回同一回执；相同 ID 不同摘要、过期 offer、低于已见远端 candidate version 或不匹配 origin 返回稳定 409/410，New API outbox 只对可恢复错误退避重试。接收 offer 不会启用 SSO、sidebar 或生成。
+Svelte 接收端在 HMAC 校验后，使用可信反向代理解析出的 canonical public origin 校验 `svelte_public_url` 精确匹配；按 `offer_id + manifest_digest` 持久化并立即返回 `202` 接收回执，任何探针或 promotion 都不得占用该投递请求的响应时间。已持久化的相同 offer 即使随后过期，重投仍返回同一回执且不会重新激活；相同 ID 不同摘要、首次收到时已过期、低于已见远端 candidate version 或不匹配 origin 返回稳定 409/410，New API outbox 只对可恢复错误退避重试。接收 offer 不会启用 SSO、sidebar 或生成。
 
 `GET /api/image-internal/v1/integration/current-manifest` 只允许已确认当前 revision 的 Web 身份，返回 New API installation ID、当前/候选版本、候选 phase、当前 Svelte URL、服务密钥指纹和 acknowledged revision，不返回任何明文密钥。image-web 只在 New API 报告没有未决 remote candidate 时创建平台本地地址候选并固定远端快照；若存在 remote candidate，它必须等待该 offer/reconciliation，不能绕过或覆盖。随后 `prepare` 仍必须验证双方 candidate version 和摘要。
 
@@ -409,6 +409,10 @@ Svelte 对每次已登录请求执行以下会话规则：
 
 读取 Token 可用模型，再与启用的 `model_capabilities` 取交集。返回每个模型允许的参数选项和限制。
 
+模型能力使用闭合的版本化 schema。V1 的 `size` 是固定白名单；V2 额外要求 `size_policy`，由管理员声明宽高范围、步进、像素上下限、长宽比、可见分辨率档位和比例预设。没有 V2 策略的模型不能因为前端出现新控件而被隐式放宽。
+
+`1K`、`2K`、`4K` 只是页面分辨率档位，不是 Images API 参数值。页面按模型策略和画面比例换算为具体 `WIDTHxHEIGHT`；`quality=auto|low|medium|high` 继续作为独立字段提交。当前 OpenAI `gpt-image-2` 策略使用 16 px 步进、655,360–8,294,400 总像素、最长边 3824 px 和最大 3:1 长短边比；2K 16:9 对应 `2560x1440`，4K 16:9 保守对应 `3824x2144`。
+
 Token 不属于当前用户时返回 404，避免枚举其他用户的 Token ID。
 
 Token 的 New API IP 白名单照常应用于 Worker 调用。白名单拒绝映射为 `TOKEN_IP_NOT_ALLOWED`，页面提示把实际 Docker Worker 出口地址加入 New API Token 配置；Svelte 不能绕过该检查。
@@ -446,10 +450,10 @@ X-CSRF-Token: 当前会话 CSRF token
 {
   "token_id": 42,
   "prompt": "为产品生成白色背景图",
-  "model": "gpt-image-1",
+  "model": "gpt-image-2",
   "n": 2,
   "quality": "high",
-  "size": "1024x1024",
+  "size": "2560x1440",
   "output_format": "png",
   "output_compression": 100,
   "background": "opaque",
@@ -458,7 +462,9 @@ X-CSRF-Token: 当前会话 CSRF token
 }
 ```
 
-没有参考图时调用 generations；有参考图时调用 edits。`mask` 存在但没有参考图时返回 422。
+没有参考图时调用 generations；有参考图时调用 edits。`mask` 存在但没有参考图时返回 422。用户界面不暴露内容审核强度；任务未保存 `moderation` 时，Worker 向 New API 发出的请求固定补为 `auto`，已有任务明确保存的兼容值在重试或重新生成时保持不变。
+
+用户选择“画面比例：不指定”时省略 `size` 字段；固定尺寸模型选择能力白名单中的 `auto` 时仍可显式提交 `auto`。服务端只接受固定白名单命中，或 V2 `size_policy` 校验通过的具体尺寸。重新生成和历史恢复始终保存、复用最终 `size`，不保存仅用于页面交互的档位名称。
 
 参数需同时通过 Token 模型交集、模型能力和当前 `max_outputs_per_job` 校验。管理员上限可在 1 到 10 之间配置；`n` 超过当前上限时返回 422 `INVALID_PARAMETER_COMBINATION`，`details.fields` 包含 `n`，不得当成服务故障。`prompt` 命中 Key、Bearer、连接凭据或其他已知凭据形状时拒绝提交，避免用户误粘的真实凭据进入 PostgreSQL。
 
@@ -494,7 +500,7 @@ COMMIT 响应丢失后，一次查询未找到任务不足以证明回滚。无�
 
 ### `GET /api/v1/jobs?cursor=...&limit=30&status=...`
 
-按 `created_at DESC, id DESC` 游标分页返回当前用户历史。`limit` 最大 100。
+按 `created_at DESC, id DESC` 游标分页返回当前用户历史。`limit` 最大 100。每条摘要包含服务端生成的 `title`：取 prompt 首个非空行、压缩空白并有界截断；prompt 已清理时回退为“历史创作”。`model` 仍作为独立的模型元数据返回。
 
 ### `POST /api/v1/jobs/{job_id}/cancel`
 
@@ -505,6 +511,10 @@ COMMIT 响应丢失后，一次查询未找到任务不足以证明回滚。无�
 ### `POST /api/v1/jobs/{job_id}/retry`
 
 只允许 `failed` 或 `uncertain`。必须提供新的幂等键。创建新任务，并设置 `retry_of_job_id`；不能复用已清理的参考图。
+
+### `POST /api/v1/jobs/{job_id}/regenerate`
+
+只允许 `succeeded` 源任务。必须提供新的幂等键且请求体为空。服务端在输入读租约保护下复制原任务的 prompt、model、Token ID、参数和仍可用的参考图/蒙版，重新执行 Token 与模型能力、配额和队列准入校验，并以 `retry_of_job_id` 保留源任务 lineage。原输入已清理或过期时返回 409；该接口不改变 `/retry` 仅允许失败/待确认任务的契约。
 
 ### `DELETE /api/v1/jobs/{job_id}`
 
@@ -552,11 +562,11 @@ Svelte 管理接口只显示 Web/Worker 服务密钥的配对状态和不可逆�
 
 ### `POST /api/v1/admin/settings/test-new-api`
 
-SUPER_ADMIN 为指定 candidate revision 请求公网入口、Web 服务和 Worker 服务探测。公网入口只验证 URL/TLS/固定 authorize 路径和重定向形状，不携带登录会话；Worker 结果通过持久化 probe request/result 返回。结果按地址分别返回，不泄露 DNS 解析细节或内部响应体。失败的候选地址保留为集成配置草稿，不自动改写已确认当前配置。
+SUPER_ADMIN 为指定 candidate revision 请求公网入口、Web 服务和 Worker 服务探测。公网入口只验证 URL/TLS/固定 authorize 路径，以及无浏览器会话时的固定 `401 authentication required` 响应或安全重定向形状；Worker 结果通过持久化 probe request/result 返回。结果按地址分别返回，不泄露 DNS 解析细节或内部响应体。失败的候选地址保留为集成配置草稿，不自动改写已确认当前配置。
 
-### `GET /api/v1/admin/models` 和 `PATCH /api/v1/admin/models/{model_id}`
+### `GET /api/v1/admin/models`、`POST /api/v1/admin/models` 和 `PATCH /api/v1/admin/models/{model_id}`
 
-ADMIN 和 SUPER_ADMIN 可以启停模型，配置参数能力和每张输出预留字节。模型 ID 必须来自 New API 可见模型或明确的管理员录入流程。
+ADMIN 和 SUPER_ADMIN 可以手工新增、启停模型，配置参数能力和每张输出预留字节。`POST` 必须提交完整模型 ID、显示名称、能力对象、启用状态、单张输出预留字节和 `expected_catalog_version`；新模型默认由前端以停用状态创建，管理员确认能力后再开放。模型 ID 必须来自 New API 可见模型或明确的管理员录入流程，重复 ID 返回 `409 MODEL_ALREADY_EXISTS`。
 
 每次模型能力写事务锁定 `model_catalog_state`，使用 `expected_catalog_version` 做 CAS，成功后递增 catalog version，并在同一事务写入 model-readiness outbox。冲突返回 `409 MODEL_CATALOG_VERSION_CONFLICT`；不能用 last-write-wins 覆盖另一管理员的设置。
 
@@ -603,9 +613,9 @@ apply 在一个事务中 CAS catalog version，只插入 `new` 模型为 `pendin
 }
 ```
 
-New API 验证 `ready == (enabled_model_count > 0)`、integration revision 精确匹配、`valid_until` 不超过十分钟，并按 `event_id + body digest` 幂等保存单调 catalog version。同一 event 不同 body 或同一 catalog version 不同 readiness 返回 409；较旧但已被更新覆盖的幂等重试返回当前状态，不回退。
+New API 验证 `ready == (enabled_model_count > 0)`、integration revision 精确匹配、`valid_until` 不超过十分钟，并按 `event_id + body digest` 幂等保存单调 catalog version。同一 event 不同 body 或同一 catalog version 不同 readiness 返回 409；同一 catalog version 只有 `generated_at` 和 `valid_until` 都向前的心跳才能替换当前状态，乱序到达的旧事件只记录为未应用并返回当前状态。较旧版本或已被更新覆盖的幂等重试都不能回退当前门禁。
 
-文生图平台在每次模型事务中 durable 写 outbox，并至少每五分钟为当前 catalog version 写一次心跳；投递失败指数退避并由周期扫描恢复。New API 普通 USER 入口要求 readiness integration revision 匹配、`ready=true` 且未过 `valid_until`；缺失、过期、冲突或 revision 不匹配全部隐藏 USER 入口。ADMIN/SUPER_ADMIN 入口不依赖该 ready 布尔值，以便修复模型。
+文生图平台在每次模型事务中 durable 写 outbox，并至少每五分钟为当前 catalog version 写一次心跳；投递失败指数退避并由周期扫描恢复，`delivered/failed` 事件从进入终态起保留 24 小时后有界清理。New API 普通 USER 入口要求 readiness integration revision 匹配、`ready=true` 且未过 `valid_until`；缺失、过期、冲突或 revision 不匹配全部隐藏 USER 入口。ADMIN/SUPER_ADMIN 入口不依赖该 ready 布尔值，以便修复模型。
 
 ### `GET /api/v1/admin/users/{user_id}/quota`
 

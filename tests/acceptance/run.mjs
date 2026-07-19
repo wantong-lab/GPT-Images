@@ -220,9 +220,14 @@ function verifyResourceIsolation() {
 	}
 	const keyInit = byService.get('image-key-init');
 	const keyInitNetworks = Object.keys(keyInit.NetworkSettings?.Networks ?? {});
+		requireCondition(
+			keyInit.HostConfig?.NetworkMode === 'none' && keyInitNetworks.every((name) => name === 'none'),
+			'image-key-init unexpectedly has a non-isolated network'
+		);
+	const webEnvironment = new Set(byService.get('image-web').Config?.Env ?? []);
 	requireCondition(
-		keyInit.HostConfig?.NetworkMode === 'none' && keyInitNetworks.every((name) => name === 'none'),
-		'image-key-init unexpectedly has a non-isolated network'
+		webEnvironment.has('BODY_SIZE_LIMIT=53M'),
+		'image-web does not expose the 53 MiB adapter request guard'
 	);
 
 	const volumes = inspectNamedVolumes();

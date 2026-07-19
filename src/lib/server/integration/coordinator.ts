@@ -78,7 +78,6 @@ function safeOffer(input: unknown, appOrigin: string, now: Date): CandidateOffer
 	if (
 		normalized !== parsed.data.svelte_public_url ||
 		normalized !== appOrigin ||
-		expiry <= now.getTime() ||
 		expiry > now.getTime() + INTEGRATION_PROMOTION_TTL_MS + 30_000
 	) {
 		throw new IntegrationStateError('candidate_offer_conflict');
@@ -138,7 +137,6 @@ export class IntegrationPromotionCoordinator {
 			offer,
 			requestId: requestId(requestIdValue)
 		});
-		await this.start(requestIdValue).catch(() => undefined);
 		return result;
 	}
 
@@ -239,6 +237,7 @@ export class IntegrationPromotionCoordinator {
 				if (Object.values(promotion.probes).includes('failed')) {
 					return {
 						phase: promotion.phase,
+						promotionId: promotion.envelope.promotion_id,
 						probes: promotion.probes,
 						revision: promotion.envelope.revision
 					};
@@ -246,6 +245,7 @@ export class IntegrationPromotionCoordinator {
 				if (!Object.values(promotion.probes).every((state) => state === 'succeeded')) {
 					return {
 						phase: promotion.phase,
+						promotionId: promotion.envelope.promotion_id,
 						probes: promotion.probes,
 						revision: promotion.envelope.revision
 					};

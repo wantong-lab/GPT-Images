@@ -1,0 +1,99 @@
+diff --git a/middleware/image_integration.go b/middleware/image_integration.go
+index ef3648c..72cb452 100644
+--- a/middleware/image_integration.go
++++ b/middleware/image_integration.go
+@@ -11,6 +11,7 @@ import (
+ 	"io"
+ 	"math"
+ 	"net/http"
++	"net/url"
+ 	"os"
+ 	"path/filepath"
+ 	"regexp"
+@@ -43,6 +44,8 @@ const (
+ 
+ var imageNoncePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43,128}$`)
+ 
++const imageSSOAuthorizePath = "/api/image-sso/authorize"
++
+ const imageRegisterWorkerRelayBindingScript = `
+ local state = redis.call('HGET', KEYS[1], 'state')
+ if not state then
+@@ -168,7 +171,15 @@ func ImageSessionAuth() gin.HandlerFunc {
+ 		session := sessions.Default(c)
+ 		userID, ok := session.Get("id").(int)
+ 		if !ok || userID <= 0 {
+-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
++			loginPath := "/login"
++			if common.GetTheme() == "default" {
++				loginPath = "/sign-in"
++			}
++			target, _ := url.Parse(loginPath)
++			query := target.Query()
++			query.Set("redirect", imageSSOAuthorizePath)
++			target.RawQuery = query.Encode()
++			c.Redirect(http.StatusFound, target.String())
+ 			c.Abort()
+ 			return
+ 		}
+diff --git a/middleware/image_integration_test.go b/middleware/image_integration_test.go
+index ecbc3ff..e9a29e8 100644
+--- a/middleware/image_integration_test.go
++++ b/middleware/image_integration_test.go
+@@ -9,6 +9,7 @@ import (
+ 	"fmt"
+ 	"net/http"
+ 	"net/http/httptest"
++	"net/url"
+ 	"os"
+ 	"path/filepath"
+ 	"strconv"
+@@ -438,6 +439,48 @@ func TestImageSessionAuthUsesLiveDatabaseWithoutUserHeader(t *testing.T) {
+ 	require.Equal(t, http.StatusForbidden, disabledRecorder.Code)
+ }
+ 
++func TestImageSessionAuthRedirectsAnonymousBrowserToThemeLoginWithFixedReturn(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	previousTheme := common.GetTheme()
++	t.Cleanup(func() { common.SetTheme(previousTheme) })
++
++	tests := []struct {
++		name     string
++		theme    string
++		wantPath string
++	}{
++		{name: "classic", theme: "classic", wantPath: "/login"},
++		{name: "default", theme: "default", wantPath: "/sign-in"},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			common.SetTheme(test.theme)
++			router := gin.New()
++			router.Use(sessions.Sessions("session", cookie.NewStore([]byte("image-session-auth-test"))))
++			router.GET(imageSSOAuthorizePath, ImageSessionAuth(), func(c *gin.Context) {
++				c.Status(http.StatusNoContent)
++			})
++
++			recorder := httptest.NewRecorder()
++			request := httptest.NewRequest(
++				http.MethodGet,
++				imageSSOAuthorizePath+"?redirect=https%3A%2F%2Fattacker.example&request=secret",
++				nil,
++			)
++			router.ServeHTTP(recorder, request)
++
++			require.Equal(t, http.StatusFound, recorder.Code)
++			target, err := url.Parse(recorder.Header().Get("Location"))
++			require.NoError(t, err)
++			assert.Equal(t, test.wantPath, target.Path)
++			assert.Equal(t, imageSSOAuthorizePath, target.Query().Get("redirect"))
++			assert.Len(t, target.Query(), 1)
++			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
++			assert.Equal(t, "no-referrer", recorder.Header().Get("Referrer-Policy"))
++		})
++	}
++}
++
+ func testImageWorkerRelayBinding() ImageWorkerRelayBinding {
+ 	return ImageWorkerRelayBinding{
+ 		UserID:    7,

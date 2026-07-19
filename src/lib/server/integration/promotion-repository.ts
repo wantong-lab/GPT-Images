@@ -411,34 +411,10 @@ export class IntegrationPromotionRepository {
 	}): Promise<'accepted' | 'duplicate'> {
 		return withTransaction(this.pool, async (client) => {
 			const control = await lockControl(client);
-			const expectedRevision = safeInteger(control.current_revision, 'current revision');
 			if (
 				input.authenticatedCandidateVersion !== input.offer.new_api_candidate_version ||
-				input.offer.expected_current_revision !== expectedRevision ||
-				input.offer.web_key_fingerprint === input.offer.worker_key_fingerprint ||
-				new Date(input.offer.expires_at).getTime() <= input.now.getTime()
+				input.offer.web_key_fingerprint === input.offer.worker_key_fingerprint
 			) {
-				throw new IntegrationStateError('candidate_offer_conflict');
-			}
-			if (control.web_key_fingerprint || control.worker_key_fingerprint) {
-				requireFingerprintMatch(
-					control,
-					input.offer.web_key_fingerprint,
-					input.offer.worker_key_fingerprint
-				);
-			} else if (!control.web_key_fingerprint && !control.worker_key_fingerprint) {
-				await client.query(
-					`UPDATE integration_secret_state
-					 SET web_key_fingerprint = $1,
-					     worker_key_fingerprint = $2,
-					     pairing_state = 'available'
-					 WHERE singleton = true`,
-					[
-						Buffer.from(input.offer.web_key_fingerprint, 'hex'),
-						Buffer.from(input.offer.worker_key_fingerprint, 'hex')
-					]
-				);
-			} else {
 				throw new IntegrationStateError('candidate_offer_conflict');
 			}
 			const digest = Buffer.from(candidateOfferDigest(input.offer), 'hex');
@@ -462,6 +438,37 @@ export class IntegrationPromotionRepository {
 					digest.fill(0);
 					return 'duplicate';
 				}
+				digest.fill(0);
+				throw new IntegrationStateError('candidate_offer_conflict');
+			}
+			const expectedRevision = safeInteger(control.current_revision, 'current revision');
+			if (input.offer.expected_current_revision !== expectedRevision) {
+				digest.fill(0);
+				throw new IntegrationStateError('candidate_offer_conflict');
+			}
+			if (new Date(input.offer.expires_at).getTime() <= input.now.getTime()) {
+				digest.fill(0);
+				throw new IntegrationStateError('candidate_offer_expired');
+			}
+			if (control.web_key_fingerprint || control.worker_key_fingerprint) {
+				requireFingerprintMatch(
+					control,
+					input.offer.web_key_fingerprint,
+					input.offer.worker_key_fingerprint
+				);
+			} else if (!control.web_key_fingerprint && !control.worker_key_fingerprint) {
+				await client.query(
+					`UPDATE integration_secret_state
+					 SET web_key_fingerprint = $1,
+					     worker_key_fingerprint = $2,
+					     pairing_state = 'available'
+					 WHERE singleton = true`,
+					[
+						Buffer.from(input.offer.web_key_fingerprint, 'hex'),
+						Buffer.from(input.offer.worker_key_fingerprint, 'hex')
+					]
+				);
+			} else {
 				digest.fill(0);
 				throw new IntegrationStateError('candidate_offer_conflict');
 			}
@@ -584,7 +591,6 @@ export class IntegrationPromotionRepository {
 				control.candidate_phase !== 'draft' ||
 				currentRevision === null ||
 				input.manifest.current_revision !== currentRevision ||
-				input.manifest.unresolved_candidate ||
 				!control.public_url ||
 				!control.web_url ||
 				!control.worker_url

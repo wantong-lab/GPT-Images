@@ -15,6 +15,7 @@ import {
 import {
 	SubmissionRepositoryError,
 	type RetrySourceLease,
+	type SourceCopyPurpose,
 	type SubmissionInputFile,
 	type SubmissionRepository,
 	type SubmittedImageJob
@@ -79,6 +80,8 @@ export interface RetryJobRequest {
 	sourceJobId: string;
 }
 
+export type RegenerateJobRequest = RetryJobRequest;
+
 const RETRY_SOURCE_LEASE_DURATION_MS = 120_000;
 const RETRY_SOURCE_LEASE_RENEW_INTERVAL_MS = 40_000;
 
@@ -132,7 +135,7 @@ function repositoryError(error: SubmissionRepositoryError): AppError {
 		case 'RETRY_COPY_BUSY':
 			return new AppError(
 				'QUEUE_LIMIT_REACHED',
-				'已有重试任务正在复制输入，请稍后重试。',
+				'已有任务正在复制输入，请稍后重试。',
 				429,
 				error.details
 			);
@@ -323,6 +326,17 @@ export class JobSubmissionService {
 	}
 
 	async retry(input: RetryJobRequest): Promise<JobSubmissionResult> {
+		return this.copySource(input, 'retry');
+	}
+
+	async regenerate(input: RegenerateJobRequest): Promise<JobSubmissionResult> {
+		return this.copySource(input, 'regenerate');
+	}
+
+	private async copySource(
+		input: RetryJobRequest,
+		purpose: SourceCopyPurpose
+	): Promise<JobSubmissionResult> {
 		const jobId = randomUUID();
 		const copiedFiles: SubmissionInputFile[] = [];
 		let sourceLease: RetrySourceLease | null = null;
@@ -341,6 +355,7 @@ export class JobSubmissionService {
 					const renewed = await this.dependencies.repository.renewRetrySourceLease({
 						leaseDurationMs: RETRY_SOURCE_LEASE_DURATION_MS,
 						leaseId: lease.leaseId,
+						sourceCopyPurpose: purpose,
 						sourceJobId: input.sourceJobId,
 						userId: input.identity.userId
 					});
@@ -378,6 +393,7 @@ export class JobSubmissionService {
 			try {
 				await this.dependencies.repository.releaseRetrySourceLease({
 					leaseId: lease.leaseId,
+					sourceCopyPurpose: purpose,
 					sourceJobId: input.sourceJobId,
 					userId: input.identity.userId
 				});
@@ -416,7 +432,8 @@ export class JobSubmissionService {
 			const existing = await this.dependencies.repository.findRetryIdempotent(
 				input.identity.userId,
 				input.idempotencyKey,
-				input.sourceJobId
+				input.sourceJobId,
+				purpose
 			);
 			if (existing.kind === 'conflict') {
 				throw new AppError('IDEMPOTENCY_CONFLICT', '该请求与已有任务冲突。', 409);
@@ -430,6 +447,7 @@ export class JobSubmissionService {
 				idempotencyKey: input.idempotencyKey,
 				leaseDurationMs: RETRY_SOURCE_LEASE_DURATION_MS,
 				leaseId: randomUUID(),
+				sourceCopyPurpose: purpose,
 				sourceJobId: input.sourceJobId,
 				userId: input.identity.userId
 			});
@@ -541,6 +559,7 @@ export class JobSubmissionService {
 				requestFingerprint: fingerprint,
 				requestedOutputs: request.n,
 				retryOfJobId: input.sourceJobId,
+				sourceCopyPurpose: purpose,
 				retrySourceFingerprint: source.requestFingerprint,
 				retrySourceLeaseId: sourceLease.leaseId,
 				tokenId: request.token_id,

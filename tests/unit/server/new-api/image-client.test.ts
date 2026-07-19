@@ -219,6 +219,49 @@ describe('NewApiImageClient', () => {
 		});
 	});
 
+	it('forwards a 4K size independently from generation quality', async () => {
+		let captured: ImageRelayTransportRequest | undefined;
+		const client = new NewApiImageClient({
+			resolver: internalResolver,
+			transport: vi.fn(async (request) => {
+				captured = request;
+				return jsonResponse({ data: [{ b64_json: Buffer.from('image').toString('base64') }] });
+			})
+		});
+
+		await generateAndCollect(client, {
+			...generationInput(),
+			model: 'gpt-image-2',
+			params: { ...generationInput().params, quality: 'medium', size: '3824x2144' }
+		});
+
+		expect(JSON.parse((await collectBody(captured!.body)).toString('utf8'))).toMatchObject({
+			model: 'gpt-image-2',
+			quality: 'medium',
+			size: '3824x2144'
+		});
+	});
+
+	it('defaults omitted moderation to auto in the upstream request', async () => {
+		let captured: ImageRelayTransportRequest | undefined;
+		const client = new NewApiImageClient({
+			resolver: internalResolver,
+			transport: vi.fn(async (request) => {
+				captured = request;
+				return jsonResponse({ data: [{ b64_json: Buffer.from('image').toString('base64') }] });
+			})
+		});
+		const input: GenerateImageInput = generationInput();
+		const params = { ...input.params };
+		delete params.moderation;
+
+		await generateAndCollect(client, { ...input, params });
+
+		expect(JSON.parse((await collectBody(captured!.body)).toString('utf8'))).toMatchObject({
+			moderation: 'auto'
+		});
+	});
+
 	it('streams ordered multi-reference edits with image[] and a PNG mask', async () => {
 		let captured: ImageRelayTransportRequest | undefined;
 		const client = new NewApiImageClient({
@@ -231,6 +274,11 @@ describe('NewApiImageClient', () => {
 		const first = Buffer.from('first-reference');
 		const second = Buffer.from('second-reference');
 		const mask = Buffer.from('png-mask');
+		const editParams: GenerateImageInput['params'] = {
+			...generationInput().params,
+			input_fidelity: 'high'
+		};
+		delete editParams.moderation;
 
 		await generateAndCollect(client, {
 			...generationInput(),
@@ -258,7 +306,7 @@ describe('NewApiImageClient', () => {
 				}
 			],
 			mode: 'edit',
-			params: { ...generationInput().params, input_fidelity: 'high' }
+			params: editParams
 		});
 
 		expect(captured?.path).toBe('/v1/images/edits');
@@ -267,7 +315,10 @@ describe('NewApiImageClient', () => {
 		expect(body.match(/name="image\[\]"/g)).toHaveLength(2);
 		expect(body.match(/name="mask"/g)).toHaveLength(1);
 		expect(body.indexOf('first-reference')).toBeLessThan(body.indexOf('second-reference'));
-		expect(body).toContain('name="input_fidelity"\r\n\r\nhigh');
+			expect(body).toContain('name="input_fidelity"\r\n\r\nhigh');
+			expect(body).toContain('name="moderation"\r\n\r\nauto');
+			expect(body).toContain('name="quality"\r\n\r\nhigh');
+			expect(body).toContain('name="size"\r\n\r\n1024x1024');
 		expect(Number(captured?.headers['Content-Length'])).toBe(Buffer.byteLength(body, 'latin1'));
 	});
 
@@ -542,7 +593,7 @@ describe('NewApiImageClient', () => {
 		for (const response of [
 			{ data: [] },
 			{ data: [{ b64_json: '%%%not-base64' }] },
-			{ data: [{ b64_json: 'aW1hZ2U=', url: 'https://cdn.example/result.png' }] }
+			{ data: [{ revised_prompt: 'missing image source' }] }
 		]) {
 			const client = new NewApiImageClient({
 				resolver: internalResolver,
@@ -552,6 +603,33 @@ describe('NewApiImageClient', () => {
 				kind: 'failed'
 			});
 		}
+	});
+
+	it('prefers base64 when New API includes both base64 and a convenience URL', async () => {
+		const outputs: GeneratedImageSource[] = [];
+		const client = new NewApiImageClient({
+			resolver: internalResolver,
+			transport: async () =>
+				jsonResponse({
+					data: [
+						{
+							b64_json: Buffer.from('image').toString('base64'),
+							url: 'https://cdn.example/result.png'
+						}
+					]
+				})
+		});
+
+		await expect(
+			client.generate(
+				generationInput(),
+				async (source) => {
+					outputs.push({ ...source });
+				},
+				async () => undefined
+			)
+		).resolves.toMatchObject({ outputCount: 1, requestId });
+		expect(outputs).toEqual([{ base64: Buffer.from('image').toString('base64'), kind: 'base64' }]);
 	});
 
 	it('downloads a pinned public URL without Authorization and rejects redirects', async () => {

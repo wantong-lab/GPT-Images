@@ -2,7 +2,7 @@ import type { Handle, HandleServerError, ServerInit } from '@sveltejs/kit';
 import { clearSessionCookie, SESSION_COOKIE, setSessionCookie } from '$lib/server/auth/cookies';
 import { getAuthRuntime } from '$lib/server/auth/runtime';
 import type { RequestAuth } from '$lib/server/auth/types';
-import { initializeIntegrationOnWebStartup } from '$lib/server/integration/startup';
+import { initializeIntegrationWebProcess } from '$lib/server/integration/startup';
 import { logger, serializeError } from '$lib/server/logger';
 import { safeRequestId } from '$lib/server/security/sensitive-text';
 
@@ -65,7 +65,7 @@ export function createHandle(authLoader: AuthLoader = defaultAuthLoader): Handle
 }
 
 export function createServerInit(
-	startup: IntegrationStartup = initializeIntegrationOnWebStartup
+	startup: IntegrationStartup = initializeIntegrationWebProcess
 ): ServerInit {
 	return async () => {
 		await startup();

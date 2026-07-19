@@ -4,6 +4,8 @@ import { IntegrationStateError } from './errors';
 export function mapSetupError(error: unknown): unknown {
 	if (!(error instanceof IntegrationStateError)) return error;
 	switch (error.code) {
+		case 'candidate_offer_expired':
+			return new AppError('CANDIDATE_OFFER_EXPIRED', '', 410);
 		case 'candidate_offer_conflict':
 		case 'candidate_version_conflict':
 		case 'promotion_conflict':
@@ -28,6 +30,8 @@ export function mapSetupError(error: unknown): unknown {
 export function mapRecoveryError(error: unknown): unknown {
 	if (!(error instanceof IntegrationStateError)) return error;
 	switch (error.code) {
+		case 'candidate_offer_expired':
+			return new AppError('CANDIDATE_OFFER_EXPIRED', '', 410);
 		case 'candidate_offer_conflict':
 		case 'candidate_version_conflict':
 		case 'promotion_conflict':

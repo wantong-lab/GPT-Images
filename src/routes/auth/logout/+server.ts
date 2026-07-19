@@ -2,7 +2,8 @@ import type { RequestHandler } from './$types';
 
 import { clearSessionCookie, SESSION_COOKIE } from '$lib/server/auth/cookies';
 import { getAuthRuntime } from '$lib/server/auth/runtime';
-import { validatePublicOrigin } from '$lib/server/security/urls';
+import { getIntegrationRuntime } from '$lib/server/integration/runtime';
+import { validateNewApiPublicOrigin } from '$lib/server/security/urls';
 import { logger, serializeError } from '$lib/server/logger';
 
 function redirectResponse(location: string): Response {
@@ -18,9 +19,10 @@ export const GET: RequestHandler = async ({ cookies, locals, url }) => {
 		await runtime.sessions.logout(cookies.get(SESSION_COOKIE));
 		clearSessionCookie(cookies);
 		if (url.search) throw new Error('logout query parameters are not allowed');
-		const configuredOrigin = await runtime.repository.getSetting('new_api_public_url');
-		if (!configuredOrigin) throw new Error('public New API origin is unavailable');
-		return redirectResponse(validatePublicOrigin(configuredOrigin));
+		const configured = await getIntegrationRuntime().repository.getCurrentConfiguration();
+		if (!configured) throw new Error('public New API origin is unavailable');
+		const publicOrigin = validateNewApiPublicOrigin(configured.publicUrl);
+		return redirectResponse(`${publicOrigin}/api/image-sso/logout`);
 	} catch (error) {
 		clearSessionCookie(cookies);
 		logger.warn(
