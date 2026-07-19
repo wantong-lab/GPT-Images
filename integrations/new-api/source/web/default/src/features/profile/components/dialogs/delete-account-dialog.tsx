@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useNavigate } from '@tanstack/react-router'
 import { AlertTriangle, Loader2 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -27,7 +26,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { api } from '@/lib/api'
+import { removeUserId } from '@/features/auth/lib/storage'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { deleteUserAccount } from '../../api'
@@ -48,7 +47,6 @@ export function DeleteAccountDialog({
   username,
 }: DeleteAccountDialogProps) {
   const { t } = useTranslation()
-  const navigate = useNavigate()
   const { reset } = useAuthStore((state) => state.auth)
   const [loading, setLoading] = useState(false)
   const [confirmation, setConfirmation] = useState('')
@@ -66,20 +64,16 @@ export function DeleteAccountDialog({
       if (response.success) {
         toast.success(t('Account deleted successfully'))
 
-        // Logout and redirect
-        try {
-          await api.get('/api/user/logout')
-        } catch {
-          // Ignore logout errors
-        }
-
         reset()
         localStorage.removeItem('user')
-        navigate({ to: '/sign-in' })
+        removeUserId()
+        // New API clears its session first, then Svelte clears its own session
+        // through the fixed top-level logout handoff.
+        window.location.assign('/api/image-sso/logout')
       } else {
         toast.error(response.message || t('Failed to delete account'))
       }
-    } catch (_error) {
+    } catch {
       toast.error(t('Failed to delete account'))
     } finally {
       setLoading(false)

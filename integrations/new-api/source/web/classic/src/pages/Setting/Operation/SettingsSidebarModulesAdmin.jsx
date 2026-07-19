@@ -44,6 +44,7 @@ export default function SettingsSidebarModulesAdmin(props) {
       enabled: true,
       playground: true,
       chat: true,
+      image_generation: false,
     },
     console: {
       enabled: true,
@@ -105,6 +106,7 @@ export default function SettingsSidebarModulesAdmin(props) {
         enabled: true,
         playground: true,
         chat: true,
+        image_generation: false,
       },
       console: {
         enabled: true,
@@ -136,24 +138,50 @@ export default function SettingsSidebarModulesAdmin(props) {
 
   // 保存配置
   async function onSubmit() {
+    // image_generation is owned by the dedicated image integration endpoint.
+    // Preserve the server value when this generic form is saved or reset.
+    let imageGenerationEnabled = false;
+    try {
+      const raw = statusState?.status?.SidebarModulesAdmin;
+      const current = raw ? JSON.parse(raw) : null;
+      imageGenerationEnabled = current?.chat?.image_generation === true;
+    } catch {
+      imageGenerationEnabled = false;
+    }
+    const payload = {
+      ...sidebarModulesAdmin,
+      chat: {
+        ...(sidebarModulesAdmin.chat || {}),
+        image_generation: imageGenerationEnabled,
+      },
+    };
     setLoading(true);
     try {
       const res = await API.put('/api/option/', {
         key: 'SidebarModulesAdmin',
-        value: JSON.stringify(sidebarModulesAdmin),
+        value: JSON.stringify(payload),
       });
       const { success, message } = res.data;
       if (success) {
         showSuccess(t('保存成功'));
 
-        // 立即更新StatusContext中的状态
-        statusDispatch({
-          type: 'set',
-          payload: {
-            ...statusState.status,
-            SidebarModulesAdmin: JSON.stringify(sidebarModulesAdmin),
-          },
-        });
+        // The server preserves image_generation independently from this
+        // generic form. Reload canonical status instead of writing the stale
+        // submitted payload back into the client cache.
+        try {
+          const statusRes = await API.get('/api/status', {
+            disableDuplicate: true,
+          });
+          if (statusRes.data?.success && statusRes.data.data) {
+            statusDispatch({
+              type: 'set',
+              payload: statusRes.data.data,
+            });
+          }
+        } catch {
+          // The option is already saved. Keep the previous status cache rather
+          // than replacing it with a payload that may contain a stale switch.
+        }
 
         // 刷新父组件状态
         if (props.refresh) {
@@ -162,7 +190,7 @@ export default function SettingsSidebarModulesAdmin(props) {
       } else {
         showError(message);
       }
-    } catch (error) {
+    } catch {
       showError(t('保存失败，请重试'));
     } finally {
       setLoading(false);
@@ -175,10 +203,15 @@ export default function SettingsSidebarModulesAdmin(props) {
       try {
         const modules = JSON.parse(props.options.SidebarModulesAdmin);
         setSidebarModulesAdmin(modules);
-      } catch (error) {
+      } catch {
         // 使用默认配置
         const defaultModules = {
-          chat: { enabled: true, playground: true, chat: true },
+          chat: {
+            enabled: true,
+            playground: true,
+            chat: true,
+            image_generation: false,
+          },
           console: {
             enabled: true,
             detail: true,

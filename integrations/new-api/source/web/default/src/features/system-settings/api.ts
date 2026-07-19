@@ -21,6 +21,8 @@ import { api } from '@/lib/api'
 import type {
   ConfirmPaymentComplianceResponse,
   FetchUpstreamRatiosRequest,
+  ImageIntegrationSettings,
+  ImageIntegrationSettingsUpdate,
   LogCleanupTask,
   SystemOptionsResponse,
   SystemTaskListResponse,
@@ -38,6 +40,23 @@ export async function getSystemOptions() {
 
 export async function updateSystemOption(request: UpdateOptionRequest) {
   const res = await api.put<UpdateOptionResponse>('/api/option/', request)
+  return res.data
+}
+
+export async function getImageIntegrationSettings() {
+  const res = await api.get<ImageIntegrationSettings>(
+    '/api/image-integration/settings'
+  )
+  return res.data
+}
+
+export async function updateImageIntegrationSettings(
+  request: ImageIntegrationSettingsUpdate
+) {
+  const res = await api.put<ImageIntegrationSettings>(
+    '/api/image-integration/settings',
+    request
+  )
   return res.data
 }
 

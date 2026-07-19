@@ -22,6 +22,26 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
+	service.RegisterSystemTaskHandler(imageOfferDeliveryHandler{})
+}
+
+type imageOfferDeliveryHandler struct{}
+
+func (imageOfferDeliveryHandler) Type() string { return model.SystemTaskTypeImageOfferDelivery }
+
+func (imageOfferDeliveryHandler) Enabled() bool { return model.HasPendingImageIntegrationOffers() }
+
+func (imageOfferDeliveryHandler) Interval() time.Duration { return 15 * time.Second }
+
+func (imageOfferDeliveryHandler) NewPayload() any { return nil }
+
+func (imageOfferDeliveryHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	delivered, err := DeliverImageIntegrationOffers(ctx, runnerID+":"+task.TaskID, imageOfferDeliveryBatchSize)
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, map[string]int{"delivered": delivered}, err)
+		return
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, map[string]int{"delivered": delivered}, nil)
 }
 
 // channelTestHandler runs the scheduled "test all channels" job. Enablement and

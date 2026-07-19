@@ -26,4 +26,4 @@ git -C "$target" checkout --detach --quiet FETCH_HEAD
 test "$(git -C "$target" rev-parse HEAD^{commit})" = "$commit"
 "$root/integrations/new-api/apply.sh" "$target"
 
-printf '%s\n' "prepared New API rc.20 overlay at $target"
+printf '%s\n' "prepared New API overlay at $target"

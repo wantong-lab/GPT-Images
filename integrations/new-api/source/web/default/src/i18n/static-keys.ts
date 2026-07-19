@@ -30,6 +30,13 @@ export const STATIC_I18N_KEYS = [
   // Sidebar views (drill-in workspaces)
   'System Settings',
   'Back to Dashboard',
+  'Image Integration',
+  'Image Generation',
+  'Enable image generation',
+  'Svelte public URL',
+  'Enter a valid HTTPS origin',
+  'Use an HTTPS origin without a path, query, or fragment.',
+  'Show the image generation entry in the New API sidebar.',
   'Auto-disable rules',
   'Channel health checks',
   'Request retry',

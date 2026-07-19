@@ -138,16 +138,19 @@ func recordLoginAudit(user *model.User, c *gin.Context) {
 func setupLogin(user *model.User, c *gin.Context) {
 	model.UpdateUserLastLoginAt(user.Id)
 	session := sessions.Default(c)
+	previousBindingReference, _ := session.Get(imageSessionBindingReferenceKey).(string)
 	session.Set("id", user.Id)
 	session.Set("username", user.Username)
 	session.Set("role", user.Role)
 	session.Set("status", user.Status)
 	session.Set("group", user.Group)
+	session.Delete(imageSessionBindingReferenceKey)
 	err := session.Save()
 	if err != nil {
 		common.ApiErrorI18n(c, i18n.MsgUserSessionSaveFailed)
 		return
 	}
+	revokeImageSessionBindingReference(c.Request.Context(), previousBindingReference)
 	recordLoginAudit(user, c)
 	c.JSON(http.StatusOK, gin.H{
 		"message": "",
@@ -165,8 +168,10 @@ func setupLogin(user *model.User, c *gin.Context) {
 
 func Logout(c *gin.Context) {
 	session := sessions.Default(c)
+	bindingReference, _ := session.Get(imageSessionBindingReferenceKey).(string)
 	session.Clear()
 	err := session.Save()
+	revokeImageSessionBindingReference(c.Request.Context(), bindingReference)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"message": err.Error(),

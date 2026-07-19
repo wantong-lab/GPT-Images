@@ -474,7 +474,16 @@ func sendPingData(c *gin.Context, mutex *sync.Mutex) error {
 func DoRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	return doRequest(c, req, info)
 }
+
+func bindImageWorkerRequestContext(c *gin.Context, req *http.Request) *http.Request {
+	if c.GetBool(common2.ImageWorkerRelayContextKey) {
+		return req.WithContext(c.Request.Context())
+	}
+	return req
+}
+
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
+	req = bindImageWorkerRequestContext(c, req)
 	var client *http.Client
 	var err error
 	if info.ChannelSetting.Proxy != "" {

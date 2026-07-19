@@ -18,7 +18,6 @@ For commercial licensing, please contact support@quantumnous.com
 */
 
 import React, { useContext, useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import {
   API,
   copy,
@@ -50,7 +49,6 @@ import { useSecureVerification } from '../../hooks/common/useSecureVerification'
 
 const PersonalSetting = () => {
   const [userState, userDispatch] = useContext(UserContext);
-  let navigate = useNavigate();
   const { t } = useTranslation();
 
   const [inputs, setInputs] = useState({
@@ -388,10 +386,9 @@ const PersonalSetting = () => {
 
     if (success) {
       showSuccess(t('账户已删除！'));
-      await API.get('/api/user/logout');
       userDispatch({ type: 'logout' });
       localStorage.removeItem('user');
-      navigate('/login');
+      window.location.assign('/api/image-sso/logout');
     } else {
       showError(message);
     }

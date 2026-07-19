@@ -44,6 +44,7 @@ func TestStatus(c *gin.Context) {
 func GetStatus(c *gin.Context) {
 
 	cs := console_setting.GetConsoleSetting()
+	imageIntegrationReady, imageModelReady := model.ImageIntegrationSidebarReadiness(common.GetTimestamp())
 	common.OptionMapRWMutex.RLock()
 	defer common.OptionMapRWMutex.RUnlock()
 
@@ -105,8 +106,10 @@ func GetStatus(c *gin.Context) {
 		"faq_enabled":           cs.FAQEnabled,
 
 		// 模块管理配置
-		"HeaderNavModules":    common.OptionMap["HeaderNavModules"],
-		"SidebarModulesAdmin": common.OptionMap["SidebarModulesAdmin"],
+		"HeaderNavModules":                   common.OptionMap["HeaderNavModules"],
+		"SidebarModulesAdmin":                common.OptionMap["SidebarModulesAdmin"],
+		"image_generation_integration_ready": imageIntegrationReady,
+		"image_generation_model_ready":       imageModelReady,
 
 		"oidc_enabled":                system_setting.GetOIDCSettings().Enabled,
 		"oidc_client_id":              system_setting.GetOIDCSettings().ClientId,

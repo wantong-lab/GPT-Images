@@ -99,33 +99,48 @@ func calcViolationFeeQuota(amount, groupRatio float64) int {
 	return int(quota)
 }
 
-// ChargeViolationFeeIfNeeded charges an additional fee after the normal flow finishes (including refund).
-// It uses Grok fee settings as the fee policy.
-func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, apiErr *types.NewAPIError) bool {
+// ChargeViolationFeeIfNeeded returns true once a violation fee outcome owns the
+// request. Controlled image requests settle their durable reservation directly
+// to the fee target; callers must not refund them first or afterwards.
+func ChargeViolationFeeIfNeeded(
+	ctx *gin.Context,
+	relayInfo *relaycommon.RelayInfo,
+	apiErr *types.NewAPIError,
+) (handled bool, charged bool) {
 	if ctx == nil || relayInfo == nil || apiErr == nil {
-		return false
+		return false, false
 	}
 	//if relayInfo.IsPlayground {
 	//	return false
 	//}
 	if !shouldChargeViolationFee(apiErr) {
-		return false
+		return false, false
 	}
 
 	settings := model_setting.GetGrokSettings()
 	if settings == nil || !settings.ViolationDeductionEnabled {
-		return false
+		return false, false
 	}
 
 	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
 	feeQuota := calcViolationFeeQuota(settings.ViolationDeductionAmount, groupRatio)
 	if feeQuota <= 0 {
-		return false
+		return false, false
 	}
 
-	if err := PostConsumeQuota(relayInfo, feeQuota, 0, true); err != nil {
-		logger.LogError(ctx, fmt.Sprintf("failed to charge violation fee: %s", err.Error()))
-		return false
+	var chargeErr error
+	if ctx.GetBool(common.ImageWorkerRelayContextKey) {
+		if relayInfo.Billing == nil {
+			chargeErr = fmt.Errorf("image billing reservation is unavailable")
+		} else {
+			chargeErr = SettleBilling(ctx, relayInfo, feeQuota)
+		}
+	} else {
+		chargeErr = PostConsumeQuota(relayInfo, feeQuota, 0, true)
+	}
+	if chargeErr != nil {
+		logger.LogError(ctx, fmt.Sprintf("failed to charge violation fee: %s", chargeErr.Error()))
+		return true, false
 	}
 
 	model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, feeQuota)
@@ -159,6 +174,7 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 		Group:          relayInfo.UsingGroup,
 		Other:          other,
 	})
+	finalizeImageWorkerBilling(ctx, feeQuota, relayInfo.OriginModelName)
 
-	return true
+	return true, true
 }

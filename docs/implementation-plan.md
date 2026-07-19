@@ -4,7 +4,7 @@
 
 ## 先固定仓库和版本边界
 
-推荐保持 GPT-Images 为主仓库，并增加受控的 New API 集成目录。该目录固定上游提交，保存 overlay 或补丁及可复现构建文件，不复制带嵌套 `.git` 的完整 New API 仓库。
+推荐保持 GPT-Images 为主仓库，并增加受控的 New API 集成目录。该目录纳入官方源码的 subtree 快照和本地二开内容，同时保留固定上游元数据、补丁序列和可复现构建文件；不嵌套提交 New API 的 `.git` 目录。
 
 推荐结构：
 
@@ -13,13 +13,16 @@ GPT-Images/
 ├── src/                         SvelteKit 页面、API 和服务端模块
 ├── worker/                      独立 Worker 入口
 ├── migrations/                  文生图 PostgreSQL 迁移
-├── integrations/new-api/        rc.20 补丁、构建和契约测试
+├── integrations/new-api/        官方源码 subtree、二开、构建和契约测试
 ├── tests/                       单元、集成和端到端测试
 ├── docs/                        本文档集
 └── compose.yaml                 通用本地/标准 Docker 环境
 ```
 
-New API 构建必须校验上游提交为 `6ce7305cd36f16506fb6a2c3c524a5a318539ba7`。提交不匹配时中止构建，不能把补丁静默应用到其他版本。
+New API rc.20 overlay 重放必须校验上游提交为
+`6ce7305cd36f16506fb6a2c3c524a5a318539ba7`。官方后续更新通过
+`integrations/new-api/update-source.sh` 使用 git subtree 合并，提交不匹配或
+冲突时停在本地，不能静默覆盖二开。
 
 ## 阶段一：移除视频并建立 Node 服务端基础
 

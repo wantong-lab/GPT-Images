@@ -17,10 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useTranslation } from 'react-i18next'
-import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { logout } from '@/features/auth/api'
+import { removeUserId } from '@/features/auth/lib/storage'
 import { useAuthStore } from '@/stores/auth-store'
 
 interface SignOutDialogProps {
@@ -32,24 +31,14 @@ export function SignOutDialog({ open, onOpenChange }: SignOutDialogProps) {
   const { t } = useTranslation()
   const { auth } = useAuthStore()
 
-  const handleSignOut = async () => {
-    try {
-      await logout()
-    } catch {
-      /* empty */
-    }
+  const handleSignOut = () => {
     auth.reset()
-    try {
-      if (typeof window !== 'undefined') {
-        window.localStorage.removeItem('uid')
-      }
-    } catch {
-      /* empty */
-    }
-    toast.success(t('Signed out'))
-    // Refresh the page to clear all state and update UI
+    removeUserId()
     if (typeof window !== 'undefined') {
-      window.location.reload()
+      // New API clears its session first, then Svelte clears its own session
+      // through a fixed top-level navigation.
+      window.location.assign('/api/image-sso/logout')
+      return
     }
   }
 

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 // ---------------------------------------------------------------------------
@@ -23,16 +25,20 @@ import (
 // BillingSession 封装单次请求的预扣费/结算/退款生命周期。
 // 实现 relaycommon.BillingSettler 接口。
 type BillingSession struct {
-	relayInfo        *relaycommon.RelayInfo
-	funding          FundingSource
-	preConsumedQuota int  // 实际预扣额度（信任用户可能为 0）
-	tokenConsumed    int  // 令牌额度实际扣减量
-	extraReserved    int  // 发送前补充预扣的额度（订阅退款时需要单独回滚）
-	trusted          bool // 是否命中信任额度旁路
-	fundingSettled   bool // funding.Settle 已成功，资金来源已提交
-	settled          bool // Settle 全部完成（资金 + 令牌）
-	refunded         bool // Refund 已调用
-	mu               sync.Mutex
+	relayInfo          *relaycommon.RelayInfo
+	funding            FundingSource
+	preConsumedQuota   int  // 实际预扣额度（信任用户可能为 0）
+	tokenConsumed      int  // 令牌额度实际扣减量
+	extraReserved      int  // 发送前补充预扣的额度（订阅退款时需要单独回滚）
+	trusted            bool // 是否命中信任额度旁路
+	fundingSettled     bool // funding.Settle 已成功，资金来源已提交
+	settled            bool // Settle 全部完成（资金 + 令牌）
+	refunded           bool // Refund 全部完成
+	refunding          bool // Refund 正在执行，防止并发重复加回额度
+	directImageWorker  bool // 图片 Worker 绕过延迟批量额度写入
+	durableImageWorker bool // reservation 已持久化，可由 lookup 恢复
+	handlerLease       string
+	mu                 sync.Mutex
 }
 
 // Settle 根据实际消耗额度进行结算。
@@ -42,6 +48,26 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.settled {
+		return nil
+	}
+	if s.durableImageWorker {
+		if err := model.ScheduleImageBillingSettlement(
+			s.relayInfo.RequestId,
+			s.relayInfo.UserId,
+			s.relayInfo.TokenId,
+			int64(actualQuota),
+			s.relayInfo.OriginModelName,
+		); err != nil {
+			return err
+		}
+		if err := model.ApplyImageBillingOperation(
+			s.relayInfo.RequestId,
+			s.relayInfo.UserId,
+			s.relayInfo.TokenId,
+		); err != nil {
+			return err
+		}
+		s.settled = true
 		return nil
 	}
 	delta := actualQuota - s.preConsumedQuota
@@ -78,14 +104,23 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	return tokenErr
 }
 
-// Refund 退还所有预扣费，幂等安全，异步执行。
-func (s *BillingSession) Refund(c *gin.Context) {
+// Refund 退还所有预扣费，幂等安全。普通请求异步执行；受控图片请求
+// 同步执行并使用持久状态机，以便失败响应不会先于退款落库。
+func (s *BillingSession) Refund(c *gin.Context) error {
 	s.mu.Lock()
-	if s.settled || s.refunded || !s.needsRefundLocked() {
+	if s.settled || s.refunded {
 		s.mu.Unlock()
-		return
+		return nil
 	}
-	s.refunded = true
+	if s.refunding {
+		s.mu.Unlock()
+		return errors.New("billing refund is already in progress")
+	}
+	if !s.needsRefundLocked() {
+		s.mu.Unlock()
+		return nil
+	}
+	s.refunding = true
 	s.mu.Unlock()
 
 	logger.LogInfo(c, fmt.Sprintf("用户 %d 请求失败, 返还预扣费（token_quota=%s, funding=%s）",
@@ -103,23 +138,63 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	subscriptionId := s.relayInfo.SubscriptionId
 	funding := s.funding
 
-	gopool.Go(func() {
+	finish := func(err error) error {
+		s.mu.Lock()
+		s.refunding = false
+		if err == nil {
+			s.refunded = true
+		}
+		s.mu.Unlock()
+		return err
+	}
+	refund := func() error {
+		if s.durableImageWorker && c != nil && c.GetBool(common.ImageWorkerRelayContextKey) {
+			if err := model.ScheduleImageBillingRefund(
+				s.relayInfo.RequestId,
+				s.relayInfo.UserId,
+				s.relayInfo.TokenId,
+			); err != nil {
+				return finish(err)
+			}
+			return finish(model.ApplyImageBillingOperation(
+				s.relayInfo.RequestId,
+				s.relayInfo.UserId,
+				s.relayInfo.TokenId,
+			))
+		}
+		var refundErrors []error
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
 			common.SysLog("error refunding billing source: " + err.Error())
+			refundErrors = append(refundErrors, err)
 		}
 		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
 			if err := model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved)); err != nil {
 				common.SysLog("error refunding subscription extra reserved quota: " + err.Error())
+				refundErrors = append(refundErrors, err)
 			}
 		}
 		// 2) 退还令牌额度
 		if tokenConsumed > 0 && !isPlayground {
-			if err := model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed); err != nil {
+			var err error
+			if s.directImageWorker {
+				err = model.AdjustImageBillingTokenQuota(s.relayInfo.UserId, tokenId, int64(tokenConsumed))
+			} else {
+				err = model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed)
+			}
+			if err != nil {
 				common.SysLog("error refunding token quota: " + err.Error())
+				refundErrors = append(refundErrors, err)
 			}
 		}
-	})
+		return finish(errors.Join(refundErrors...))
+	}
+	if c != nil && c.GetBool(common.ImageWorkerRelayContextKey) &&
+		(s.durableImageWorker || c.GetBool(common.ImageWorkerDispatchedKey)) {
+		return refund()
+	}
+	gopool.Go(func() { _ = refund() })
+	return nil
 }
 
 // NeedsRefund 返回是否存在需要退还的预扣状态。
@@ -130,7 +205,7 @@ func (s *BillingSession) NeedsRefund() bool {
 }
 
 func (s *BillingSession) needsRefundLocked() bool {
-	if s.settled || s.refunded || s.fundingSettled {
+	if s.settled || s.refunded || s.refunding || s.fundingSettled {
 		// fundingSettled 时资金来源已提交结算，不能再退预扣费
 		return false
 	}
@@ -144,9 +219,61 @@ func (s *BillingSession) needsRefundLocked() bool {
 	return false
 }
 
+func (s *BillingSession) preConsumeToken(quota int) error {
+	if quota < 0 {
+		return errors.New("token quota cannot be negative")
+	}
+	if s.relayInfo.IsPlayground {
+		return nil
+	}
+	if !s.directImageWorker {
+		return PreConsumeTokenQuota(s.relayInfo, quota)
+	}
+	token, err := model.GetTokenByKey(s.relayInfo.TokenKey, false)
+	if err != nil {
+		return err
+	}
+	if !s.relayInfo.TokenUnlimited && token.RemainQuota < quota {
+		return fmt.Errorf("token quota is insufficient")
+	}
+	return model.AdjustImageBillingTokenQuota(
+		s.relayInfo.UserId,
+		s.relayInfo.TokenId,
+		-int64(quota),
+	)
+}
+
+func (s *BillingSession) refundToken(quota int) error {
+	if quota <= 0 || s.relayInfo.IsPlayground {
+		return nil
+	}
+	if s.directImageWorker {
+		return model.AdjustImageBillingTokenQuota(
+			s.relayInfo.UserId,
+			s.relayInfo.TokenId,
+			int64(quota),
+		)
+	}
+	return model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, quota)
+}
+
 // GetPreConsumedQuota 返回实际预扣的额度。
 func (s *BillingSession) GetPreConsumedQuota() int {
 	return s.preConsumedQuota
+}
+
+func (s *BillingSession) MarkDispatched() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.durableImageWorker || s.handlerLease == "" {
+		return errors.New("durable image billing reservation is unavailable")
+	}
+	return model.MarkImageBillingDispatched(
+		s.relayInfo.RequestId,
+		s.relayInfo.UserId,
+		s.relayInfo.TokenId,
+		s.handlerLease,
+	)
 }
 
 func (s *BillingSession) Reserve(targetQuota int) error {
@@ -155,6 +282,9 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 
 	if s.settled || s.refunded || s.trusted || targetQuota <= s.preConsumedQuota {
 		return nil
+	}
+	if s.durableImageWorker {
+		return errors.New("durable image billing reservation cannot be extended")
 	}
 
 	delta := targetQuota - s.preConsumedQuota
@@ -166,7 +296,7 @@ func (s *BillingSession) Reserve(targetQuota int) error {
 		return err
 	}
 	if err := s.reserveToken(delta); err != nil {
-		s.rollbackFundingReserve(delta)
+		_ = s.rollbackFundingReserve(delta)
 		return err
 	}
 
@@ -197,7 +327,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 
 	// ---- 1) 预扣令牌额度 ----
 	if effectiveQuota > 0 {
-		if err := PreConsumeTokenQuota(s.relayInfo, effectiveQuota); err != nil {
+		if err := s.preConsumeToken(effectiveQuota); err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
 		s.tokenConsumed = effectiveQuota
@@ -207,7 +337,7 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 	if err := s.funding.PreConsume(effectiveQuota); err != nil {
 		// 预扣费失败，回滚令牌额度
 		if s.tokenConsumed > 0 && !s.relayInfo.IsPlayground {
-			if rollbackErr := model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed); rollbackErr != nil {
+			if rollbackErr := s.refundToken(s.tokenConsumed); rollbackErr != nil {
 				common.SysLog(fmt.Sprintf("error rolling back token quota (userId=%d, tokenId=%d, amount=%d, fundingErr=%s): %s",
 					s.relayInfo.UserId, s.relayInfo.TokenId, s.tokenConsumed, err.Error(), rollbackErr.Error()))
 			}
@@ -232,7 +362,13 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 func (s *BillingSession) reserveFunding(delta int) error {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
-		if err := model.DecreaseUserQuota(funding.userId, delta, false); err != nil {
+		var err error
+		if funding.direct {
+			err = model.AdjustImageBillingUserQuota(funding.userId, -int64(delta))
+		} else {
+			err = model.DecreaseUserQuota(funding.userId, delta, false)
+		}
+		if err != nil {
 			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 		}
 		funding.consumed += delta
@@ -253,26 +389,36 @@ func (s *BillingSession) reserveFunding(delta int) error {
 	}
 }
 
-func (s *BillingSession) rollbackFundingReserve(delta int) {
+func (s *BillingSession) rollbackFundingReserve(delta int) error {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
-		if err := model.IncreaseUserQuota(funding.userId, delta, false); err != nil {
-			common.SysLog("error rolling back wallet funding reserve: " + err.Error())
+		var err error
+		if funding.direct {
+			err = model.AdjustImageBillingUserQuota(funding.userId, int64(delta))
 		} else {
-			funding.consumed -= delta
+			err = model.IncreaseUserQuota(funding.userId, delta, false)
 		}
+		if err != nil {
+			common.SysLog("error rolling back wallet funding reserve: " + err.Error())
+			return err
+		}
+		funding.consumed -= delta
+		return nil
 	case *SubscriptionFunding:
 		if err := model.PostConsumeUserSubscriptionDelta(funding.subscriptionId, -int64(delta)); err != nil {
 			common.SysLog("error rolling back subscription funding reserve: " + err.Error())
+			return err
 		}
+		return nil
 	}
+	return errors.New("unsupported funding source")
 }
 
 func (s *BillingSession) reserveToken(delta int) error {
 	if delta <= 0 || s.relayInfo.IsPlayground {
 		return nil
 	}
-	if err := PreConsumeTokenQuota(s.relayInfo, delta); err != nil {
+	if err := s.preConsumeToken(delta); err != nil {
 		return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 	}
 	return nil
@@ -334,6 +480,137 @@ func (s *BillingSession) syncRelayInfo() {
 	}
 }
 
+func atomicImageBillingError(err error) *types.NewAPIError {
+	switch {
+	case errors.Is(err, model.ErrImageBillingTokenQuotaInsufficient):
+		return types.NewErrorWithStatusCode(
+			err,
+			types.ErrorCodePreConsumeTokenQuotaFailed,
+			http.StatusForbidden,
+			types.ErrOptionWithSkipRetry(),
+			types.ErrOptionWithNoRecordErrorLog(),
+		)
+	case errors.Is(err, model.ErrImageBillingUserQuotaInsufficient),
+		errors.Is(err, model.ErrImageBillingSubscriptionUnavailable):
+		return types.NewErrorWithStatusCode(
+			err,
+			types.ErrorCodeInsufficientUserQuota,
+			http.StatusForbidden,
+			types.ErrOptionWithSkipRetry(),
+			types.ErrOptionWithNoRecordErrorLog(),
+		)
+	default:
+		return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+	}
+}
+
+func newAtomicImageBillingSession(
+	relayInfo *relaycommon.RelayInfo,
+	preConsumedQuota int,
+	pref string,
+) (*BillingSession, *types.NewAPIError) {
+	if preConsumedQuota < 0 {
+		return nil, types.NewError(
+			errors.New("image billing quota cannot be negative"),
+			types.ErrorCodeInvalidRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	handlerLease := uuid.NewString()
+	reserve := func(source string) (*BillingSession, *types.NewAPIError) {
+		reserved, err := model.CreateAtomicImageBillingReservation(model.AtomicImageBillingReservation{
+			Amount:        int64(preConsumedQuota),
+			FundingSource: source,
+			HandlerLease:  handlerLease,
+			ModelName:     relayInfo.OriginModelName,
+			RequestID:     relayInfo.RequestId,
+			TokenID:       relayInfo.TokenId,
+			UserID:        relayInfo.UserId,
+		})
+		if err != nil {
+			return nil, atomicImageBillingError(err)
+		}
+		// A replay may find an already committed, undispatched reservation that
+		// was created by another handler invocation. Continue with that durable
+		// lease so the dispatch fence remains bound to the original reservation.
+		handlerLease = reserved.HandlerLease
+		var funding FundingSource
+		if source == BillingSourceWallet {
+			funding = &WalletFunding{
+				consumed: int(reserved.FundingReserved),
+				direct:   true,
+				userId:   relayInfo.UserId,
+			}
+		} else {
+			funding = &SubscriptionFunding{
+				requestId:       relayInfo.RequestId,
+				userId:          relayInfo.UserId,
+				modelName:       relayInfo.OriginModelName,
+				amount:          reserved.FundingReserved,
+				subscriptionId:  reserved.SubscriptionID,
+				preConsumed:     reserved.FundingReserved,
+				AmountTotal:     reserved.SubscriptionTotal,
+				AmountUsedAfter: reserved.AmountUsedAfter,
+				PlanId:          reserved.PlanID,
+				PlanTitle:       reserved.PlanTitle,
+			}
+		}
+		session := &BillingSession{
+			directImageWorker:  true,
+			durableImageWorker: true,
+			funding:            funding,
+			handlerLease:       handlerLease,
+			preConsumedQuota:   int(reserved.FundingReserved),
+			relayInfo:          relayInfo,
+			tokenConsumed:      int(reserved.TokenReserved),
+		}
+		session.syncRelayInfo()
+		return session, nil
+	}
+
+	tryWallet := func() (*BillingSession, *types.NewAPIError) {
+		return reserve(BillingSourceWallet)
+	}
+	trySubscription := func() (*BillingSession, *types.NewAPIError) {
+		return reserve(BillingSourceSubscription)
+	}
+
+	switch pref {
+	case "subscription_only":
+		return trySubscription()
+	case "wallet_only":
+		return tryWallet()
+	case "wallet_first":
+		session, apiErr := tryWallet()
+		if apiErr != nil && errors.Is(apiErr.Err, model.ErrImageBillingUserQuotaInsufficient) {
+			return trySubscription()
+		}
+		return session, apiErr
+	case "subscription_first":
+		fallthrough
+	default:
+		hasSubscription, err := model.HasActiveUserSubscription(relayInfo.UserId)
+		if err != nil {
+			return nil, types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+		}
+		if !hasSubscription {
+			return tryWallet()
+		}
+		session, apiErr := trySubscription()
+		if apiErr == nil || !errors.Is(apiErr.Err, model.ErrImageBillingSubscriptionUnavailable) {
+			return session, apiErr
+		}
+		allowOverflow, overflowErr := model.UserActiveSubscriptionsAllowWalletOverflow(relayInfo.UserId)
+		if overflowErr != nil {
+			return nil, types.NewError(overflowErr, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+		}
+		if allowOverflow {
+			return tryWallet()
+		}
+		return nil, apiErr
+	}
+}
+
 // ---------------------------------------------------------------------------
 // NewBillingSession 工厂 — 根据计费偏好创建会话并处理回退
 // ---------------------------------------------------------------------------
@@ -345,6 +622,13 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 	}
 
 	pref := common.NormalizeBillingPreference(relayInfo.UserSetting.BillingPreference)
+	directImageWorker := c != nil && c.GetBool(common.ImageWorkerRelayContextKey)
+	if directImageWorker {
+		return newAtomicImageBillingSession(relayInfo, preConsumedQuota, pref)
+	}
+	finishSession := func(session *BillingSession) (*BillingSession, *types.NewAPIError) {
+		return session, nil
+	}
 
 	// 钱包路径需要先检查用户额度
 	tryWallet := func() (*BillingSession, *types.NewAPIError) {
@@ -367,13 +651,14 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		relayInfo.UserQuota = userQuota
 
 		session := &BillingSession{
-			relayInfo: relayInfo,
-			funding:   &WalletFunding{userId: relayInfo.UserId},
+			directImageWorker: directImageWorker,
+			relayInfo:         relayInfo,
+			funding:           &WalletFunding{userId: relayInfo.UserId, direct: directImageWorker},
 		}
 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
 			return nil, apiErr
 		}
-		return session, nil
+		return finishSession(session)
 	}
 
 	trySubscription := func() (*BillingSession, *types.NewAPIError) {
@@ -382,7 +667,8 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 			subConsume = 1
 		}
 		session := &BillingSession{
-			relayInfo: relayInfo,
+			directImageWorker: directImageWorker,
+			relayInfo:         relayInfo,
 			funding: &SubscriptionFunding{
 				requestId: relayInfo.RequestId,
 				userId:    relayInfo.UserId,
@@ -395,7 +681,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		if apiErr := session.preConsume(c, int(subConsume)); apiErr != nil {
 			return nil, apiErr
 		}
-		return session, nil
+		return finishSession(session)
 	}
 
 	switch pref {

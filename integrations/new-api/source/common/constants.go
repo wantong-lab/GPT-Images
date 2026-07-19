@@ -197,7 +197,23 @@ var CohereSafetySetting string
 const (
 	RequestIdKey         = "X-Oneapi-Request-Id"
 	UpstreamRequestIdKey = "X-Upstream-Request-Id"
+
+	ImageWorkerJobIdHeader         = "X-Image-Job-Id"
+	ImageWorkerAttemptIdHeader     = "X-Image-Attempt-Id"
+	ImageWorkerRequestIdHeader     = "X-Image-Request-Id"
+	ImageRelayStateHeader          = "X-Image-Relay-State"
+	ImageRelayStateNotForwarded    = "not_forwarded"
+	ImageWorkerRelayContextKey     = "image_worker_relay"
+	ImageWorkerDispatchedKey       = "image_worker_relay_dispatched"
+	ImageWorkerBillingFinalizedKey = "image_worker_billing_finalized"
+	ImageWorkerBillingSummaryKey   = "image_worker_billing_summary"
 )
+
+type ImageWorkerBillingSummary struct {
+	CompletedAt int64
+	ModelName   string
+	NetQuota    int64
+}
 
 const (
 	RoleGuestUser  = 0

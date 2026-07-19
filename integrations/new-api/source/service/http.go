@@ -38,6 +38,9 @@ func ShouldCopyUpstreamHeader(c *gin.Context, k string, v []string) bool {
 		}
 		return false
 	}
+	if strings.EqualFold(k, common.ImageRelayStateHeader) {
+		return false
+	}
 	return true
 }
 

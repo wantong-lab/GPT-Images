@@ -85,7 +85,8 @@ func GetOptions(c *gin.Context) {
 			strings.HasSuffix(k, "Secret") ||
 			strings.HasSuffix(k, "Key") ||
 			strings.HasSuffix(k, "secret") ||
-			strings.HasSuffix(k, "api_key")
+			strings.HasSuffix(k, "api_key") ||
+			k == "ImageGenerationPublicUrl"
 		if isSensitiveKey {
 			continue
 		}
@@ -136,6 +137,13 @@ func UpdateOption(c *gin.Context) {
 		option.Value = common.Interface2String(option.Value.(int))
 	default:
 		option.Value = fmt.Sprintf("%v", option.Value)
+	}
+	if option.Key == "ImageGenerationPublicUrl" {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "文生图地址只允许通过专用设置接口修改",
+		})
+		return
 	}
 	switch option.Key {
 	case "QuotaForInviter", "QuotaForInvitee":
@@ -332,7 +340,11 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 	}
-	err = model.UpdateOption(option.Key, option.Value.(string))
+	if option.Key == "SidebarModulesAdmin" {
+		err = model.UpdateSidebarModulesAdminPreservingImage(option.Value.(string))
+	} else {
+		err = model.UpdateOption(option.Key, option.Value.(string))
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

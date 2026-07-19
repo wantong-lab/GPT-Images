@@ -121,6 +121,31 @@ export type SiteSettings = {
   SidebarModulesAdmin: string
 }
 
+export type ImageIntegrationSettings = {
+  image_generation_enabled: boolean
+  image_generation_public_url: string
+  current_revision: number | null
+  candidate_version: number
+  candidate_phase: string
+  key_pairing_state: string
+  web_key_configured: boolean
+  worker_key_configured: boolean
+  offer?: {
+    offer_id: string
+    delivery_state: string
+    attempt_count: number
+  }
+}
+
+export type ImageIntegrationSettingsUpdate = {
+  image_generation_enabled: boolean
+  image_generation_public_url: string
+  expected_current_revision: number
+  expected_candidate_version: number
+  web_service_key?: string
+  worker_service_key?: string
+}
+
 export type AuthSettings = {
   PasswordLoginEnabled: boolean
   PasswordRegisterEnabled: boolean

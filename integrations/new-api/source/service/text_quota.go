@@ -333,6 +333,18 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 	return "openai"
 }
 
+func finalizeImageWorkerBilling(ctx *gin.Context, netQuota int, modelName string) {
+	if ctx == nil || !ctx.GetBool(common.ImageWorkerRelayContextKey) ||
+		!ctx.GetBool(common.ImageWorkerDispatchedKey) || netQuota < 0 || len(modelName) > 255 {
+		return
+	}
+	ctx.Set(common.ImageWorkerBillingSummaryKey, common.ImageWorkerBillingSummary{
+		ModelName: modelName,
+		NetQuota:  int64(netQuota),
+	})
+	ctx.Set(common.ImageWorkerBillingFinalizedKey, true)
+}
+
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
 	originUsage := usage
 	if usage == nil {
@@ -384,8 +396,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
-		logger.LogError(ctx, "error settling billing: "+err.Error())
+	settlementErr := SettleBilling(ctx, relayInfo, summary.Quota)
+	if settlementErr != nil {
+		logger.LogError(ctx, "error settling billing: "+settlementErr.Error())
 	}
 
 	logModel := summary.ModelName
@@ -489,6 +502,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		Group:            relayInfo.UsingGroup,
 		Other:            other,
 	})
+	if settlementErr == nil {
+		finalizeImageWorkerBilling(ctx, summary.Quota, logModel)
+	}
 	gopool.Go(func() {
 		perfmetrics.RecordRelaySample(relayInfo, true, int64(summary.CompletionTokens))
 	})

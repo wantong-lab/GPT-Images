@@ -73,6 +73,7 @@ func InitOptionMap() {
 	common.OptionMap["SystemName"] = common.SystemName
 	common.OptionMap["Logo"] = common.Logo
 	common.OptionMap["ServerAddress"] = ""
+	common.OptionMap["ImageGenerationPublicUrl"] = ""
 	common.OptionMap["WorkerUrl"] = system_setting.WorkerUrl
 	common.OptionMap["WorkerValidKey"] = system_setting.WorkerValidKey
 	common.OptionMap["WorkerAllowHttpImageRequestEnabled"] = strconv.FormatBool(system_setting.WorkerAllowHttpImageRequestEnabled)
@@ -187,6 +188,12 @@ func InitOptionMap() {
 }
 
 func loadOptionsFromDatabase() {
+	// Keep the image integration's two-option transaction and the subsequent
+	// cache refresh in one order. Without this lock, SyncOptions can read an old
+	// snapshot, wait for the dedicated writer to commit, and then overwrite the
+	// in-process cache with that stale snapshot.
+	imageIntegrationOptionMutex.Lock()
+	defer imageIntegrationOptionMutex.Unlock()
 	options, _ := AllOption()
 	for _, option := range options {
 		err := updateOptionMap(option.Key, option.Value)

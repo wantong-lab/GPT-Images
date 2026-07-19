@@ -36,7 +36,6 @@ export let API = axios.create({
   },
 });
 
-
 function redirectToOAuthUrl(url, options = {}) {
   const { openInNewTab = false } = options;
   const targetUrl = typeof url === 'string' ? url : url.toString();
@@ -48,7 +47,6 @@ function redirectToOAuthUrl(url, options = {}) {
 
   window.location.assign(targetUrl);
 }
-
 
 function patchAPIInstance(instance) {
   const originalGet = instance.get.bind(instance);
@@ -256,14 +254,38 @@ export async function getOAuthState() {
   }
 }
 
+export async function completeOAuthLogoutPreflight({
+  requestLogout,
+  clearLocalAuth,
+  loadOAuthState,
+}) {
+  let response;
+  try {
+    response = await requestLogout();
+  } catch (_error) {
+    return '';
+  }
+
+  if (response?.data?.success !== true) {
+    return '';
+  }
+
+  clearLocalAuth();
+  return await loadOAuthState();
+}
+
 async function prepareOAuthState(options = {}) {
   const { shouldLogout = false } = options;
   if (shouldLogout) {
-    try {
-      await API.get('/api/user/logout', { skipErrorHandler: true });
-    } catch (err) {}
-    localStorage.removeItem('user');
-    updateAPI();
+    return await completeOAuthLogoutPreflight({
+      requestLogout: () =>
+        API.get('/api/user/logout', { skipErrorHandler: true }),
+      clearLocalAuth: () => {
+        localStorage.removeItem('user');
+        updateAPI();
+      },
+      loadOAuthState: getOAuthState,
+    });
   }
   return await getOAuthState();
 }

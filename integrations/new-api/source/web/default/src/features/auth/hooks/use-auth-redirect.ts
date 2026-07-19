@@ -23,6 +23,11 @@ import type { User } from '@/features/users/types'
 import { getSelf } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
 
+import {
+  IMAGE_SSO_AUTHORIZE_PATH,
+  consumeImageLoginRedirect,
+  imageLoginRedirect,
+} from '../lib/image-login-redirect'
 import { saveUserId } from '../lib/storage'
 
 function getSavedLanguage(user: User): string | undefined {
@@ -87,23 +92,39 @@ export function useAuthRedirect() {
       console.error('Failed to fetch user data:', error)
     }
 
-    // Navigate to target page
-    const targetPath = redirectTo || '/dashboard'
-    navigate({ to: targetPath, replace: true })
+    const imageTarget =
+      imageLoginRedirect(redirectTo) || consumeImageLoginRedirect()
+    if (imageTarget && typeof window !== 'undefined') {
+      window.location.assign(imageTarget)
+      return
+    }
+    navigate({ to: '/dashboard', replace: true })
   }
 
   /**
-   * Redirect to 2FA page
-   */
-  const redirectTo2FA = () => {
-    navigate({ to: '/otp', replace: true })
+  * Redirect to 2FA page
+  */
+  const redirectTo2FA = (redirectTo?: string) => {
+    navigate({
+      to: '/otp',
+      search: imageLoginRedirect(redirectTo)
+        ? { redirect: IMAGE_SSO_AUTHORIZE_PATH }
+        : undefined,
+      replace: true,
+    })
   }
 
   /**
-   * Redirect to login page
-   */
-  const redirectToLogin = () => {
-    navigate({ to: '/sign-in', replace: true })
+  * Redirect to login page
+  */
+  const redirectToLogin = (redirectTo?: string) => {
+    navigate({
+      to: '/sign-in',
+      search: imageLoginRedirect(redirectTo)
+        ? { redirect: IMAGE_SSO_AUTHORIZE_PATH }
+        : undefined,
+      replace: true,
+    })
   }
 
   /**

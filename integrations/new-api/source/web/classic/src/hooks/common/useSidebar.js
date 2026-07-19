@@ -20,6 +20,12 @@ For commercial licensing, please contact support@quantumnous.com
 import { useState, useEffect, useMemo, useContext, useRef } from 'react';
 import { StatusContext } from '../../context/Status';
 import { API } from '../../helpers';
+import {
+  canUseImageGeneration,
+  isImageGenerationSidebarEnabled,
+  isImageGenerationUserAllowed,
+  readStoredUserRole,
+} from '../../helpers/imageIntegration';
 
 // 创建一个全局事件系统来同步所有useSidebar实例
 const sidebarEventTarget = new EventTarget();
@@ -30,6 +36,8 @@ export const DEFAULT_ADMIN_CONFIG = {
     enabled: true,
     playground: true,
     chat: true,
+    // Enabled only by the dedicated image integration settings endpoint.
+    image_generation: false,
   },
   console: {
     enabled: true,
@@ -72,6 +80,8 @@ export const mergeAdminConfig = (savedConfig) => {
 
     merged[sectionKey] = { ...merged[sectionKey], ...sectionConfig };
   }
+
+  merged.chat.image_generation = isImageGenerationSidebarEnabled(savedConfig);
 
   return merged;
 };
@@ -261,6 +271,19 @@ export const useSidebar = () => {
 
   // 检查特定功能是否应该显示
   const isModuleVisible = (sectionKey, moduleKey = null) => {
+    if (sectionKey === 'chat' && moduleKey === 'image_generation') {
+      if (
+        !isImageGenerationSidebarEnabled(adminConfig) ||
+        !isImageGenerationUserAllowed(userConfig) ||
+        !canUseImageGeneration(
+          readStoredUserRole(),
+          statusState?.status?.image_generation_integration_ready,
+          statusState?.status?.image_generation_model_ready,
+        )
+      ) {
+        return false;
+      }
+    }
     if (moduleKey) {
       return finalConfig[sectionKey]?.[moduleKey] === true;
     } else {

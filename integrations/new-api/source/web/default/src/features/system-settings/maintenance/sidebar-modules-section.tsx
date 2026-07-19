@@ -167,7 +167,16 @@ export function SidebarModulesSection({
   }, [formDefaults, form])
 
   const onSubmit = async (values: SidebarFormValues) => {
-    const serialized = serializeSidebarModulesAdmin(values)
+    // Image integration is owned by /api/image-integration/settings. Preserve
+    // its flag here so the generic sidebar form cannot accidentally overwrite
+    // it when a root administrator saves another module.
+    const serialized = serializeSidebarModulesAdmin({
+      ...values,
+      chat: {
+        ...values.chat,
+        image_generation: config.chat?.image_generation ?? false,
+      },
+    })
     if (serialized === initialSerialized) {
       return
     }
@@ -201,7 +210,8 @@ export function SidebarModulesSection({
               description: t('Custom sidebar section'),
             }
             const modules = Object.entries(sectionConfig).filter(
-              ([moduleKey]) => moduleKey !== 'enabled'
+              ([moduleKey]) =>
+                moduleKey !== 'enabled' && moduleKey !== 'image_generation'
             )
 
             return (

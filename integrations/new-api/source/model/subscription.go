@@ -1448,7 +1448,17 @@ func CleanupSubscriptionPreConsumeRecords(olderThanSeconds int64) (int64, error)
 		olderThanSeconds = 7 * 24 * 3600
 	}
 	cutoff := GetDBTimestamp() - olderThanSeconds
-	res := DB.Where("updated_at < ?", cutoff).Delete(&SubscriptionPreConsumeRecord{})
+	res := DB.Where(
+		`updated_at < ? AND NOT EXISTS (
+			SELECT 1 FROM image_billing_operations AS image_operation
+			WHERE image_operation.request_id = subscription_pre_consume_records.request_id
+			  AND image_operation.user_id = subscription_pre_consume_records.user_id
+			  AND image_operation.subscription_id = subscription_pre_consume_records.user_subscription_id
+			  AND image_operation.status <> ?
+		)`,
+		cutoff,
+		imageBillingStatusCompleted,
+	).Delete(&SubscriptionPreConsumeRecord{})
 	return res.RowsAffected, res.Error
 }
 

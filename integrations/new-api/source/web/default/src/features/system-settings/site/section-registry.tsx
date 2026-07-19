@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { SystemInfoSection } from '../general/system-info-section'
+import { ImageIntegrationSection } from '../integrations/image-integration-section'
 import {
   parseHeaderNavModules,
   parseSidebarModulesAdmin,
@@ -89,6 +90,11 @@ const SITE_SECTIONS = [
         />
       )
     },
+  },
+  {
+    id: 'image-integration',
+    titleKey: 'Image Integration',
+    build: () => <ImageIntegrationSection />,
   },
 ] as const
 

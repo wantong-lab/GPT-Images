@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -31,6 +32,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
+
+var completeImageWorkerBillingOutbox = middleware.CompleteImageWorkerBilling
 
 func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
 	var err *types.NewAPIError
@@ -122,6 +125,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
 		return
 	}
+	// Register before the refund defer below. Go runs defers in LIFO order, so
+	// failed dispatched requests finish their refund before publishing this
+	// billing-completion fence.
+	defer completeImageWorkerBilling(c, relayInfo)
 
 	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
 	needCountToken := constant.CountToken
@@ -160,6 +167,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	if priceData.FreeModel {
 		logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", relayInfo.OriginModelName))
+		if c.GetBool(common.ImageWorkerRelayContextKey) {
+			newAPIError = service.PreConsumeBilling(c, 0, relayInfo)
+			if newAPIError != nil {
+				return
+			}
+		}
 	} else {
 		newAPIError = service.PreConsumeBilling(c, priceData.QuotaToPreConsume, relayInfo)
 		if newAPIError != nil {
@@ -171,10 +184,30 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// Only return quota if downstream failed and quota was actually pre-consumed
 		if newAPIError != nil {
 			newAPIError = service.NormalizeViolationFeeError(newAPIError)
-			if relayInfo.Billing != nil {
-				relayInfo.Billing.Refund(c)
+			imageWorker := c.GetBool(common.ImageWorkerRelayContextKey)
+			violationHandled := false
+			violationCharged := false
+			if imageWorker {
+				violationHandled, violationCharged = service.ChargeViolationFeeIfNeeded(c, relayInfo, newAPIError)
 			}
-			service.ChargeViolationFeeIfNeeded(c, relayInfo, newAPIError)
+			refundSucceeded := true
+			if !violationHandled && relayInfo.Billing != nil {
+				if err := relayInfo.Billing.Refund(c); err != nil {
+					refundSucceeded = false
+					logger.LogError(c, "failed to finish image billing refund: "+err.Error())
+				}
+			}
+			if !imageWorker {
+				_, _ = service.ChargeViolationFeeIfNeeded(c, relayInfo, newAPIError)
+			}
+			if imageWorker && c.GetBool(common.ImageWorkerDispatchedKey) {
+				if !refundSucceeded || (violationHandled && !violationCharged) {
+					c.Set(common.ImageWorkerBillingFinalizedKey, false)
+				} else if !c.GetBool(common.ImageWorkerBillingFinalizedKey) {
+					c.Set(common.ImageWorkerBillingSummaryKey, common.ImageWorkerBillingSummary{})
+					c.Set(common.ImageWorkerBillingFinalizedKey, true)
+				}
+			}
 		}
 	}()
 
@@ -187,8 +220,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
+	maxRetryTimes := relayRetryTimes(c, relayFormat)
 
-	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+	for ; retryParam.GetRetry() <= maxRetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
@@ -231,7 +265,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
 
-		if !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
+		if !shouldRetry(c, newAPIError, maxRetryTimes-retryParam.GetRetry()) {
 			break
 		}
 	}
@@ -246,6 +280,48 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			perfmetrics.RecordRelaySample(relayInfo, false, 0)
 		})
 	}
+}
+
+func completeImageWorkerBilling(c *gin.Context, relayInfo *relaycommon.RelayInfo) {
+	if c == nil || relayInfo == nil || !c.GetBool(common.ImageWorkerRelayContextKey) ||
+		!c.GetBool(common.ImageWorkerDispatchedKey) || !c.GetBool(common.ImageWorkerBillingFinalizedKey) {
+		return
+	}
+	value, exists := c.Get(common.ImageWorkerBillingSummaryKey)
+	summary, ok := value.(common.ImageWorkerBillingSummary)
+	if !exists {
+		ok = false
+	}
+	if !ok || summary.NetQuota < 0 || len(summary.ModelName) > 255 {
+		logger.LogError(c, "image billing completion summary is unavailable")
+		return
+	}
+	summary.CompletedAt = common.GetTimestamp()
+	outboxed, outboxErr := completeImageWorkerBillingOutbox(
+		context.Background(),
+		relayInfo.RequestId,
+		relayInfo.UserId,
+		relayInfo.TokenId,
+		summary,
+	)
+	if outboxErr != nil || !outboxed {
+		logger.LogError(c, "failed to persist image billing completion outbox")
+	}
+	if err := model.FinalizeImageBillingOperation(
+		relayInfo.RequestId,
+		relayInfo.UserId,
+		relayInfo.TokenId,
+		summary,
+	); err != nil {
+		logger.LogError(c, "failed to record image billing completion: "+err.Error())
+	}
+}
+
+func relayRetryTimes(c *gin.Context, relayFormat types.RelayFormat) int {
+	if relayFormat == types.RelayFormatOpenAIImage && c.GetBool(common.ImageWorkerRelayContextKey) {
+		return 0
+	}
+	return common.RetryTimes
 }
 
 var upgrader = websocket.Upgrader{

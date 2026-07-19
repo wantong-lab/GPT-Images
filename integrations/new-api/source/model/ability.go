@@ -41,10 +41,17 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 }
 
 func GetGroupEnabledModels(group string) []string {
-	var models []string
-	// Find distinct models
-	DB.Table("abilities").Where(commonGroupCol+" = ? and enabled = ?", group, true).Distinct("model").Pluck("model", &models)
+	models, _ := GetGroupEnabledModelsWithError(group)
 	return models
+}
+
+func GetGroupEnabledModelsWithError(group string) ([]string, error) {
+	var models []string
+	err := DB.Table("abilities").
+		Where(commonGroupCol+" = ? and enabled = ?", group, true).
+		Distinct("model").
+		Pluck("model", &models).Error
+	return models, err
 }
 
 func GetEnabledModels() []string {

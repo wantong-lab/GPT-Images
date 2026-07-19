@@ -297,10 +297,20 @@ func migrateDB() error {
 		&SystemInstance{},
 		&SystemTask{},
 		&SystemTaskLock{},
+		&ImageBillingCompletion{},
+		&ImageBillingOperation{},
+		&ImageIntegrationState{},
+		&ImageIntegrationCandidate{},
+		&ImageIntegrationOfferOutbox{},
+		&ImageIntegrationPromotion{},
+		&ImageModelReadinessEvent{},
 		&CasbinRule{},
 		&AuthzRole{},
 	)
 	if err != nil {
+		return err
+	}
+	if _, err := EnsureImageIntegrationState(); err != nil {
 		return err
 	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
@@ -351,6 +361,13 @@ func migrateDBFast() error {
 		{&SystemInstance{}, "SystemInstance"},
 		{&SystemTask{}, "SystemTask"},
 		{&SystemTaskLock{}, "SystemTaskLock"},
+		{&ImageBillingCompletion{}, "ImageBillingCompletion"},
+		{&ImageBillingOperation{}, "ImageBillingOperation"},
+		{&ImageIntegrationState{}, "ImageIntegrationState"},
+		{&ImageIntegrationCandidate{}, "ImageIntegrationCandidate"},
+		{&ImageIntegrationOfferOutbox{}, "ImageIntegrationOfferOutbox"},
+		{&ImageIntegrationPromotion{}, "ImageIntegrationPromotion"},
+		{&ImageModelReadinessEvent{}, "ImageModelReadinessEvent"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))
@@ -374,6 +391,9 @@ func migrateDBFast() error {
 		if err != nil {
 			return err
 		}
+	}
+	if _, err := EnsureImageIntegrationState(); err != nil {
+		return err
 	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {

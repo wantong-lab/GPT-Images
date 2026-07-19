@@ -29,6 +29,10 @@ import { toast } from 'sonner'
 
 import { OAuthCallbackScreen } from '@/features/auth/components/oauth-callback-screen'
 import { OAUTH_BIND_STORAGE_KEY } from '@/features/auth/constants'
+import {
+  consumeImageLoginRedirect,
+  imageLoginRedirect,
+} from '@/features/auth/lib/image-login-redirect'
 import { api, getSelf } from '@/lib/api'
 import { useAuthStore, type AuthUser } from '@/stores/auth-store'
 
@@ -144,7 +148,11 @@ function OAuthCallback() {
       }
 
       const redirectAfterLogin = (target?: string) => {
-        const to = target || search?.redirect || '/dashboard'
+        const to =
+          imageLoginRedirect(target) ||
+          imageLoginRedirect(search?.redirect) ||
+          consumeImageLoginRedirect() ||
+          '/dashboard'
         safeNavigate(to)
         toast.success(i18next.t('Signed in successfully!'))
       }

@@ -49,6 +49,7 @@ const routerMap = {
   deployment: '/console/deployment',
   playground: '/console/playground',
   personal: '/console/personal',
+  image_generation: '/api/image-sso/authorize',
 };
 
 const SiderBar = ({ onNavigate = () => {} }) => {
@@ -211,6 +212,12 @@ const SiderBar = ({ onNavigate = () => {} }) => {
         text: t('聊天'),
         itemKey: 'chat',
         items: chatItems,
+      },
+      {
+        text: t('图像生成'),
+        itemKey: 'image_generation',
+        to: '/api/image-sso/authorize',
+        external: true,
       },
     ];
 
@@ -419,6 +426,20 @@ const SiderBar = ({ onNavigate = () => {} }) => {
 
             // 如果没有路由，直接返回元素
             if (!to) return itemElement;
+
+            if (props.itemKey === 'image_generation') {
+              return (
+                <a
+                  style={{ textDecoration: 'none' }}
+                  href={to}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  onClick={onNavigate}
+                >
+                  {itemElement}
+                </a>
+              );
+            }
 
             return (
               <Link

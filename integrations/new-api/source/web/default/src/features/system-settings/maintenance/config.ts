@@ -58,6 +58,7 @@ export const SIDEBAR_MODULES_DEFAULT: SidebarModulesAdminConfig = {
     enabled: true,
     playground: true,
     chat: true,
+    image_generation: false,
   },
   console: {
     enabled: true,

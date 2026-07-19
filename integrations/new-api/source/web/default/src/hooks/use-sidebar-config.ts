@@ -19,6 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMemo } from 'react'
 
 import type { NavGroup, NavItem } from '@/components/layout/types'
+import {
+  canUseImageGeneration,
+  isImageGenerationSidebarEnabled,
+  isImageGenerationUserAllowed,
+} from '@/features/system-settings/lib/image-integration'
 import { useStatus } from '@/hooks/use-status'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -41,6 +46,8 @@ const DEFAULT_SIDEBAR_MODULES: SidebarModulesAdminConfig = {
     enabled: true,
     playground: true,
     chat: true,
+    // The integration is opt-in and is controlled by the dedicated Root API.
+    image_generation: false,
   },
   console: {
     enabled: true,
@@ -96,6 +103,7 @@ const mergeWithDefaultSidebarModules = (
  */
 const URL_TO_CONFIG_MAP: Record<string, { section: string; module: string }> = {
   '/playground': { section: 'chat', module: 'playground' },
+  '/api/image-sso/authorize': { section: 'chat', module: 'image_generation' },
   '/dashboard': { section: 'console', module: 'detail' },
   '/dashboard/overview': { section: 'console', module: 'detail' },
   '/dashboard/models': { section: 'console', module: 'detail' },
@@ -117,6 +125,8 @@ const URL_TO_CONFIG_MAP: Record<string, { section: string; module: string }> = {
   '/system-settings': { section: 'admin', module: 'setting' },
   '/system-settings/site': { section: 'admin', module: 'setting' },
 }
+
+const IMAGE_GENERATION_URL = '/api/image-sso/authorize'
 
 /**
  * Parse backend SidebarModulesAdmin configuration
@@ -170,6 +180,13 @@ function isModuleEnabled(
   adminConfig: SidebarModulesAdminConfig,
   userConfig: SidebarModulesUserConfig
 ): boolean {
+  if (url === IMAGE_GENERATION_URL) {
+    return (
+      isImageGenerationSidebarEnabled(adminConfig) &&
+      isImageGenerationUserAllowed(userConfig)
+    )
+  }
+
   const mapping = URL_TO_CONFIG_MAP[url]
   if (!mapping) {
     // No mapping config, default to visible (e.g. system settings and new features)
@@ -301,10 +318,26 @@ export function useSidebarConfig(navGroups: NavGroup[]): NavGroup[] {
       navGroups
         .map((group) => ({
           ...group,
-          items: filterNavItems(group.items, adminConfig, userConfig),
+          items: filterNavItems(group.items, adminConfig, userConfig).filter(
+            (item) =>
+              !('url' in item) ||
+              item.url !== IMAGE_GENERATION_URL ||
+              canUseImageGeneration(
+                auth?.user?.role,
+                status?.image_generation_integration_ready,
+                status?.image_generation_model_ready
+              )
+          ),
         }))
         .filter((group) => group.items.length > 0), // Only show navigation groups with visible items
-    [navGroups, adminConfig, userConfig]
+    [
+      navGroups,
+      adminConfig,
+      userConfig,
+      auth?.user?.role,
+      status?.image_generation_integration_ready,
+      status?.image_generation_model_ready
+    ]
   )
 
   return filteredNavGroups

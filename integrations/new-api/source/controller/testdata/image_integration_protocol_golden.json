@@ -1,0 +1,70 @@
+{
+  "candidate_offer": {
+    "secret": "0123456789abcdef0123456789abcdef",
+    "method": "POST",
+    "path": "/api/v1/integration/candidate-offers",
+    "timestamp": "1760000000",
+    "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "revision": "candidate-offer:1",
+    "manifest": {
+      "offer_id": "4aba01ad-2e07-4bef-8032-20e6d05f6765",
+      "new_api_installation_id": "a14cb66d-347e-48ba-9cb9-869c66dd78b4",
+      "new_api_candidate_version": 1,
+      "expected_current_revision": null,
+      "svelte_public_url": "https://images.example.com",
+      "web_key_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "worker_key_fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "candidate_phase": "draft",
+      "expires_at": "2026-10-09T09:00:00Z",
+      "protocol_version": 1
+    },
+    "body": "{\"offer_id\":\"4aba01ad-2e07-4bef-8032-20e6d05f6765\",\"new_api_installation_id\":\"a14cb66d-347e-48ba-9cb9-869c66dd78b4\",\"new_api_candidate_version\":1,\"expected_current_revision\":null,\"svelte_public_url\":\"https://images.example.com\",\"web_key_fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"worker_key_fingerprint\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"candidate_phase\":\"draft\",\"expires_at\":\"2026-10-09T09:00:00Z\",\"protocol_version\":1}",
+    "body_sha256": "1938812410be4912d3aa14d97aaca67c28b15f3426238de2bcf84edcafaf7859",
+    "offer_digest": "16c3287b149441ecafe36ee35bda122578c31e0c1a68ea3d88c45b167aa25bf9",
+    "canonical": "POST\n/api/v1/integration/candidate-offers\n1760000000\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\ncandidate-offer:1\n1938812410be4912d3aa14d97aaca67c28b15f3426238de2bcf84edcafaf7859",
+    "signature": "01fa2b4a57106df83e23296f36efa2e0e7c05de1006310ba2d05d18a5dc38e27"
+  },
+  "promotion": {
+    "candidate_digest": "2e053f15d17255887b3ab167a8a97aaef2afb229f9987c0684cc2e767d291c01",
+    "expected_current_revision": null,
+    "expires_at": "2026-10-09T09:00:00Z",
+    "image_candidate_version": 2,
+    "image_installation_id": "77549f01-71f7-43d7-ac4c-a3b80b1f0ee2",
+    "new_api_candidate_version": 4,
+    "new_api_installation_id": "398cddc6-f12d-4134-84ef-468a26598483",
+    "new_api_public_url": "https://new-api.example.com",
+    "new_api_web_url": "http://10.20.30.40:3000",
+    "new_api_worker_url": "http://10.20.30.41:3000",
+    "promotion_id": "66ab5f0d-1532-4df1-9916-41b0d0a506b5",
+    "promotion_nonce": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU",
+    "protocol_version": 1,
+    "revision": 8,
+    "svelte_public_url": "https://images.example.com",
+    "web_key_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "worker_key_fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "prepare_receipt": {
+    "candidate_digest": "2e053f15d17255887b3ab167a8a97aaef2afb229f9987c0684cc2e767d291c01",
+    "phase": "prepared",
+    "promotion_id": "66ab5f0d-1532-4df1-9916-41b0d0a506b5",
+    "receipt_digest": "d752cf3e3b29ae9847215270bb0288b07dec80cc37e1d39f9cd34fc321181d70",
+    "receipt_id": "11111111-1111-4111-8111-111111111111",
+    "revision": 8
+  },
+  "commit_receipt": {
+    "candidate_digest": "2e053f15d17255887b3ab167a8a97aaef2afb229f9987c0684cc2e767d291c01",
+    "phase": "committed",
+    "promotion_id": "66ab5f0d-1532-4df1-9916-41b0d0a506b5",
+    "receipt_digest": "606962cfd44ebfdb7af5e857e8de4fa0f46f455ec7565493be2ecf0b71ef81c8",
+    "receipt_id": "22222222-2222-4222-8222-222222222222",
+    "revision": 8
+  },
+  "ack_receipt": {
+    "candidate_digest": "2e053f15d17255887b3ab167a8a97aaef2afb229f9987c0684cc2e767d291c01",
+    "phase": "acked",
+    "promotion_id": "66ab5f0d-1532-4df1-9916-41b0d0a506b5",
+    "receipt_digest": "67fb6a75c200d839315add40caa43e965cb1a7357815a00d7a2cf74986370d18",
+    "receipt_id": "33333333-3333-4333-8333-333333333333",
+    "revision": 8
+  }
+}

@@ -12,13 +12,48 @@ import (
 )
 
 func SetApiRouter(router *gin.Engine) {
+	imageInternalRoute := router.Group("/api/image-internal/v1")
+	imageInternalRoute.Use(middleware.RouteTag("image-internal"))
+	imageInternalRoute.Use(middleware.DisableCache())
+	imageInternalRoute.Use(middleware.ImageHMACAuth())
+	imageInternalRoute.Use(middleware.ImageInternalRateLimit())
+	{
+		imageInternalRoute.POST("/sso/prepare", middleware.RequireImageService("web"), controller.ImageSSOPrepare)
+		imageInternalRoute.POST("/sso/exchange", middleware.RequireImageService("web"), controller.ImageSSOExchange)
+		imageInternalRoute.POST("/users/verify", middleware.RequireImageService("web"), controller.ImageVerifyUser)
+		imageInternalRoute.POST("/tokens/list", middleware.RequireImageService("web"), controller.ImageListTokens)
+		imageInternalRoute.POST("/tokens/models", middleware.RequireImageService("web"), controller.ImageListTokenModels)
+		imageInternalRoute.POST("/tokens/key", middleware.RequireImageService("worker"), controller.ImageGetTokenKey)
+		imageInternalRoute.POST("/logs/lookup", middleware.RequireImageService("worker"), controller.ImageLookupLogs)
+		imageInternalRoute.POST("/integration/probe/web", middleware.RequireImageService("web"), controller.ImageIntegrationWebProbe)
+		imageInternalRoute.POST("/integration/probe/worker", middleware.RequireImageService("worker"), controller.ImageIntegrationWorkerProbe)
+		imageInternalRoute.POST("/integration/prepare", middleware.RequireImageService("web"), controller.ImageIntegrationPrepare)
+		imageInternalRoute.POST("/integration/commit", middleware.RequireImageService("web"), controller.ImageIntegrationCommit)
+		imageInternalRoute.POST("/integration/status", middleware.RequireImageService("web"), controller.ImageIntegrationStatus)
+		imageInternalRoute.POST("/integration/ack", middleware.RequireImageService("web"), controller.ImageIntegrationAck)
+		imageInternalRoute.GET("/integration/current-manifest", middleware.RequireImageService("web"), controller.ImageIntegrationCurrentManifest)
+		imageInternalRoute.PUT("/integration/model-readiness", middleware.RequireImageService("web"), controller.ImageIntegrationModelReadiness)
+	}
+
 	apiRouter := router.Group("/api")
 	apiRouter.Use(middleware.RouteTag("api"))
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	apiRouter.Use(middleware.BodyStorageCleanup()) // 清理请求体存储
+	// Logout must remain available when the shared Redis-backed API limiter is
+	// unavailable so both New API and Svelte sessions can still be cleared.
+	apiRouter.GET("/image-sso/logout", controller.ImageSSOLogout)
+	apiRouter.GET("/user/logout", controller.Logout)
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
 	anonymousRequestBodyLimit := middleware.AnonymousRequestBodyLimit()
 	{
+		apiRouter.GET("/image-sso/authorize", middleware.ImageSessionAuth(), controller.ImageSSOAuthorize)
+		imageIntegrationRoute := apiRouter.Group("/image-integration")
+		imageIntegrationRoute.Use(middleware.DisableCache(), middleware.RootAuth())
+		{
+			imageIntegrationRoute.GET("/settings", controller.GetImageIntegrationSettings)
+			imageIntegrationRoute.PUT("/settings", controller.UpdateImageIntegrationSettings)
+		}
+
 		apiRouter.GET("/setup", controller.GetSetup)
 		apiRouter.POST("/setup", anonymousRequestBodyLimit, controller.PostSetup)
 		apiRouter.GET("/status", controller.GetStatus)
@@ -72,7 +107,6 @@ func SetApiRouter(router *gin.Engine) {
 			userRoute.POST("/passkey/login/begin", middleware.CriticalRateLimit(), anonymousRequestBodyLimit, controller.PasskeyLoginBegin)
 			userRoute.POST("/passkey/login/finish", middleware.CriticalRateLimit(), anonymousRequestBodyLimit, controller.PasskeyLoginFinish)
 			//userRoute.POST("/tokenlog", middleware.CriticalRateLimit(), controller.TokenLog)
-			userRoute.GET("/logout", controller.Logout)
 			userRoute.POST("/epay/notify", anonymousRequestBodyLimit, controller.EpayNotify)
 			userRoute.GET("/epay/notify", controller.EpayNotify)
 			userRoute.GET("/groups", controller.GetUserGroups)

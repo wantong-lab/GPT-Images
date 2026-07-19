@@ -66,6 +66,10 @@ import LinuxDoIcon from '../common/logo/LinuxDoIcon';
 import TwoFAVerification from './TwoFAVerification';
 import { useTranslation } from 'react-i18next';
 import { SiDiscord } from 'react-icons/si';
+import {
+  completeImageLoginRedirect,
+  rememberImageLoginRedirect,
+} from '../../helpers/imageLoginRedirect';
 
 const LoginForm = () => {
   let navigate = useNavigate();
@@ -112,6 +116,17 @@ const LoginForm = () => {
   const githubTimeoutRef = useRef(null);
   const githubButtonText = t(githubButtonTextKeyByState[githubButtonState]);
   const [customOAuthLoading, setCustomOAuthLoading] = useState({});
+
+  const finishLoginNavigation = (fallback) => {
+    if (
+      completeImageLoginRedirect(searchParams, window.location)
+    ) {
+      return;
+    }
+    navigate(fallback);
+  };
+
+  rememberImageLoginRedirect(searchParams);
 
   const logo = getLogo();
   const systemName = getSystemName();
@@ -198,7 +213,7 @@ const LoginForm = () => {
         localStorage.setItem('user', JSON.stringify(data));
         setUserData(data);
         updateAPI();
-        navigate('/');
+        finishLoginNavigation('/');
         showSuccess('登录成功！');
         setShowWeChatLoginModal(false);
       } else {
@@ -255,7 +270,7 @@ const LoginForm = () => {
               centered: true,
             });
           }
-          navigate('/console');
+          finishLoginNavigation('/console');
         } else {
           showError(message);
         }
@@ -300,7 +315,7 @@ const LoginForm = () => {
         showSuccess('登录成功！');
         setUserData(data);
         updateAPI();
-        navigate('/');
+        finishLoginNavigation('/');
       } else {
         showError(message);
       }
@@ -456,7 +471,7 @@ const LoginForm = () => {
         setUserData(finish.data);
         updateAPI();
         showSuccess('登录成功！');
-        navigate('/console');
+        finishLoginNavigation('/console');
       } else {
         showError(finish.message || 'Passkey 登录失败，请重试');
       }
@@ -491,7 +506,7 @@ const LoginForm = () => {
     setUserData(data);
     updateAPI();
     showSuccess('登录成功！');
-    navigate('/console');
+    finishLoginNavigation('/console');
   };
 
   // 返回登录页面

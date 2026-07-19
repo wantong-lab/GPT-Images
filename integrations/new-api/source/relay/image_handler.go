@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,60 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+// A 160 MiB JSON envelope accommodates one maximally allowed 100 MiB output
+// after base64 expansion while keeping a malicious aggregate response bounded.
+const imageWorkerMaxResponseBytes int64 = 160 * 1024 * 1024
+
+type imageWorkerResponseBody struct {
+	body      io.ReadCloser
+	limit     int64
+	remaining int64
+}
+
+func (body *imageWorkerResponseBody) Read(target []byte) (int, error) {
+	if body.remaining == 0 {
+		var probe [1]byte
+		count, err := body.body.Read(probe[:])
+		if count > 0 {
+			return 0, &http.MaxBytesError{Limit: body.limit}
+		}
+		return 0, err
+	}
+	if int64(len(target)) > body.remaining+1 {
+		target = target[:body.remaining+1]
+	}
+	count, err := body.body.Read(target)
+	if int64(count) > body.remaining {
+		allowed := int(body.remaining)
+		body.remaining = 0
+		return allowed, &http.MaxBytesError{Limit: body.limit}
+	}
+	body.remaining -= int64(count)
+	return count, err
+}
+
+func (body *imageWorkerResponseBody) Close() error {
+	return body.body.Close()
+}
+
+func protectImageWorkerResponse(c *gin.Context, info *relaycommon.RelayInfo, response *http.Response) error {
+	if !c.GetBool(common.ImageWorkerRelayContextKey) || info.IsStream {
+		return nil
+	}
+	if response == nil || response.Body == nil {
+		return errors.New("image worker response is unavailable")
+	}
+	if response.ContentLength > imageWorkerMaxResponseBytes {
+		return &http.MaxBytesError{Limit: imageWorkerMaxResponseBytes}
+	}
+	response.Body = &imageWorkerResponseBody{
+		body:      response.Body,
+		limit:     imageWorkerMaxResponseBytes,
+		remaining: imageWorkerMaxResponseBytes,
+	}
+	return nil
+}
 
 func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
@@ -90,6 +145,25 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")
 
+	if c.GetBool(common.ImageWorkerRelayContextKey) {
+		if info.Billing == nil {
+			return types.NewErrorWithStatusCode(
+				errors.New("image billing reservation is unavailable"),
+				types.ErrorCodeUpdateDataError,
+				http.StatusServiceUnavailable,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+		if err := info.Billing.MarkDispatched(); err != nil {
+			return types.NewErrorWithStatusCode(
+				err,
+				types.ErrorCodeUpdateDataError,
+				http.StatusServiceUnavailable,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+	}
+	markImageWorkerRelayDispatched(c)
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
@@ -98,6 +172,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	if resp != nil {
 		httpResp = resp.(*http.Response)
 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
+		if err := protectImageWorkerResponse(c, info, httpResp); err != nil {
+			service.CloseResponseBodyGracefully(httpResp)
+			return types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
+		}
 		if httpResp.StatusCode != http.StatusOK {
 			if httpResp.StatusCode == http.StatusCreated && info.ApiType == constant.APITypeReplicate {
 				// replicate channel returns 201 Created when using Prefer: wait, treat it as success.
@@ -159,4 +237,11 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 
 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
 	return nil
+}
+
+func markImageWorkerRelayDispatched(c *gin.Context) {
+	if c.GetBool(common.ImageWorkerRelayContextKey) {
+		c.Set(common.ImageWorkerDispatchedKey, true)
+		c.Writer.Header().Del(common.ImageRelayStateHeader)
+	}
 }

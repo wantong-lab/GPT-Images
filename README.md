@@ -79,7 +79,33 @@ docker compose --env-file .env --profile recovery run --rm image-recovery
 
 ### New API rc.20 overlay
 
-New API 二次开发固定在 `v1.0.0-rc.20` commit `6ce7305cd36f16506fb6a2c3c524a5a318539ba7`：
+New API 完整源码位于 `integrations/new-api/source/`。它来自官方仓库
+`QuantumNous/new-api` 的 `v1.0.0-rc.20` commit
+`6ce7305cd36f16506fb6a2c3c524a5a318539ba7`，并已经包含本项目 0001-0007
+二开内容。该目录是后续 New API 开发和构建的工作树；
+`integrations/new-api/source-upstream.conf` 记录其上游基线和当前集成树，
+`UPSTREAM` 与补丁目录继续用于从干净官方源码复现和验收。
+
+查看完整源码：
+
+```bash
+cd integrations/new-api/source
+go test ./controller ./middleware ./model ./relay ./service ./router
+```
+
+从官方新 tag 或 commit 合并上游更新：
+
+```bash
+./integrations/new-api/update-source.sh <new-api-tag-or-commit>
+```
+
+脚本要求主仓库工作树干净，然后执行 `git subtree pull`。如果官方改动与本地
+二开冲突，Git 会停在冲突状态，按源码逐项合并并完成提交；不会重置、覆盖或
+删除本地二开。合并完成后，重新检查元数据、New API Go/前端测试和 Docker
+镜像构建。`0001-0007` 补丁仍然是 rc.20 的可复现基线，不要在已应用的
+`source/` 目录上再次执行 `apply.sh`。
+
+从干净官方源码复现当前二开 overlay：
 
 ```bash
 ./integrations/new-api/prepare.sh /tmp/new-api-image-integration
