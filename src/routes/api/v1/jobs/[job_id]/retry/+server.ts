@@ -40,6 +40,7 @@ export const POST: RequestHandler = async ({ locals, params, request, url }) => 
 		return json(
 			{
 				job: {
+					conversation_id: result.job.conversationId,
 					created_at: result.job.createdAt.toISOString(),
 					id: result.job.id,
 					reserved_bytes: result.job.reservationBytes,

@@ -8,8 +8,8 @@
 		let bootstrapStatus: 'loading' | 'ready' | 'reconciling' | 'setup_required' | 'unavailable' = $state('loading');
 		let mobilePanel: 'history' | 'create' | 'settings' = $state('create');
 		let newSessionVersion = $state(0);
-		let editRequest: { imageId: string; title: string; version: number } | null = $state(null);
-		let jobRequest: { jobId: string; version: number } | null = $state(null);
+		let conversationRequest: { conversationId: string; version: number } | null = $state(null);
+		let activeConversationId: string | null = $state(null);
 		let requestVersion = $state(0);
 
 		onMount(async () => {
@@ -44,25 +44,33 @@
 {:else}
 <div class="studio-page">
 		<HistoryPanel
+			{activeConversationId}
 			mobileActive={mobilePanel === 'history'}
-			onedit={({ imageId, title }) => {
-				requestVersion += 1;
-				editRequest = { imageId, title, version: requestVersion };
-				mobilePanel = 'create';
+			ondelete={(conversationId) => {
+				if (activeConversationId !== conversationId) return;
+				activeConversationId = null;
+				newSessionVersion += 1;
+				conversationRequest = null;
 			}}
 			onnew={() => {
 				newSessionVersion += 1;
-				editRequest = null;
-				jobRequest = null;
+				conversationRequest = null;
+				activeConversationId = null;
 				mobilePanel = 'create';
 			}}
-			onregenerated={(jobId) => {
+			onselect={(conversationId) => {
 				requestVersion += 1;
-				jobRequest = { jobId, version: requestVersion };
+				conversationRequest = { conversationId, version: requestVersion };
+				activeConversationId = conversationId;
 				mobilePanel = 'create';
 			}}
 		/>
-		<GenerationWorkspace {editRequest} {jobRequest} mobilePanel={mobilePanel} {newSessionVersion} />
+		<GenerationWorkspace
+			{conversationRequest}
+			mobilePanel={mobilePanel}
+			{newSessionVersion}
+			onconversationchange={(conversationId) => (activeConversationId = conversationId)}
+		/>
 	<nav class="studio-mobile-nav" aria-label="移动端工作区导航">
 		<button type="button" class:active={mobilePanel === 'history'} aria-current={mobilePanel === 'history' ? 'page' : undefined} onclick={() => (mobilePanel = 'history')}>
 			<History aria-hidden="true" size={17} /><span>历史</span>

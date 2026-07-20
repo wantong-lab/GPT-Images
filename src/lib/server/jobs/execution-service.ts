@@ -113,6 +113,31 @@ function positiveInteger(value: number | undefined, fallback: number, field: str
 	return selected;
 }
 
+function failureMessage(
+	code: string,
+	httpStatus: number | null,
+	requestId: string,
+	status: 'failed' | 'uncertain'
+): string {
+	const requestReference = `请求 ID：${requestId}`;
+	if (status === 'uncertain') {
+		return `无法确认上游是否已完成生成，重试可能产生重复费用。${requestReference}`;
+	}
+	if (code === 'NEW_API_REJECTED' && httpStatus === 400) {
+		return `上游拒绝了图片生成请求（HTTP 400），可能触发内容安全策略、参数校验或 API 端权限限制。请调整提示词或生成参数后重试；若上游网页可以生成而 API 调用失败，请联系上游确认服务端 API 权限。${requestReference}`;
+	}
+	if (code === 'NEW_API_REJECTED' && (httpStatus === 401 || httpStatus === 403)) {
+		return `上游拒绝了图片生成请求（HTTP ${httpStatus}），请检查所选 API 密钥及模型权限。${requestReference}`;
+	}
+	if (code === 'TOKEN_REJECTED') {
+		return `所选 API 密钥已失效或不可用，请重新选择密钥。${requestReference}`;
+	}
+	if (code === 'TOKEN_IP_NOT_ALLOWED') {
+		return `所选 API 密钥的 IP 白名单不允许 Worker 访问。${requestReference}`;
+	}
+	return `图片生成请求未能完成。${requestReference}`;
+}
+
 function sourceMime(value: string): ImageRelayInputFile['mimeType'] {
 	if (value === 'image/png' || value === 'image/jpeg' || value === 'image/webp') return value;
 	throw new InputUnavailableError();
@@ -525,10 +550,7 @@ export class ImageExecutionService {
 		const result = await this.#dependencies.repository.settle({
 			attempt: { errorCode: code, httpStatus, id: attempt.id, status },
 			errorCode: code,
-			errorMessage:
-				status === 'uncertain'
-					? 'The upstream outcome could not be confirmed. Retry may incur another charge.'
-					: 'The image request could not be completed.',
+			errorMessage: failureMessage(code, httpStatus, attempt.requestId, status),
 			images: [],
 			jobId: job.id,
 			leaseId: job.leaseId,

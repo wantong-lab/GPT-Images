@@ -7,7 +7,10 @@ export const ADMIN_SETTING_KEYS = [
 	'per_user_queued_limit',
 	'worker_concurrency',
 	'max_outputs_per_job',
-	'generation_service_paused'
+	'generation_service_paused',
+	'workbench_show_quality',
+	'workbench_show_resolution',
+	'workbench_show_custom_dimensions'
 ] as const;
 
 export type AdminSettingKey = (typeof ADMIN_SETTING_KEYS)[number];
@@ -20,7 +23,19 @@ export interface AdminSettings {
 	per_user_queued_limit: number;
 	per_user_running_limit: number;
 	retention_days: number;
+	workbench_show_custom_dimensions: boolean;
+	workbench_show_quality: boolean;
+	workbench_show_resolution: boolean;
 	worker_concurrency: number;
+}
+
+export type WorkbenchSettings = Pick<
+	AdminSettings,
+	'workbench_show_custom_dimensions' | 'workbench_show_quality' | 'workbench_show_resolution'
+>;
+
+export interface WorkbenchSettingsResponse {
+	settings: WorkbenchSettings;
 }
 
 export interface AdminSettingsResponse {

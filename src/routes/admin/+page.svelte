@@ -30,6 +30,9 @@
 		per_user_queued_limit: number;
 		per_user_running_limit: number;
 		retention_days: number;
+		workbench_show_custom_dimensions: boolean;
+		workbench_show_quality: boolean;
+		workbench_show_resolution: boolean;
 		worker_concurrency: number;
 	};
 		type SettingsResponse = { settings: Settings; sso?: { hmac_configured: boolean } };
@@ -80,10 +83,12 @@
 		per_user_queued_limit: 3,
 		per_user_running_limit: 1,
 		retention_days: 0,
+		workbench_show_custom_dimensions: false,
+		workbench_show_quality: false,
+		workbench_show_resolution: false,
 		worker_concurrency: 4
 	};
 	const DEFAULT_MODEL_CAPABILITIES = {
-		background: ['auto', 'opaque', 'transparent'],
 		input_fidelity: ['high', 'low'],
 		max_reference_images: 10,
 		modes: ['generation', 'edit'],
@@ -284,6 +289,9 @@
 				per_user_queued_limit: settings.per_user_queued_limit,
 				per_user_running_limit: settings.per_user_running_limit,
 				retention_days: settings.retention_days,
+				workbench_show_custom_dimensions: settings.workbench_show_custom_dimensions,
+				workbench_show_quality: settings.workbench_show_quality,
+				workbench_show_resolution: settings.workbench_show_resolution,
 				worker_concurrency: settings.worker_concurrency
 			};
 			const result = await requestJson<SettingsResponse>('/api/v1/admin/settings', {
@@ -483,7 +491,7 @@
 		{#if success}<div class="admin-alert admin-alert-success" role="status"><CheckCircle2 aria-hidden="true" size={17} />{success}</div>{/if}
 
 		<section class="admin-section" aria-labelledby="settings-title">
-			<header class="admin-section-header"><div class="admin-section-title"><Settings2 aria-hidden="true" size={18} /><div><h2 id="settings-title">基础设置</h2><p>调整任务容量、保留策略和执行并发。</p></div></div><button class="primary-button admin-save-button" type="button" onclick={() => void saveSettings()} disabled={savingSettings}><Save aria-hidden="true" size={16} />{savingSettings ? '保存中…' : '保存设置'}</button></header>
+			<header class="admin-section-header"><div class="admin-section-title"><Settings2 aria-hidden="true" size={18} /><div><h2 id="settings-title">基础设置</h2><p>调整任务容量、保留策略、执行并发和工作台显示。</p></div></div><button class="primary-button admin-save-button" type="button" onclick={() => void saveSettings()} disabled={savingSettings}><Save aria-hidden="true" size={16} />{savingSettings ? '保存中…' : '保存设置'}</button></header>
 			<div class="admin-form-grid">
 				<div class="admin-field"><label for="default-quota">全局默认配额（字节）</label><input id="default-quota" type="number" min="0" max="9007199254740991" step="1" bind:value={settings.default_quota_bytes} /><small>{formatBytes(settings.default_quota_bytes)}</small></div>
 				<div class="admin-field"><label for="retention-days">结果保留天数</label><input id="retention-days" type="number" min="0" max="36500" step="1" bind:value={settings.retention_days} /><small>0 表示永久保留。</small></div>
@@ -491,6 +499,9 @@
 				<div class="admin-field"><label for="queued-limit">每用户排队上限</label><input id="queued-limit" type="number" min="0" step="1" bind:value={settings.per_user_queued_limit} /></div>
 				<div class="admin-field"><label for="worker-concurrency">Worker 并发数</label><input id="worker-concurrency" type="number" min="1" step="1" bind:value={settings.worker_concurrency} /></div>
 				<div class="admin-field"><label for="max-outputs">单任务最多输出张数</label><input id="max-outputs" type="number" min="1" max="10" step="1" bind:value={settings.max_outputs_per_job} /></div>
+				<label class="admin-toggle" for="show-quality"><input id="show-quality" type="checkbox" bind:checked={settings.workbench_show_quality} /><span><strong>显示生成质量</strong><small>关闭后新任务不传递 quality。</small></span></label>
+				<label class="admin-toggle" for="show-resolution"><input id="show-resolution" type="checkbox" bind:checked={settings.workbench_show_resolution} /><span><strong>显示分辨率档位</strong><small>关闭后比例使用模型默认分辨率档位。</small></span></label>
+				<label class="admin-toggle" for="show-custom-dimensions"><input id="show-custom-dimensions" type="checkbox" bind:checked={settings.workbench_show_custom_dimensions} /><span><strong>显示自定义宽高</strong><small>关闭后用户不能输入自定义尺寸。</small></span></label>
 				<label class="admin-toggle" for="service-paused"><input id="service-paused" type="checkbox" bind:checked={settings.generation_service_paused} /><span><strong>暂停新生成任务</strong><small>暂停时保留登录、历史和管理能力。</small></span></label>
 			</div>
 

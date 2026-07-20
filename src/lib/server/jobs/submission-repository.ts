@@ -33,6 +33,7 @@ export interface SubmissionInputFile {
 }
 
 export interface SubmitImageJobInput {
+	conversationId: string | null;
 	expectedModelCapabilities: Readonly<Record<string, unknown>>;
 	idempotencyKey: string;
 	inputFiles: SubmissionInputFile[];
@@ -52,6 +53,7 @@ export interface SubmitImageJobInput {
 }
 
 export interface SubmittedImageJob {
+	conversationId: string;
 	createdAt: Date;
 	id: string;
 	reservationBytes: number;
@@ -84,6 +86,7 @@ export interface RetrySourceInputFile {
 }
 
 export interface RetrySourceJob {
+	conversationId: string;
 	id: string;
 	inputFiles: RetrySourceInputFile[];
 	mode: SubmissionMode;
@@ -159,6 +162,7 @@ export class SubmissionRepositoryError extends Error {
 }
 
 interface IdempotencyRow {
+	conversation_id: string;
 	created_at: Date;
 	id: string;
 	request_fingerprint: Buffer;
@@ -168,6 +172,7 @@ interface IdempotencyRow {
 }
 
 interface RetrySourceJobRow {
+	conversation_id: string;
 	id: string;
 	mode: SubmissionMode;
 	model: string;
@@ -259,6 +264,7 @@ interface IntegrationGateRow {
 }
 
 interface CreatedJobRow {
+	conversation_id: string;
 	created_at: Date;
 	id: string;
 	reservation_bytes: string;
@@ -386,6 +392,7 @@ function validatedDigest(value: Uint8Array, field: string): Buffer {
 
 function mapJob(row: IdempotencyRow | CreatedJobRow): SubmittedImageJob {
 	return {
+		conversationId: row.conversation_id,
 		createdAt: row.created_at,
 		id: row.id,
 		reservationBytes: safeNumber(
@@ -401,17 +408,19 @@ async function readIdempotency(
 	userId: string,
 	idempotencyKey: string,
 	requestFingerprint: Buffer,
-	retryOfJobId: string | null
+	retryOfJobId: string | null,
+	conversationId: string | null
 ): Promise<IdempotencyLookupResult> {
 	const result = await database.query<IdempotencyRow>(
-		`SELECT id, status, created_at, reservation_bytes::text,
-		        request_fingerprint, retry_of_job_id
+			`SELECT id, conversation_id, status, created_at, reservation_bytes::text,
+			        request_fingerprint, retry_of_job_id
 		 FROM image_jobs
 		 WHERE user_id = $1 AND idempotency_key = $2`,
 		[userId, idempotencyKey]
 	);
 	const row = result.rows[0];
 	if (!row) return { kind: 'missing' };
+	if (conversationId !== null && row.conversation_id !== conversationId) return { kind: 'conflict' };
 	if (row.retry_of_job_id !== retryOfJobId) return { kind: 'conflict' };
 	if (!Buffer.from(row.request_fingerprint).equals(requestFingerprint)) return { kind: 'conflict' };
 	return { job: mapJob(row), kind: 'match' };
@@ -425,7 +434,7 @@ async function readRetryIdempotency(
 	purpose: SourceCopyPurpose
 ): Promise<IdempotencyLookupResult> {
 	const result = await database.query<IdempotencyRow>(
-		`SELECT id, status, created_at, reservation_bytes::text,
+			`SELECT id, conversation_id, status, created_at, reservation_bytes::text,
 		        request_fingerprint, retry_of_job_id
 		 FROM image_jobs
 		 WHERE user_id = $1 AND idempotency_key = $2`,
@@ -506,7 +515,7 @@ async function readRetrySource(
 ): Promise<RetrySourceJob> {
 	const lockClause = lock ? ' FOR SHARE' : '';
 	const jobResult = await database.query<RetrySourceJobRow>(
-		`SELECT id, token_id::text, mode, status, prompt, model, params,
+			`SELECT id, conversation_id, token_id::text, mode, status, prompt, model, params,
 		        requested_outputs, request_fingerprint
 		 FROM image_jobs
 		 WHERE id = $1 AND user_id = $2 AND hidden_at IS NULL${lockClause}`,
@@ -542,6 +551,7 @@ async function readRetrySource(
 	}
 	const requestFingerprint = validatedDigest(job.request_fingerprint, 'Retry source request fingerprint');
 	return {
+		conversationId: job.conversation_id,
 		id: job.id,
 		inputFiles: inputResult.rows.map((row) => ({
 			deleteState: row.delete_state,
@@ -725,6 +735,7 @@ function checkedInput(input: SubmitImageJobInput): {
 	temporaryBytes: bigint;
 } {
 	if (!input || typeof input !== 'object') throw policyChanged('Submission input is invalid');
+	if (input.conversationId !== null) uuid(input.conversationId, 'conversation ID');
 	if (input.mode !== 'generation' && input.mode !== 'edit') throw policyChanged('Submission mode is invalid');
 	if (typeof input.prompt !== 'string' && input.prompt !== null) throw policyChanged('Prompt is invalid');
 	if (typeof input.model !== 'string' || input.model.length < 1 || input.model.length > 255) {
@@ -797,15 +808,21 @@ export class SubmissionRepository {
 	async findIdempotent(
 		userId: string,
 		idempotencyKey: string,
-		requestFingerprint: Uint8Array
+		requestFingerprint: Uint8Array,
+		conversationIdValue?: string | null
 	): Promise<IdempotencyLookupResult> {
+		const conversationId =
+			conversationIdValue === undefined || conversationIdValue === null
+				? null
+				: uuid(conversationIdValue, 'conversation ID');
 		try {
 			return await readIdempotency(
 				this.pool,
 				userId,
 				idempotencyKey,
 				validatedDigest(requestFingerprint, 'Request fingerprint'),
-				null
+				null,
+				conversationId
 			);
 		} catch (error) {
 			throw normalizeRepositoryError(error);
@@ -1148,7 +1165,8 @@ export class SubmissionRepository {
 			input.userId,
 			input.idempotencyKey,
 			prepared.fingerprint,
-			input.retryOfJobId
+			input.retryOfJobId,
+			input.conversationId
 		);
 		if (existing.kind === 'match') return { job: existing.job, kind: 'replay' };
 		if (existing.kind === 'conflict') {
@@ -1156,13 +1174,14 @@ export class SubmissionRepository {
 		}
 		if (input.retryOfJobId !== null) {
 			const sourceResult = await client.query<{
+				conversation_id: string;
 				hidden_at: Date | null;
 				params: unknown;
 				prompt: string | null;
 				request_fingerprint: Buffer;
 				status: SubmissionJobStatus;
 			}>(
-				`SELECT status, hidden_at, prompt, params, request_fingerprint
+					`SELECT conversation_id, status, hidden_at, prompt, params, request_fingerprint
 				 FROM image_jobs
 				 WHERE id = $1 AND user_id = $2
 				 FOR SHARE`,
@@ -1171,6 +1190,9 @@ export class SubmissionRepository {
 			const source = sourceResult.rows[0];
 			if (!source || source.hidden_at !== null) {
 				throw repositoryError('RETRY_NOT_FOUND', 'Retry source job was not found');
+			}
+			if (input.conversationId === null || source.conversation_id !== input.conversationId) {
+				throw policyChanged('Retry source conversation changed during submission');
 			}
 			if (prepared.sourceCopyPurpose === null) {
 				throw policyChanged('Source copy purpose is missing');
@@ -1204,16 +1226,17 @@ export class SubmissionRepository {
 		}, integrationGate);
 
 		const insertResult = await client.query<CreatedJobRow>(
-			`INSERT INTO image_jobs
-			 (id, user_id, token_id, mode, status, prompt, model, params,
-			  requested_outputs, reservation_bytes, idempotency_key,
-			  request_fingerprint, retry_of_job_id)
-			 VALUES ($1, $2, $3, $4, 'queued', $5, $6, $7::jsonb,
-			         $8, $9, $10, $11, $12)
-			 ON CONFLICT (user_id, idempotency_key) DO NOTHING
-			 RETURNING id, status, created_at, reservation_bytes::text`,
+				`INSERT INTO image_jobs
+				 (id, conversation_id, user_id, token_id, mode, status, prompt, model, params,
+				  requested_outputs, reservation_bytes, idempotency_key,
+				  request_fingerprint, retry_of_job_id)
+				 VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7, $8::jsonb,
+				         $9, $10, $11, $12, $13)
+				 ON CONFLICT (user_id, idempotency_key) DO NOTHING
+				 RETURNING id, conversation_id, status, created_at, reservation_bytes::text`,
 			[
 				input.jobId,
+				input.conversationId ?? input.jobId,
 				input.userId,
 				input.tokenId,
 				input.mode,
@@ -1231,10 +1254,11 @@ export class SubmissionRepository {
 		if (!inserted) {
 			const raced = await readIdempotency(
 				client,
-					input.userId,
-					input.idempotencyKey,
-					prepared.fingerprint,
-					input.retryOfJobId
+				input.userId,
+				input.idempotencyKey,
+				prepared.fingerprint,
+				input.retryOfJobId,
+				input.conversationId
 			);
 			if (raced.kind === 'match') return { job: raced.job, kind: 'replay' };
 			if (raced.kind === 'conflict') {
@@ -1312,7 +1336,8 @@ export class SubmissionRepository {
 					input.userId,
 					input.idempotencyKey,
 					fingerprint,
-					input.retryOfJobId
+					input.retryOfJobId,
+					input.conversationId
 			);
 			await client.query('COMMIT');
 			transactionOpen = false;

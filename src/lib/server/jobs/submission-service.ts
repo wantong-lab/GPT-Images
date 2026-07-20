@@ -62,6 +62,7 @@ export interface JobSubmissionIdentity {
 }
 
 export interface SubmitJobRequest {
+	conversationId?: string;
 	idempotencyKey: string;
 	identity: JobSubmissionIdentity;
 	request: Request;
@@ -191,6 +192,7 @@ export class JobSubmissionService {
 
 	async submit(input: SubmitJobRequest): Promise<JobSubmissionResult> {
 		const jobId = randomUUID();
+		const conversationId = input.conversationId ?? null;
 		const sink: JobMultipartSink<StoredSubmissionInput> = {
 			remove: async (stored) => this.dependencies.storage.delete(stored.key),
 			write: async (part) => {
@@ -250,7 +252,8 @@ export class JobSubmissionService {
 			const existing = await this.dependencies.repository.findIdempotent(
 				input.identity.userId,
 				input.idempotencyKey,
-				fingerprint
+				fingerprint,
+				conversationId
 			);
 			if (existing.kind === 'conflict') {
 				throw new AppError('IDEMPOTENCY_CONFLICT', '该请求与已有任务冲突。', 409);
@@ -293,6 +296,7 @@ export class JobSubmissionService {
 			}));
 
 			const submitted = await this.dependencies.repository.submit({
+				conversationId,
 				expectedModelCapabilities: model.capabilities,
 				idempotencyKey: input.idempotencyKey,
 				inputFiles,
@@ -548,6 +552,7 @@ export class JobSubmissionService {
 			}
 
 			const submitted = await this.dependencies.repository.submit({
+				conversationId: source.conversationId,
 				expectedModelCapabilities: model.capabilities,
 				idempotencyKey: input.idempotencyKey,
 				inputFiles: copiedFiles,

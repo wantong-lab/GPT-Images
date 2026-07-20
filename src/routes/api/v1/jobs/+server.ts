@@ -20,6 +20,15 @@ function requireIdempotencyKey(request: Request): string {
 	return value;
 }
 
+function optionalConversationId(request: Request): string | undefined {
+	const value = request.headers.get('X-Conversation-Id');
+	if (value === null) return undefined;
+	if (!IDEMPOTENCY_KEY.test(value)) {
+		throw new AppError('INVALID_REQUEST', '请求参数无效。', 400);
+	}
+	return value;
+}
+
 function historyQuery(url: URL): {
 	cursor?: string;
 	limit?: number;
@@ -79,7 +88,9 @@ export const POST: RequestHandler = async ({ locals, request, url }) => {
 			throw new AppError('INVALID_REQUEST', '请求参数无效。', 400);
 		}
 		const idempotencyKey = requireIdempotencyKey(request);
+		const conversationId = optionalConversationId(request);
 		const result = await getJobSubmissionRuntime().service.submit({
+			conversationId,
 			idempotencyKey,
 			identity: {
 				newApiUserId: auth.user.newApiUserId,
@@ -92,6 +103,7 @@ export const POST: RequestHandler = async ({ locals, request, url }) => {
 		return json(
 			{
 				job: {
+					conversation_id: result.job.conversationId,
 					created_at: result.job.createdAt.toISOString(),
 					id: result.job.id,
 					reserved_bytes: result.job.reservationBytes,

@@ -306,6 +306,33 @@ describe('ImageExecutionService', () => {
 		);
 	});
 
+	it('reports an actionable and sanitized message for an upstream HTTP 400 rejection', async () => {
+		const fixture = dependencies();
+		fixture.imageClient.generate.mockRejectedValueOnce(
+			new ImageRelayError({
+				code: 'NEW_API_REJECTED',
+				kind: 'failed',
+				requestId: 'img_11111111-1111-4111-8111-111111111111',
+				status: 400
+			})
+		);
+		const service = new ImageExecutionService(fixture.dependencies, {
+			heartbeatIntervalMs: 30_000,
+			leaseId: () => leaseId
+		});
+
+		await expect(service.execute(jobId)).resolves.toEqual({ kind: 'completed', status: 'failed' });
+		expect(fixture.repository.settle).toHaveBeenCalledWith(
+			expect.objectContaining({
+				errorCode: 'NEW_API_REJECTED',
+				errorMessage: expect.stringMatching(
+					/^上游拒绝了图片生成请求（HTTP 400）.*服务端 API 权限。请求 ID：img_/
+				),
+				status: 'failed'
+			})
+		);
+	});
+
 	it('does not automatically retry a locally inferred not-forwarded outcome without a trusted status', async () => {
 		const fixture = dependencies();
 		fixture.imageClient.generate.mockRejectedValueOnce(

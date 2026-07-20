@@ -7,6 +7,7 @@ vi.mock('$lib/server/admin/runtime', () => runtimeMocks);
 vi.mock('$lib/server/config', () => configMocks);
 
 import { GET as getSettings, PATCH as patchSettings } from '../../../../src/routes/api/v1/admin/settings/+server';
+import { GET as getWorkbenchSettings } from '../../../../src/routes/api/v1/workbench/settings/+server';
 import {
 	GET as getIntegrationAddresses,
 	PUT as putIntegrationAddresses
@@ -90,6 +91,47 @@ describe('admin routes', () => {
 		const response = await patchSettings(event(auth(10), request) as never);
 		expect(response.status).toBe(200);
 		expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({ role: 10 }));
+	});
+
+	it('exposes only workbench visibility settings to an authenticated user', async () => {
+		const result = {
+			settings: {
+				workbench_show_custom_dimensions: false,
+				workbench_show_quality: false,
+				workbench_show_resolution: false
+			}
+		};
+		const getWorkbenchSettingsService = vi.fn().mockResolvedValue(result);
+		runtimeMocks.getAdminRuntime.mockReturnValue({
+			service: { getWorkbenchSettings: getWorkbenchSettingsService }
+		});
+		const response = await getWorkbenchSettings(
+			event(auth(1), undefined, `${APP_ORIGIN}/api/v1/workbench/settings`) as never
+		);
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual(result);
+		expect(getWorkbenchSettingsService).toHaveBeenCalledOnce();
+	});
+
+	it('rejects anonymous and parameterized workbench settings reads', async () => {
+		const getWorkbenchSettingsService = vi.fn();
+		runtimeMocks.getAdminRuntime.mockReturnValue({
+			service: { getWorkbenchSettings: getWorkbenchSettingsService }
+		});
+		const anonymous = await getWorkbenchSettings(
+			event(
+				{ clearCookie: false, kind: 'anonymous' },
+				undefined,
+				`${APP_ORIGIN}/api/v1/workbench/settings`
+			) as never
+		);
+		expect(anonymous.status).toBe(401);
+
+		const parameterized = await getWorkbenchSettings(
+			event(auth(1), undefined, `${APP_ORIGIN}/api/v1/workbench/settings?scope=all`) as never
+		);
+		expect(parameterized.status).toBe(400);
+		expect(getWorkbenchSettingsService).not.toHaveBeenCalled();
 	});
 
 	it('keeps integration addresses behind exact SUPER_ADMIN authorization', async () => {

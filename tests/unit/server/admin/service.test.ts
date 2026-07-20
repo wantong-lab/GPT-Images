@@ -25,7 +25,10 @@ const baseSettings = new Map<string, unknown>([
 	['per_user_queued_limit', 3],
 	['worker_concurrency', 4],
 	['max_outputs_per_job', 10],
-	['generation_service_paused', false]
+	['generation_service_paused', false],
+	['workbench_show_quality', false],
+	['workbench_show_resolution', false],
+	['workbench_show_custom_dimensions', false]
 ]);
 const MODEL_ID = 'gpt-image-admin-service';
 const MODEL_CAPABILITIES = {
@@ -80,8 +83,57 @@ describe('AdminService', () => {
 				per_user_queued_limit: 3,
 				per_user_running_limit: 1,
 				retention_days: 0,
+				workbench_show_custom_dimensions: false,
+				workbench_show_quality: false,
+				workbench_show_resolution: false,
 				worker_concurrency: 4
 			}
+		});
+	});
+
+	it('returns only workbench visibility settings to authenticated consumers', async () => {
+		const result = await service({
+			readSettings: vi.fn().mockResolvedValue({ values: baseSettings })
+		}).getWorkbenchSettings();
+		expect(result).toEqual({
+			settings: {
+				workbench_show_custom_dimensions: false,
+				workbench_show_quality: false,
+				workbench_show_resolution: false
+			}
+		});
+	});
+
+	it('persists all workbench visibility switches through the settings patch', async () => {
+		const actorId = crypto.randomUUID();
+		const updateSettings = vi.fn().mockResolvedValue({
+			values: new Map(baseSettings).set('workbench_show_quality', true)
+				.set('workbench_show_resolution', true)
+				.set('workbench_show_custom_dimensions', true)
+		});
+		const result = await service({ updateSettings }).updateSettings({
+			actorId,
+			patch: {
+				workbench_show_custom_dimensions: true,
+				workbench_show_quality: true,
+				workbench_show_resolution: true
+			},
+			requestId: 'req_workbench_visibility',
+			role: USER_ROLES.ADMIN
+		});
+		expect(updateSettings).toHaveBeenCalledWith({
+			actorId,
+			patch: {
+				workbench_show_custom_dimensions: true,
+				workbench_show_quality: true,
+				workbench_show_resolution: true
+			},
+			requestId: 'req_workbench_visibility'
+		});
+		expect(result.settings).toMatchObject({
+			workbench_show_custom_dimensions: true,
+			workbench_show_quality: true,
+			workbench_show_resolution: true
 		});
 	});
 

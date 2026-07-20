@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import {
 		AlertTriangle,
 		Download,
@@ -26,14 +26,13 @@
 		type ResolutionTierId
 	} from '$lib/image-size';
 
-	type EditRequest = { imageId: string; title: string; version: number };
-	type JobRequest = { jobId: string; version: number };
+	type ConversationRequest = { conversationId: string; version: number };
 
 	interface Props {
-		editRequest?: EditRequest | null;
-		jobRequest?: JobRequest | null;
+		conversationRequest?: ConversationRequest | null;
 		mobilePanel?: 'history' | 'create' | 'settings';
 		newSessionVersion?: number;
+		onconversationchange?: (conversationId: string | null) => void;
 	}
 
 	type Token = {
@@ -62,7 +61,14 @@
 		};
 		user: { username: string; role: number };
 	};
+	type WorkbenchSettings = {
+		workbench_show_custom_dimensions: boolean;
+		workbench_show_quality: boolean;
+		workbench_show_resolution: boolean;
+	};
 	type Job = {
+		conversation_id?: string;
+		created_at?: string;
 		id: string;
 		status: string;
 		image_count?: number;
@@ -88,22 +94,23 @@
 	};
 
 	let {
-		editRequest = null,
-		jobRequest = null,
+		conversationRequest = null,
 		mobilePanel = 'create',
-		newSessionVersion = 0
+		newSessionVersion = 0,
+		onconversationchange = () => undefined
 	}: Props = $props();
+	const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
+		workbench_show_custom_dimensions: false,
+		workbench_show_quality: false,
+		workbench_show_resolution: false
+	};
 	let me: Me | null = $state(null);
+	let workbenchSettings: WorkbenchSettings = $state({ ...DEFAULT_WORKBENCH_SETTINGS });
 	let tokens: Token[] = $state([]);
 	let models: Model[] = $state([]);
 	let selectedTokenId = $state('');
 	let selectedModel = $state('');
 	let prompt = $state('');
-	let lastSubmittedPrompt = $state('');
-	let lastSubmittedModel = $state('');
-	let lastSubmittedQuality = $state('');
-	let lastSubmittedSize = $state('');
-	let lastSubmittedOutputFormat = $state('');
 	let n = $state(1);
 	let size = $state('1024x1024');
 	let customWidth = $state(1024);
@@ -115,7 +122,6 @@
 	let quality = $state('high');
 	let outputFormat = $state('png');
 	let outputCompression = $state(100);
-	let background = $state('opaque');
 	let inputFidelity = $state('high');
 	let references: ReferenceItem[] = $state([]);
 	let mask: File | null = $state(null);
@@ -124,14 +130,17 @@
 	let loading = $state(true);
 	let message = $state('');
 	let error = $state('');
-	let currentJob: Job | null = $state(null);
+	let activeConversationId: string | null = $state(null);
+	let conversationJobs: Job[] = $state([]);
 	let fileInput: HTMLInputElement;
 	let maskInput: HTMLInputElement;
+	let messagesContainer: HTMLDivElement;
 	let promptInput: HTMLTextAreaElement;
 	let pollTimer: ReturnType<typeof setTimeout> | undefined;
 	let appliedSessionVersion = $state(0);
-	let appliedEditRequestVersion = $state(0);
-	let appliedJobRequestVersion = $state(0);
+	let appliedConversationRequestVersion = $state(0);
+	let jobLoadVersion = 0;
+	let activePollingConversationId = '';
 
 	const selectedCapabilities = $derived(
 		models.find((model) => model.id === selectedModel)?.capabilities as
@@ -158,11 +167,6 @@
 	const formatOptions = $derived(
 		Array.isArray(selectedCapabilities?.output_format)
 			? (selectedCapabilities.output_format as string[])
-			: []
-	);
-	const backgroundOptions = $derived(
-		Array.isArray(selectedCapabilities?.background)
-			? (selectedCapabilities.background as string[])
 			: []
 	);
 	const inputFidelityOptions = $derived(
@@ -248,28 +252,26 @@
 		if (newSessionVersion === appliedSessionVersion) return;
 		appliedSessionVersion = newSessionVersion;
 		prompt = '';
-		lastSubmittedPrompt = '';
-		lastSubmittedModel = '';
-		lastSubmittedQuality = '';
-		lastSubmittedSize = '';
-		lastSubmittedOutputFormat = '';
+		jobLoadVersion += 1;
+		stopJobPolling();
 		replaceReferences([]);
 		mask = null;
-		currentJob = null;
+		activeConversationId = null;
+		conversationJobs = [];
 		message = '';
 		error = '';
+		onconversationchange(null);
 	});
 
 	$effect(() => {
-		if (!editRequest || editRequest.version === appliedEditRequestVersion) return;
-		appliedEditRequestVersion = editRequest.version;
-		void referenceGeneratedImage(editRequest.imageId, editRequest.title);
-	});
-
-	$effect(() => {
-		if (!jobRequest || jobRequest.version === appliedJobRequestVersion) return;
-		appliedJobRequestVersion = jobRequest.version;
-		void loadJobIntoWorkspace(jobRequest.jobId);
+		if (
+			!conversationRequest ||
+			conversationRequest.version === appliedConversationRequestVersion
+		) {
+			return;
+		}
+		appliedConversationRequestVersion = conversationRequest.version;
+		void loadConversationIntoWorkspace(conversationRequest.conversationId);
 	});
 
 	function formatBytes(value: number): string {
@@ -301,23 +303,15 @@
 		);
 	}
 
-	function backgroundLabel(value: string): string {
-		return (
-			({ auto: '自动', opaque: '不透明', transparent: '透明' } as Record<string, string>)[
-				value
-			] ?? value
-		);
-	}
-
 	function formatLabel(value: string): string {
 		return value === 'jpeg' ? 'JPG' : value.toUpperCase();
 	}
 
-	function mimeFormatLabel(mimeType: string): string {
+	function mimeFormatLabel(mimeType: string, fallbackFormat = ''): string {
 		return (
 			({ 'image/jpeg': 'JPG', 'image/png': 'PNG', 'image/webp': 'WEBP' } as Record<string, string>)[
 				mimeType
-			] ?? formatLabel(lastSubmittedOutputFormat || 'default')
+			] ?? formatLabel(fallbackFormat || 'default')
 		);
 	}
 
@@ -484,6 +478,32 @@
 		if (references.length === 0) mask = null;
 	}
 
+	function replaceConversationJobs(next: Job[]): void {
+		conversationJobs = next;
+	}
+
+	function upsertConversationJob(job: Job): void {
+		const index = conversationJobs.findIndex((candidate) => candidate.id === job.id);
+		if (index === -1) {
+			replaceConversationJobs([...conversationJobs, job]);
+			return;
+		}
+		const next = [...conversationJobs];
+		next[index] = job;
+		replaceConversationJobs(next);
+	}
+
+	async function scrollConversationToEnd(): Promise<void> {
+		await tick();
+		if (messagesContainer) messagesContainer.scrollTop = messagesContainer.scrollHeight;
+	}
+
+	function stopJobPolling(): void {
+		if (pollTimer) clearTimeout(pollTimer);
+		pollTimer = undefined;
+		activePollingConversationId = '';
+	}
+
 	onMount(() => {
 		void loadAccount();
 		return () => {
@@ -504,9 +524,21 @@
 		loading = true;
 		error = '';
 		try {
-			const accountResponse = await api('/api/v1/me');
+			const [accountResponse, workbenchResponse] = await Promise.all([
+				api('/api/v1/me'),
+				api('/api/v1/workbench/settings')
+			]);
 			if (!accountResponse.ok) throw new Error('请先从 New API 登录。');
 			me = (await accountResponse.json()) as Me;
+			if (workbenchResponse.ok) {
+				const workbenchPayload = (await workbenchResponse.json()) as {
+					settings?: Partial<WorkbenchSettings>;
+				};
+				workbenchSettings = {
+					...DEFAULT_WORKBENCH_SETTINGS,
+					...workbenchPayload.settings
+				};
+			}
 			const tokenResponse = await api('/api/v1/tokens');
 			if (!tokenResponse.ok) throw new Error('密钥列表暂时不可用。');
 			const previousTokenId = selectedTokenId;
@@ -581,7 +613,6 @@
 		}
 		if (Array.isArray(next.quality)) quality = String(next.quality[0] ?? '');
 		if (Array.isArray(next.output_format)) outputFormat = String(next.output_format[0] ?? '');
-		if (Array.isArray(next.background)) background = String(next.background[0] ?? '');
 		if (Array.isArray(next.input_fidelity)) inputFidelity = String(next.input_fidelity[0] ?? '');
 		if (next.output_compression && typeof next.output_compression === 'object') {
 			const configured = (next.output_compression as { default?: unknown }).default;
@@ -592,31 +623,33 @@
 		}
 		if (next.supports_mask !== true) mask = null;
 		const referenceLimit =
-				typeof next.max_reference_images === 'number'
-					? Math.max(0, Math.min(10, next.max_reference_images))
-					: 10;
+			typeof next.max_reference_images === 'number'
+				? Math.max(0, Math.min(10, next.max_reference_images))
+				: 10;
 		replaceReferences(references.slice(0, referenceLimit));
-		if (outputFormat === 'jpeg' && background === 'transparent') {
-			background = String(
-				(Array.isArray(next.background)
-					? next.background.find((candidate) => candidate !== 'transparent')
-					: undefined) ?? ''
-			);
-		}
 	}
 
 	function applyJobParams(params: Record<string, unknown> | null | undefined): void {
 		if (!params) return;
-		if (typeof params.quality === 'string' && qualityOptions.includes(params.quality)) {
+		if (
+			workbenchSettings.workbench_show_quality &&
+			typeof params.quality === 'string' &&
+			qualityOptions.includes(params.quality)
+		) {
 			quality = params.quality;
 		}
-		if (typeof params.size === 'string' && isSelectedSizeAllowed(params.size)) {
-			chooseSize(params.size);
-		} else if (params.size === undefined && sizePolicy) {
-			aspectRatio = 'auto';
-			customSizeActive = false;
-			size = '';
-			sizeError = '';
+		if (
+			workbenchSettings.workbench_show_resolution ||
+			workbenchSettings.workbench_show_custom_dimensions
+		) {
+			if (typeof params.size === 'string' && isSelectedSizeAllowed(params.size)) {
+				chooseSize(params.size);
+			} else if (params.size === undefined && sizePolicy) {
+				aspectRatio = 'auto';
+				customSizeActive = false;
+				size = '';
+				sizeError = '';
+			}
 		}
 		if (
 			typeof params.output_format === 'string' &&
@@ -630,9 +663,6 @@
 		) {
 			outputCompression = params.output_compression;
 		}
-		if (typeof params.background === 'string' && backgroundOptions.includes(params.background)) {
-			background = params.background;
-		}
 		if (
 			typeof params.input_fidelity === 'string' &&
 			inputFidelityOptions.includes(params.input_fidelity)
@@ -641,49 +671,80 @@
 		}
 	}
 
-	async function loadJobIntoWorkspace(jobId: string): Promise<void> {
+	async function loadConversationIntoWorkspace(conversationId: string): Promise<void> {
+		const loadVersion = ++jobLoadVersion;
 		actionBusy = 'open';
 		error = '';
 		message = '';
+		stopJobPolling();
 		try {
-			const response = await api(`/api/v1/jobs/${jobId}`);
+			const response = await api(`/api/v1/conversations/${conversationId}`);
 			const payload = await readApiJson<{
-				job?: Job;
+				conversation?: { id: string; jobs: Job[] };
 				error?: { message?: string };
-			}>(response, '任务详情暂时不可用。');
-			if (!response.ok || !payload.job) {
-				throw new Error(payload.error?.message ?? '任务详情暂时不可用。');
+			}>(response, '会话详情暂时不可用。');
+			if (!response.ok || !payload.conversation || payload.conversation.jobs.length === 0) {
+				throw new Error(payload.error?.message ?? '会话详情暂时不可用。');
 			}
-			const job = payload.job;
+			if (loadVersion !== jobLoadVersion) return;
+			const jobs = payload.conversation.jobs;
+			const job = jobs.at(-1)!;
+			let restoreWarning = '';
+			let canRestoreJobModel = typeof job.token_id !== 'number';
 			if (typeof job.token_id === 'number') {
-				selectedTokenId = String(job.token_id);
-				selectedModel = job.model ?? '';
-				await loadModels();
+				if (tokens.length === 0) {
+					const tokenResponse = await api('/api/v1/tokens');
+					if (tokenResponse.ok) {
+						tokens = ((await tokenResponse.json()) as { tokens: Token[] }).tokens.filter(
+							(token) => token.status === 'enabled'
+						);
+					}
+				}
+				if (loadVersion !== jobLoadVersion) return;
+				const jobTokenId = String(job.token_id);
+				if (tokens.some((token) => String(token.id) === jobTokenId)) {
+					selectedTokenId = jobTokenId;
+					selectedModel = job.model ?? '';
+					try {
+						await loadModels();
+						canRestoreJobModel = true;
+					} catch {
+						error = '';
+						restoreWarning = '最新任务使用的密钥当前无法读取模型，会话内容已恢复。';
+					}
+				} else {
+					restoreWarning = '最新任务使用的密钥已不可用，会话内容仍可查看。';
+				}
 			}
-			if (job.model && models.some((model) => model.id === job.model)) {
+			if (loadVersion !== jobLoadVersion) return;
+			if (job.model && canRestoreJobModel && models.some((model) => model.id === job.model)) {
 				selectedModel = job.model;
 				onModelChange();
+			} else if (job.model && !restoreWarning) {
+				restoreWarning = '最新任务使用的模型已不可用，会话内容仍可查看。';
 			}
 			applyJobParams(job.params);
 			n = Math.max(1, Math.min(maxOutputs, job.requested_outputs ?? 1));
-			prompt = job.prompt ?? '';
-			lastSubmittedPrompt = job.prompt ?? '提示词已按保留策略清理';
-			lastSubmittedModel = job.model ?? selectedModel;
-			lastSubmittedQuality =
-				typeof job.params?.quality === 'string' ? job.params.quality : quality;
-			lastSubmittedSize = typeof job.params?.size === 'string' ? job.params.size : '';
-			lastSubmittedOutputFormat =
-				typeof job.params?.output_format === 'string' ? job.params.output_format : '';
+			prompt = '';
 			replaceReferences([]);
-			currentJob = job;
-			message = ['queued', 'processing'].includes(job.status)
-				? '重新生成任务已进入队列。'
-				: '已打开历史任务。';
-			if (['queued', 'processing'].includes(job.status)) void pollJob(job.id);
+			activeConversationId = payload.conversation.id;
+			replaceConversationJobs(jobs);
+			void scrollConversationToEnd();
+			onconversationchange(payload.conversation.id);
+			message =
+				restoreWarning ||
+				(jobs.some((candidate) => ['queued', 'processing'].includes(candidate.status))
+					? '会话中仍有任务正在生成。'
+					: '已打开历史会话。');
+			if (jobs.some((candidate) => ['queued', 'processing'].includes(candidate.status))) {
+				void pollConversation(payload.conversation.id);
+			}
 		} catch (caught) {
-			error = caught instanceof Error ? caught.message : '任务详情暂时不可用。';
+			if (loadVersion === jobLoadVersion) {
+				error = caught instanceof Error ? caught.message : '会话详情暂时不可用。';
+			}
 		} finally {
-			actionBusy = '';
+			if (loadVersion === jobLoadVersion) actionBusy = '';
 		}
 	}
 
@@ -739,13 +800,13 @@
 		}
 	}
 
-	async function regenerateCurrent(): Promise<void> {
-		if (!me || !currentJob || currentJob.status !== 'succeeded') return;
+	async function regenerateJob(sourceJob: Job): Promise<void> {
+		if (!me || sourceJob.status !== 'succeeded' || !activeConversationId) return;
 		actionBusy = 'regenerate';
 		error = '';
 		message = '';
 		try {
-			const response = await api(`/api/v1/jobs/${currentJob.id}/regenerate`, {
+			const response = await api(`/api/v1/jobs/${sourceJob.id}/regenerate`, {
 				method: 'POST',
 				headers: {
 					'Idempotency-Key': crypto.randomUUID(),
@@ -760,15 +821,64 @@
 			if (!response.ok || !payload.job) {
 				throw new Error(payload.error?.message ?? '重新生成暂时无法提交。');
 			}
-			currentJob = payload.job;
+			const queuedJob: Job = {
+				...payload.job,
+				conversation_id: payload.job.conversation_id ?? activeConversationId,
+				images: [],
+				model: sourceJob.model,
+				params: sourceJob.params,
+				prompt: sourceJob.prompt,
+				requested_outputs: sourceJob.requested_outputs,
+				token_id: sourceJob.token_id
+			};
+			upsertConversationJob(queuedJob);
+			void scrollConversationToEnd();
 			message = '重新生成任务已进入队列。';
-			window.dispatchEvent(new CustomEvent('image-jobs-changed'));
-			void pollJob(payload.job.id);
+			window.dispatchEvent(new CustomEvent('image-conversations-changed'));
+			void pollConversation(activeConversationId);
 		} catch (caught) {
 			error = caught instanceof Error ? caught.message : '重新生成暂时无法提交。';
 		} finally {
 			actionBusy = '';
 		}
+	}
+
+	function addReferenceFiles(selected: File[]): void {
+		if (selected.length === 0) return;
+		if (!supportsEditing || maxReferenceImages === 0) {
+			error = '当前模型不支持参考图片，请切换支持图片编辑的模型。';
+			return;
+		}
+		if (references.length + selected.length > maxReferenceImages) {
+			error = `当前模型最多支持 ${maxReferenceImages} 张参考图片。`;
+			return;
+		}
+		for (const file of selected) {
+			if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+				error = `${file.name || '剪贴板图片'} 不是支持的 JPG、PNG 或 WEBP 格式。`;
+				return;
+			}
+			if (file.size > 10 * 1024 * 1024) {
+				error = `${file.name || '剪贴板图片'} 超过 10 MiB 的上传限制。`;
+				return;
+			}
+		}
+		const totalBytes = [...references.map((reference) => reference.file), ...selected].reduce(
+			(total, file) => total + file.size,
+			0
+		);
+		if (totalBytes > 50 * 1024 * 1024) {
+			error = '参考图片总大小不能超过 50 MiB。';
+			return;
+		}
+		const additions = selected.map((file) => ({
+			file,
+			previewUrl: URL.createObjectURL(file),
+			title: file.name
+		}));
+		replaceReferences([...references, ...additions]);
+		error = '';
+		message = `已添加 ${additions.length} 张参考图片。`;
 	}
 
 	function addFiles(event: Event, kind: 'reference' | 'mask'): void {
@@ -783,49 +893,34 @@
 				mask = candidate;
 			}
 		} else {
-			const usable = selected.filter((file) => {
-				if (file.size > 10 * 1024 * 1024) {
-					error = `${file.name} 超过 10 MiB 的上传限制。`;
-					return false;
-				}
-				return ['image/jpeg', 'image/png', 'image/webp'].includes(file.type);
-			});
-			const additions = usable.map((file) => ({
-				file,
-				previewUrl: URL.createObjectURL(file),
-				title: file.name
-			}));
-			const combined = [...references, ...additions];
-			const kept = combined.slice(0, maxReferenceImages);
-			for (const addition of additions) {
-				if (!kept.includes(addition)) URL.revokeObjectURL(addition.previewUrl);
-			}
-			if (kept.reduce((total, reference) => total + reference.file.size, 0) > 50 * 1024 * 1024) {
-				for (const addition of additions) URL.revokeObjectURL(addition.previewUrl);
-				error = '参考图片总大小不能超过 50 MiB。';
-			} else {
-				replaceReferences(kept);
-			}
+			addReferenceFiles(selected);
 		}
 		input.value = '';
 	}
 
+	function pasteReferenceImages(event: ClipboardEvent): void {
+		const pastedImages = Array.from(event.clipboardData?.items ?? [])
+			.filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+			.map((item) => item.getAsFile())
+			.filter((file): file is File => file !== null)
+			.map((file, index) => {
+				const extension = ({
+					'image/jpeg': 'jpg',
+					'image/png': 'png',
+					'image/webp': 'webp'
+				} as Record<string, string>)[file.type] ?? 'image';
+				return new File([file], `clipboard-${Date.now()}-${index + 1}.${extension}`, {
+					lastModified: file.lastModified,
+					type: file.type
+				});
+			});
+		if (pastedImages.length === 0) return;
+		event.preventDefault();
+		addReferenceFiles(pastedImages);
+	}
+
 	function removeReference(index: number): void {
 		replaceReferences(references.filter((_file, candidate) => candidate !== index));
-	}
-
-	function chooseOutputFormat(value: string): void {
-		outputFormat = value;
-		if (value === 'jpeg' && background === 'transparent') {
-			background = backgroundOptions.find((candidate) => candidate !== 'transparent') ?? '';
-		}
-	}
-
-	function chooseBackground(value: string): void {
-		background = value;
-		if (value === 'transparent' && outputFormat === 'jpeg') {
-			outputFormat = formatOptions.find((candidate) => candidate !== 'jpeg') ?? '';
-		}
 	}
 
 	async function submit(): Promise<void> {
@@ -845,17 +940,23 @@
 		error = '';
 		message = '';
 		try {
+			const conversationId = activeConversationId ?? crypto.randomUUID();
 			const form = new FormData();
 			const requestPayload = {
 				token_id: Number(selectedTokenId),
 				prompt: prompt.trim(),
 				model: selectedModel,
 				n,
-				...(qualityOptions.includes(quality) ? { quality } : {}),
-				...(size && isSelectedSizeAllowed(size) ? { size } : {}),
+				...(workbenchSettings.workbench_show_quality && qualityOptions.includes(quality)
+					? { quality }
+					: {}),
+				...(size &&
+					isSelectedSizeAllowed(size) &&
+					(sizePolicy !== null || workbenchSettings.workbench_show_resolution)
+					? { size }
+					: {}),
 				...(formatOptions.includes(outputFormat) ? { output_format: outputFormat } : {}),
 				...(supportsCompression ? { output_compression: outputCompression } : {}),
-				...(backgroundOptions.includes(background) ? { background } : {}),
 				...(references.length > 0 && inputFidelityOptions.includes(inputFidelity)
 					? { input_fidelity: inputFidelity }
 					: {})
@@ -873,6 +974,7 @@
 				body: form,
 				headers: {
 					'Idempotency-Key': crypto.randomUUID(),
+					'X-Conversation-Id': conversationId,
 					'X-CSRF-Token': me.csrf_token,
 					Origin: window.location.origin
 				}
@@ -884,14 +986,33 @@
 			if (!response.ok || !payload.job) {
 				throw new Error(payload.error?.message ?? '任务提交失败。');
 			}
-			lastSubmittedPrompt = requestPayload.prompt;
-			lastSubmittedModel = requestPayload.model;
-			lastSubmittedQuality = requestPayload.quality ?? '';
-			lastSubmittedSize = requestPayload.size ?? '';
-			lastSubmittedOutputFormat = requestPayload.output_format ?? '';
-			currentJob = payload.job;
+			const {
+				model: submittedModel,
+				n: requestedOutputs,
+				prompt: submittedPrompt,
+				token_id: tokenId,
+				...submittedParams
+			} = requestPayload;
+			const resolvedConversationId = payload.job.conversation_id ?? conversationId;
+			activeConversationId = resolvedConversationId;
+			upsertConversationJob({
+				...payload.job,
+				conversation_id: resolvedConversationId,
+				images: [],
+				model: submittedModel,
+				params: submittedParams,
+				prompt: submittedPrompt,
+				requested_outputs: requestedOutputs,
+				token_id: tokenId
+			});
+			void scrollConversationToEnd();
+			prompt = '';
+			replaceReferences([]);
+			mask = null;
+			onconversationchange(resolvedConversationId);
 			message = '任务已进入生成队列。';
-			void pollJob(payload.job.id);
+			window.dispatchEvent(new CustomEvent('image-conversations-changed'));
+			void pollConversation(resolvedConversationId);
 		} catch (caught) {
 			error = caught instanceof Error ? caught.message : '任务提交失败。';
 		} finally {
@@ -899,29 +1020,44 @@
 		}
 	}
 
-	async function pollJob(jobId: string): Promise<void> {
+	async function pollConversation(conversationId: string): Promise<void> {
 		if (pollTimer) clearTimeout(pollTimer);
+		pollTimer = undefined;
+		activePollingConversationId = conversationId;
 		try {
-			const response = await api(`/api/v1/jobs/${jobId}`);
-			const payload = await readApiJson<{ job?: Job; error?: { message?: string } }>(
+			const response = await api(`/api/v1/conversations/${conversationId}`);
+			const payload = await readApiJson<{
+				conversation?: { id: string; jobs: Job[] };
+				error?: { message?: string };
+			}>(
 				response,
-				'任务状态暂时不可用。'
+				'会话状态暂时不可用。'
 			);
-			if (!response.ok || !payload.job) {
-				throw new Error(payload.error?.message ?? '任务状态暂时不可用。');
+			if (!response.ok || !payload.conversation) {
+				throw new Error(payload.error?.message ?? '会话状态暂时不可用。');
 			}
-			currentJob = payload.job;
-			if (['queued', 'processing'].includes(currentJob.status)) {
-				pollTimer = setTimeout(() => void pollJob(jobId), 1_500);
-			} else if (currentJob.status === 'succeeded') {
-				message = '图片已生成。';
-				window.dispatchEvent(new CustomEvent('image-jobs-changed'));
+			if (activePollingConversationId !== conversationId) return;
+			replaceConversationJobs(payload.conversation.jobs);
+			const hasActiveJobs = payload.conversation.jobs.some((job) =>
+				['queued', 'processing'].includes(job.status)
+			);
+			if (hasActiveJobs) {
+				pollTimer = setTimeout(() => void pollConversation(conversationId), 1_500);
+			} else {
+				activePollingConversationId = '';
+				const failedJob = [...payload.conversation.jobs]
+					.reverse()
+					.find((job) => job.error?.message);
+				if (failedJob?.error?.message) error = failedJob.error.message;
+				else message = '图片已生成。';
+				window.dispatchEvent(new CustomEvent('image-conversations-changed'));
 				await refreshAccountStorage();
-			} else if (currentJob.error?.message) {
-				error = currentJob.error.message;
 			}
 		} catch (caught) {
-			error = caught instanceof Error ? caught.message : '任务状态读取失败。';
+			if (activePollingConversationId === conversationId) {
+				activePollingConversationId = '';
+				error = caught instanceof Error ? caught.message : '会话状态读取失败。';
+			}
 		}
 	}
 </script>
@@ -937,9 +1073,9 @@
 		<legend class="sr-only">图片生成工作区</legend>
 
 		<section class="studio-conversation" class:mobile-active={mobilePanel === 'create'}>
-			<div class="studio-messages">
+			<div class="studio-messages" bind:this={messagesContainer}>
 				<div class="studio-message-wrap">
-					{#if !currentJob}
+					{#if conversationJobs.length === 0}
 						<div class="studio-empty-canvas">
 							<span class="studio-empty-mark" aria-hidden="true"><WandSparkles size={24} /></span>
 							<p class="studio-eyebrow">NEW CREATION</p>
@@ -947,72 +1083,74 @@
 							<p>{selectedModelName || (loading ? '正在同步工作区' : '等待选择可用模型')}</p>
 						</div>
 					{:else}
-						<article class="studio-message">
-							<div class="studio-message-meta"><span>你</span><small>REQUEST</small></div>
-							<p class="studio-user-prompt">{lastSubmittedPrompt}</p>
-						</article>
+						{#each conversationJobs as job (job.id)}
+							<article class="studio-message">
+								<div class="studio-message-meta"><span>你</span><small>REQUEST</small></div>
+								<p class="studio-user-prompt">{job.prompt ?? '提示词已按保留策略清理'}</p>
+							</article>
 
-						<article class="studio-message">
-							<div class="studio-message-meta"><span>AI</span><small>{jobStatusLabel(currentJob.status)}</small></div>
-							<div class="studio-result">
-								<div class="studio-result-heading">
-									<div>
-										<strong>{lastSubmittedModel || selectedModelName || selectedModel}</strong>
-										<span>{currentJob.id}</span>
+							<article class="studio-message">
+								<div class="studio-message-meta"><span>AI</span><small>{jobStatusLabel(job.status)}</small></div>
+								<div class="studio-result">
+									<div class="studio-result-heading">
+										<div>
+											<strong>{job.model || selectedModelName || selectedModel}</strong>
+											<span>{job.id}</span>
+										</div>
+										<span class="studio-job-state" class:active={['queued', 'processing'].includes(job.status)}>
+											{#if ['queued', 'processing'].includes(job.status)}<LoaderCircle class="status-spin" size={14} />{/if}
+											{jobStatusLabel(job.status)}
+										</span>
 									</div>
-									<span class="studio-job-state" class:active={['queued', 'processing'].includes(currentJob.status)}>
-										{#if ['queued', 'processing'].includes(currentJob.status)}<LoaderCircle class="status-spin" size={14} />{/if}
-										{jobStatusLabel(currentJob.status)}
-									</span>
+
+									{#if job.status === 'succeeded' && job.images?.length}
+										<div class="studio-output-grid">
+											{#each job.images as image, index (image.id)}
+												<figure class="studio-output-card">
+													<div class="studio-output-media">
+														<img src={imageUrl(image.id)} alt={`生成图片 ${index + 1}`} />
+														<span>#{String(index + 1).padStart(2, '0')}</span>
+													</div>
+													<div class="studio-output-actions">
+														<button
+															type="button"
+															class:active={references.some((reference) => reference.sourceImageId === image.id)}
+															disabled={!canReferenceGenerated || actionBusy === 'edit'}
+															onclick={() => void referenceGeneratedImage(image.id, job.prompt ?? '历史生成图片')}
+														>
+															<ImagePlus aria-hidden="true" size={14} />
+															{references.some((reference) => reference.sourceImageId === image.id) ? '已引用此图片' : '引用图片继续编辑'}
+														</button>
+														<a href={resolve('/api/v1/images/[image_id]/content', { image_id: image.id })} download={`image-${image.id}.${extensionForMime(image.mime_type)}`} title="下载图片">
+															<Download aria-hidden="true" size={14} />下载
+														</a>
+													</div>
+													<figcaption>
+														<span>{image.width && image.height ? `${image.width} × ${image.height}` : typeof job.params?.size === 'string' ? job.params.size : 'AUTO'} · {mimeFormatLabel(image.mime_type, typeof job.params?.output_format === 'string' ? job.params.output_format : '')}</span>
+													</figcaption>
+												</figure>
+											{/each}
+										</div>
+										<div class="studio-result-footer">
+											<span>{typeof job.params?.quality === 'string' ? qualityLabel(job.params.quality) : '默认质量'} · {job.images.length} 张图片</span>
+											<button type="button" onclick={() => void regenerateJob(job)} disabled={actionBusy === 'regenerate'}>
+												<RefreshCw class={actionBusy === 'regenerate' ? 'status-spin' : undefined} aria-hidden="true" size={14} />重新生成
+											</button>
+										</div>
+									{:else if ['queued', 'processing'].includes(job.status)}
+										<div class="studio-generating-stage" role="status">
+											<LoaderCircle class="status-spin" aria-hidden="true" size={24} />
+											<span>{job.status === 'queued' ? '任务等待 Worker 领取' : '正在等待上游返回图片'}</span>
+										</div>
+									{:else if job.error?.message}
+										<div class="studio-result-error" role="alert">
+											<AlertTriangle aria-hidden="true" size={18} />
+											<span>{job.error.message}</span>
+										</div>
+									{/if}
 								</div>
-
-								{#if currentJob.status === 'succeeded' && currentJob.images?.length}
-									<div class="studio-output-grid">
-										{#each currentJob.images as image, index (image.id)}
-											<figure class="studio-output-card">
-												<div class="studio-output-media">
-													<img src={imageUrl(image.id)} alt={`生成图片 ${index + 1}`} />
-													<span>#{String(index + 1).padStart(2, '0')}</span>
-												</div>
-												<div class="studio-output-actions">
-													<button
-														type="button"
-														class:active={references.some((reference) => reference.sourceImageId === image.id)}
-														disabled={!canReferenceGenerated || actionBusy === 'edit'}
-														onclick={() => void referenceGeneratedImage(image.id, lastSubmittedPrompt || '上一张生成图片')}
-													>
-														<ImagePlus aria-hidden="true" size={14} />
-														{references.some((reference) => reference.sourceImageId === image.id) ? '已引用此图片' : '引用图片继续编辑'}
-													</button>
-													<a href={resolve('/api/v1/images/[image_id]/content', { image_id: image.id })} download={`image-${image.id}.${extensionForMime(image.mime_type)}`} title="下载图片">
-														<Download aria-hidden="true" size={14} />下载
-													</a>
-												</div>
-												<figcaption>
-													<span>{image.width && image.height ? `${image.width} × ${image.height}` : lastSubmittedSize || 'AUTO'} · {mimeFormatLabel(image.mime_type)}</span>
-												</figcaption>
-											</figure>
-										{/each}
-									</div>
-									<div class="studio-result-footer">
-										<span>{lastSubmittedQuality ? qualityLabel(lastSubmittedQuality) : '默认质量'} · {currentJob.images.length} 张图片</span>
-										<button type="button" onclick={() => void regenerateCurrent()} disabled={actionBusy === 'regenerate'}>
-											<RefreshCw class={actionBusy === 'regenerate' ? 'status-spin' : undefined} aria-hidden="true" size={14} />重新生成
-										</button>
-									</div>
-								{:else if ['queued', 'processing'].includes(currentJob.status)}
-									<div class="studio-generating-stage" role="status">
-										<LoaderCircle class="status-spin" aria-hidden="true" size={24} />
-										<span>{currentJob.status === 'queued' ? '任务等待 Worker 领取' : '正在等待上游返回图片'}</span>
-									</div>
-								{:else if currentJob.error?.message}
-									<div class="studio-result-error" role="alert">
-										<AlertTriangle aria-hidden="true" size={18} />
-										<span>{currentJob.error.message}</span>
-									</div>
-								{/if}
-							</div>
-						</article>
+							</article>
+						{/each}
 					{/if}
 				</div>
 			</div>
@@ -1046,7 +1184,7 @@
 						</div>
 					{/if}
 					<label class="sr-only" for="studio-prompt">提示词</label>
-					<textarea bind:this={promptInput} id="studio-prompt" rows="3" bind:value={prompt} placeholder={canEdit ? '描述需要修改的内容，例如：保留主体构图，将背景改为日落海岸……' : '描述你想生成的画面……'}></textarea>
+					<textarea bind:this={promptInput} id="studio-prompt" rows="3" bind:value={prompt} onpaste={pasteReferenceImages} placeholder={canEdit ? '描述需要修改的内容，例如：保留主体构图，将背景改为日落海岸……' : '描述你想生成的画面……'}></textarea>
 					<div class="studio-composer-bar">
 						<div class="studio-composer-tools">
 							<button type="button" class="studio-icon-button" onclick={() => fileInput?.click()} disabled={!supportsEditing || maxReferenceImages === 0 || references.length >= maxReferenceImages} aria-label="添加参考图片" title="添加参考图片"><Upload size={17} /></button>
@@ -1090,12 +1228,12 @@
 			<section class="studio-inspector-panel">
 				<div class="studio-panel-heading"><h2>生成参数</h2><span>{canEdit ? 'EDIT' : 'CREATE'}</span></div>
 
-				{#if qualityOptions.length}
+				{#if workbenchSettings.workbench_show_quality && qualityOptions.length}
 					<div class="studio-field">
 						<div class="studio-field-label"><strong>生成质量</strong><span>{quality.toUpperCase()}</span></div>
-							<div class="studio-segmented quality" role="group" aria-label="生成质量">
-								{#each qualityOptions as option (option)}
-									<button type="button" class:active={quality === option} aria-pressed={quality === option} onclick={() => (quality = option)}>
+						<div class="studio-segmented quality" role="group" aria-label="生成质量">
+							{#each qualityOptions as option (option)}
+								<button type="button" class:active={quality === option} aria-pressed={quality === option} onclick={() => (quality = option)}>
 									<strong>{qualityLabel(option)}</strong><small>{option.toUpperCase()}</small>
 								</button>
 							{/each}
@@ -1103,7 +1241,8 @@
 					</div>
 				{/if}
 
-					{#if sizePolicy}
+				{#if sizePolicy}
+					{#if workbenchSettings.workbench_show_resolution}
 						<div class="studio-field">
 							<div class="studio-field-label"><strong>分辨率</strong><span>{aspectRatio === 'auto' ? 'AUTO' : customSizeActive ? 'CUSTOM' : resolutionTier.toUpperCase()}</span></div>
 							<div class="studio-segmented resolution" role="group" aria-label="图片分辨率">
@@ -1120,17 +1259,19 @@
 								{/each}
 							</div>
 						</div>
+					{/if}
 
-						<div class="studio-field">
-							<div class="studio-field-label"><strong>画面比例</strong><span>{size && size !== 'auto' ? size : 'AUTO'}</span></div>
-							<div class="studio-size-grid">
-								{#each presetRatios as option (option)}
-									<button type="button" class:active={!customSizeActive && aspectRatio === option} aria-pressed={!customSizeActive && aspectRatio === option} onclick={() => chooseAspectRatio(option)}>
-										<strong>{option === 'auto' ? '不指定' : option}</strong>
-										<small>{option === 'auto' ? 'AUTO' : (presetSize(option)?.replace('x', ' × ') ?? 'N/A')}</small>
-									</button>
-								{/each}
-							</div>
+					<div class="studio-field">
+						<div class="studio-field-label"><strong>画面比例</strong><span>{size && size !== 'auto' ? size : 'AUTO'}</span></div>
+						<div class="studio-size-grid">
+							{#each presetRatios as option (option)}
+								<button type="button" class:active={!customSizeActive && aspectRatio === option} aria-pressed={!customSizeActive && aspectRatio === option} onclick={() => chooseAspectRatio(option)}>
+									<strong>{option === 'auto' ? '不指定' : option}</strong>
+									<small>{option === 'auto' ? 'AUTO' : (presetSize(option)?.replace('x', ' × ') ?? 'N/A')}</small>
+								</button>
+							{/each}
+						</div>
+						{#if workbenchSettings.workbench_show_custom_dimensions}
 							<div class="studio-dimension-editor">
 								<label for="image-width"><span>宽度</span><output>{customWidth}px</output></label>
 								<div><input id="image-width" type="range" min={sizePolicy.min_width} max={sizePolicy.max_width} step={sizePolicy.step} bind:value={customWidth} /><input aria-label="图片宽度" type="number" min={sizePolicy.min_width} max={sizePolicy.max_width} step={sizePolicy.step} bind:value={customWidth} /></div>
@@ -1139,34 +1280,25 @@
 								<button type="button" onclick={confirmCustomSize}>应用尺寸</button>
 								<p class:error={Boolean(sizeError)}>{sizeError || sizePolicyHint()}</p>
 							</div>
-						</div>
-					{:else if sizes.length}
-						<div class="studio-field">
-							<div class="studio-field-label"><strong>尺寸</strong><span>{size || 'AUTO'}</span></div>
-							<div class="studio-size-grid">
-								{#each sizes as option (option)}
-									<button type="button" class:active={size === option} aria-pressed={size === option} onclick={() => chooseSize(option, false)}>
-										<strong>{sizeRatioLabel(option)}</strong>
-										<small>{option === 'auto' ? 'AUTO' : option.replace('x', ' × ')}</small>
-									</button>
-								{/each}
-							</div>
-						</div>
-					{/if}
-
-				<div class="studio-inline-fields">
-					<div class="studio-field">
-						<label for="count"><strong>数量</strong><span>MAX {maxOutputs}</span></label>
-					<input id="count" type="number" min={minOutputs} max={maxOutputs} bind:value={n} />
+						{/if}
 					</div>
-					{#if backgroundOptions.length}
-						<div class="studio-field">
-							<label for="background"><strong>背景</strong><span>MODE</span></label>
-							<select id="background" value={background} onchange={(event) => chooseBackground(event.currentTarget.value)}>
-								{#each backgroundOptions as option (option)}<option value={option}>{backgroundLabel(option)}</option>{/each}
-							</select>
+				{:else if workbenchSettings.workbench_show_resolution && sizes.length}
+					<div class="studio-field">
+						<div class="studio-field-label"><strong>尺寸</strong><span>{size || 'AUTO'}</span></div>
+						<div class="studio-size-grid">
+							{#each sizes as option (option)}
+								<button type="button" class:active={size === option} aria-pressed={size === option} onclick={() => chooseSize(option, false)}>
+									<strong>{sizeRatioLabel(option)}</strong>
+									<small>{option === 'auto' ? 'AUTO' : option.replace('x', ' × ')}</small>
+								</button>
+							{/each}
 						</div>
-					{/if}
+					</div>
+				{/if}
+
+				<div class="studio-field">
+					<label for="count"><strong>数量</strong><span>MAX {maxOutputs}</span></label>
+					<input id="count" type="number" min={minOutputs} max={maxOutputs} bind:value={n} />
 				</div>
 
 				{#if formatOptions.length}
@@ -1174,7 +1306,7 @@
 						<div class="studio-field-label"><strong>图片格式</strong><span>{formatLabel(outputFormat)}</span></div>
 							<div class="studio-segmented formats" role="group" aria-label="图片格式">
 								{#each formatOptions as option (option)}
-									<button type="button" class:active={outputFormat === option} aria-pressed={outputFormat === option} onclick={() => chooseOutputFormat(option)}>{formatLabel(option)}</button>
+									<button type="button" class:active={outputFormat === option} aria-pressed={outputFormat === option} onclick={() => (outputFormat = option)}>{formatLabel(option)}</button>
 							{/each}
 						</div>
 					</div>

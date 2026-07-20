@@ -21,7 +21,11 @@ import {
 	type QuotaUpdate,
 	type SettingsPatch
 } from './schemas';
-import type { AdminSettings, AdminSettingsResponse } from './types';
+import type {
+	AdminSettings,
+	AdminSettingsResponse,
+	WorkbenchSettingsResponse
+} from './types';
 
 const SETTING_FIELDS = [
 	'default_quota_bytes',
@@ -30,7 +34,10 @@ const SETTING_FIELDS = [
 	'per_user_queued_limit',
 	'worker_concurrency',
 	'max_outputs_per_job',
-	'generation_service_paused'
+	'generation_service_paused',
+	'workbench_show_quality',
+	'workbench_show_resolution',
+	'workbench_show_custom_dimensions'
 ] as const;
 
 function invalidRequest(): AppError {
@@ -86,6 +93,9 @@ function settingsResponse(values: ReadonlyMap<string, unknown>, role: number, co
 		per_user_queued_limit: integerSetting(values, 'per_user_queued_limit', 0, Number.MAX_SAFE_INTEGER),
 		per_user_running_limit: integerSetting(values, 'per_user_running_limit', 0, Number.MAX_SAFE_INTEGER),
 		retention_days: integerSetting(values, 'retention_days', 0, 36500),
+		workbench_show_custom_dimensions: booleanSetting(values, 'workbench_show_custom_dimensions'),
+		workbench_show_quality: booleanSetting(values, 'workbench_show_quality'),
+		workbench_show_resolution: booleanSetting(values, 'workbench_show_resolution'),
 		worker_concurrency: integerSetting(values, 'worker_concurrency', 1, Number.MAX_SAFE_INTEGER)
 	};
 	if (role === USER_ROLES.SUPER_ADMIN) {
@@ -115,6 +125,25 @@ export class AdminService {
 	async getSettings(role: number): Promise<AdminSettingsResponse> {
 		try {
 			return settingsResponse((await this.repository.readSettings()).values, role, this.config);
+		} catch (error) {
+			repositoryError(error);
+		}
+	}
+
+	async getWorkbenchSettings(): Promise<WorkbenchSettingsResponse> {
+		try {
+			const settings = settingsResponse(
+				(await this.repository.readSettings()).values,
+				USER_ROLES.USER,
+				this.config
+			).settings;
+			return {
+				settings: {
+					workbench_show_custom_dimensions: settings.workbench_show_custom_dimensions,
+					workbench_show_quality: settings.workbench_show_quality,
+					workbench_show_resolution: settings.workbench_show_resolution
+				}
+			};
 		} catch (error) {
 			repositoryError(error);
 		}

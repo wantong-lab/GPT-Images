@@ -747,46 +747,6 @@ fieldset:disabled textarea {
 .model-enabled { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 .model-reservation small { color: var(--text-soft); font-size: 10px; font-weight: 400; }
 
-.modal-backdrop {
-	display: grid;
-	position: fixed;
-	inset: 0;
-	z-index: 50;
-	place-items: center;
-	background: rgba(17, 21, 18, 0.42);
-	padding: 18px;
-}
-
-.history-modal {
-	width: min(100%, 720px);
-	max-height: min(90vh, 760px);
-	overflow: auto;
-	border: 1px solid var(--border);
-	border-radius: 6px;
-	background: var(--surface);
-	box-shadow: 0 18px 50px rgba(17, 21, 18, 0.2);
-}
-
-.history-modal .panel-toolbar > div { min-width: 0; }
-.history-modal .panel-toolbar small { display: block; color: var(--text-soft); font-size: 9px; text-transform: uppercase; }
-.history-modal .panel-toolbar h2 { overflow: hidden; margin-top: 3px; text-overflow: ellipsis; white-space: nowrap; }
-.history-detail-meta { display: flex; flex-wrap: wrap; gap: 7px 14px; border-bottom: 1px solid var(--border); color: var(--text-soft); padding: 9px 16px; font-size: 10px; }
-.detail-prompt { margin: 0; border-bottom: 1px solid var(--border); color: var(--text-muted); padding: 14px 16px; font-size: 13px; line-height: 1.55; white-space: pre-wrap; }
-.detail-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1px; background: var(--border); padding: 1px 0; }
-.detail-images figure { min-width: 0; margin: 0; background: var(--surface); }
-.detail-images img { display: block; width: 100%; aspect-ratio: 1; background: var(--surface-subtle); object-fit: contain; }
-.detail-images figcaption { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--border); padding: 8px 10px; color: var(--text-soft); font-size: 9px; }
-.history-image-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; border-top: 1px solid var(--border); }
-.history-image-actions button,
-.history-image-actions a,
-.history-modal-footer button { min-height: 38px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border: 0; background: transparent; color: var(--text-muted); padding: 0 10px; font-size: 10px; text-decoration: none; cursor: pointer; }
-.history-image-actions button { border-right: 1px solid var(--border); }
-.history-image-actions button:hover,
-.history-image-actions a:hover,
-.history-modal-footer button:hover { background: var(--surface-subtle); color: var(--text); }
-.history-modal-footer { display: flex; justify-content: flex-end; border-top: 1px solid var(--border); }
-.history-modal-footer button { border-left: 1px solid var(--border); }
-
 /* Management console */
 .admin-page { max-width: 980px; margin-inline: auto; }
 .admin-page-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 24px; }
@@ -1221,6 +1181,11 @@ fieldset:disabled textarea {
 	border-bottom: 1px solid var(--studio-border);
 }
 
+.studio-history-item.active {
+	background: var(--studio-surface);
+	box-shadow: inset 2px 0 0 var(--studio-fg);
+}
+
 .studio-history-open {
 	width: 100%;
 	min-height: 66px;
@@ -1237,7 +1202,8 @@ fieldset:disabled textarea {
 }
 
 .studio-history-open:hover,
-.studio-history-item:focus-within .studio-history-open {
+.studio-history-item:focus-within .studio-history-open,
+.studio-history-item.active .studio-history-open {
 	background: var(--studio-surface);
 }
 
@@ -1343,13 +1309,15 @@ fieldset:disabled textarea {
 	max-width: 900px;
 	min-height: 100%;
 	display: flex;
-	justify-content: center;
+	justify-content: flex-start;
 	flex-direction: column;
 	margin: 0 auto;
 }
 
 .studio-empty-canvas {
+	min-height: 100%;
 	display: grid;
+	align-content: center;
 	justify-items: center;
 	color: var(--studio-muted);
 	text-align: center;
@@ -2265,10 +2233,6 @@ fieldset:disabled textarea {
 	color: var(--studio-danger);
 }
 
-.immersive-shell .modal-backdrop {
-	z-index: 100;
-}
-
 .immersive-shell .workspace-notice {
 	border-color: var(--studio-border);
 	border-radius: 2px;
@@ -2289,55 +2253,6 @@ fieldset:disabled textarea {
 
 .immersive-shell .status-error {
 	background: var(--studio-danger);
-}
-
-.immersive-shell .history-modal {
-	border-color: var(--studio-border-strong);
-	border-radius: 2px;
-	background: var(--studio-bg);
-	color: var(--studio-fg);
-}
-
-.immersive-shell .history-modal .panel-toolbar,
-.immersive-shell .detail-prompt {
-	border-color: var(--studio-border);
-	color: var(--studio-muted);
-}
-
-.immersive-shell .history-detail-meta,
-.immersive-shell .detail-images,
-.immersive-shell .detail-images figcaption,
-.immersive-shell .history-image-actions,
-.immersive-shell .history-modal-footer {
-	border-color: var(--studio-border);
-	color: var(--studio-meta);
-}
-
-.immersive-shell .detail-images {
-	background: var(--studio-border);
-}
-
-.immersive-shell .detail-images figure {
-	background: var(--studio-bg);
-}
-
-.immersive-shell .detail-images img {
-	background: var(--studio-surface);
-}
-
-.immersive-shell .history-image-actions button,
-.immersive-shell .history-image-actions a,
-.immersive-shell .history-modal-footer button {
-	border-color: var(--studio-border);
-	color: var(--studio-muted);
-	font-family: var(--studio-display);
-}
-
-.immersive-shell .history-image-actions button:hover,
-.immersive-shell .history-image-actions a:hover,
-.immersive-shell .history-modal-footer button:hover {
-	background: var(--studio-surface);
-	color: var(--studio-fg);
 }
 
 @media (max-width: 1120px) {

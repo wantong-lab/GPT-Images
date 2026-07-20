@@ -16,6 +16,7 @@ import {
 
 const userId = '11111111-1111-4111-8111-111111111111';
 const existingJobId = '22222222-2222-4222-8222-222222222222';
+const conversationId = '55555555-5555-4555-8555-555555555555';
 const sourceLeaseId = '44444444-4444-4444-8444-444444444444';
 const idempotencyKey = 'aaaaaaaa-1111-4111-a111-111111111111';
 const imageBytes = Buffer.from('validated-image-bytes');
@@ -50,6 +51,7 @@ const rawRequest = {
 
 function retrySource(status: 'failed' | 'succeeded' | 'uncertain' = 'failed') {
 	return {
+		conversationId,
 		id: existingJobId,
 		inputFiles: [
 			{
@@ -89,8 +91,9 @@ function retrySource(status: 'failed' | 'succeeded' | 'uncertain' = 'failed') {
 	};
 }
 
-function queuedJob(id = existingJobId) {
+function queuedJob(id = existingJobId, selectedConversationId = conversationId) {
 	return {
+		conversationId: selectedConversationId,
 		createdAt: new Date('2026-07-17T10:00:00.000Z'),
 		id,
 		reservationBytes: 104_857_600,
@@ -155,8 +158,8 @@ function createDependencies() {
 			findRetryIdempotent: vi.fn().mockResolvedValue({ kind: 'missing' }),
 			releaseRetrySourceLease: vi.fn().mockResolvedValue(true),
 			renewRetrySourceLease: vi.fn().mockResolvedValue(true),
-			submit: vi.fn().mockImplementation(async (input: { jobId: string }) => ({
-				job: queuedJob(input.jobId),
+			submit: vi.fn().mockImplementation(async (input: { conversationId: string | null; jobId: string }) => ({
+				job: queuedJob(input.jobId, input.conversationId ?? input.jobId),
 				kind: 'created' as const
 			}))
 		},
@@ -174,8 +177,9 @@ function createDependencies() {
 	} satisfies JobSubmissionServiceDependencies;
 }
 
-function submit(service: JobSubmissionService) {
+function submit(service: JobSubmissionService, selectedConversationId?: string) {
 	return service.submit({
+		...(selectedConversationId ? { conversationId: selectedConversationId } : {}),
 		idempotencyKey,
 		identity: { newApiUserId: 7, userId },
 		request: new Request('https://images.example.test/api/v1/jobs', { method: 'POST' }),
@@ -232,6 +236,7 @@ describe('JobSubmissionService', () => {
 		expect(dependencies.storage.openRead).toHaveBeenCalledOnce();
 		const submitted = dependencies.repository.submit.mock.calls[0]![0];
 		expect(submitted).toMatchObject({
+			conversationId,
 			idempotencyKey,
 			mode: 'edit',
 			retryOfJobId: existingJobId,
@@ -502,6 +507,7 @@ describe('JobSubmissionService', () => {
 			})
 		);
 		const repositoryInput = dependencies.repository.submit.mock.calls[0]![0];
+		expect(repositoryInput.conversationId).toBeNull();
 		expect(repositoryInput.inputFiles).toEqual([
 			expect.objectContaining({
 				height: 1,
@@ -517,6 +523,22 @@ describe('JobSubmissionService', () => {
 		expect(repositoryInput.requestFingerprint).toHaveLength(32);
 		expect(dependencies.enqueue).toHaveBeenCalledWith(result.job.id);
 		expect(dependencies.storage.delete).not.toHaveBeenCalled();
+	});
+
+	it('keeps a caller-provided conversation ID on a continued creation', async () => {
+		const service = new JobSubmissionService(dependencies);
+
+		await submit(service, conversationId);
+
+		expect(dependencies.repository.findIdempotent).toHaveBeenCalledWith(
+			userId,
+			idempotencyKey,
+			expect.any(Uint8Array),
+			conversationId
+		);
+		expect(dependencies.repository.submit).toHaveBeenCalledWith(
+			expect.objectContaining({ conversationId })
+		);
 	});
 
 	it('returns an idempotent replay before Token/policy checks and removes duplicate uploaded files', async () => {

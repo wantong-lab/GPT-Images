@@ -1,12 +1,12 @@
 {
 	"name": "openai-image-generator",
 	"private": true,
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"type": "module",
 	"scripts": {
 		"dev": "vite dev",
 		"build": "vite build",
-		"build:worker": "bun build worker/index.ts --target=node --packages=external --outdir=worker-dist",
+		"build:worker": "bun scripts/build-worker.ts",
 		"db:migrate": "bun run scripts/migrate.ts",
 		"start": "node build",
 		"worker": "node worker-dist/index.js",

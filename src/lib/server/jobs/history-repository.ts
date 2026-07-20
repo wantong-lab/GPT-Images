@@ -73,6 +73,35 @@ export interface HistoryPage {
 	nextCursor: HistoryCursor | null;
 }
 
+export interface HistoryConversationSummary {
+	conversationId: string;
+	createdAt: Date;
+	imageCount: number;
+	jobCount: number;
+	latestJobId: string;
+	model: string;
+	prompt: string | null;
+	status: ImageJobStatus;
+	updatedAt: Date;
+}
+
+export interface HistoryConversationJob extends HistoryJobSummary {
+	images: HistoryImage[];
+	params: Readonly<Record<string, unknown>> | null;
+	retryOfJobId: string | null;
+	tokenId: number;
+}
+
+export interface HistoryConversationDetail {
+	conversationId: string;
+	jobs: HistoryConversationJob[];
+}
+
+export interface HistoryConversationPage {
+	items: HistoryConversationSummary[];
+	nextCursor: HistoryCursor | null;
+}
+
 export interface HistoryAttempt {
 	attemptNumber: number;
 	billingStatus: 'found' | 'not_found' | 'pending' | null;
@@ -154,6 +183,23 @@ interface JobDetailRow extends JobSummaryRow {
 	token_id: string;
 }
 
+interface ConversationSummaryRow {
+	conversation_created_at: Date;
+	conversation_id: string;
+	conversation_updated_at: Date;
+	image_count: string;
+	job_count: string;
+	latest_job_id: string;
+	model: string;
+	prompt: string | null;
+	status: ImageJobStatus;
+	updated_cursor: string;
+}
+
+interface ConversationImageRow extends ImageRow {
+	job_id: string;
+}
+
 interface AttemptRow {
 	attempt_number: number;
 	billing_status: 'found' | 'not_found' | 'pending' | null;
@@ -211,6 +257,10 @@ interface DeleteJobRow {
 	id: string;
 	status: ImageJobStatus;
 	user_id: string;
+}
+
+interface DeleteConversationJobRow extends DeleteJobRow {
+	conversation_id: string;
 }
 
 function invalid(message: string): HistoryRepositoryError {
@@ -301,6 +351,20 @@ function mapSummary(row: JobSummaryRow): HistoryJobSummary {
 		reservationBytes: safeNumber(row.reservation_bytes, 'job reservation'),
 		status: historyStatus(row.status),
 		updatedAt: row.updated_at
+	};
+}
+
+function mapConversationSummary(row: ConversationSummaryRow): HistoryConversationSummary {
+	return {
+		conversationId: row.conversation_id,
+		createdAt: row.conversation_created_at,
+		imageCount: safeNumber(row.image_count, 'conversation image count'),
+		jobCount: safeNumber(row.job_count, 'conversation job count'),
+		latestJobId: row.latest_job_id,
+		model: row.model,
+		prompt: row.prompt,
+		status: historyStatus(row.status),
+		updatedAt: row.conversation_updated_at
 	};
 }
 
@@ -412,7 +476,7 @@ async function insertAudit(
 		reason?: string | null;
 		requestId: string;
 		targetId: string;
-		targetType: 'image' | 'job';
+		targetType: 'conversation' | 'image' | 'job';
 	}
 ): Promise<void> {
 	await client.query(
@@ -475,6 +539,132 @@ export class HistoryRepository {
 					nextCursor: last
 						? { createdAtCursor: historyCursorTimestamp(last.created_cursor), id: last.id }
 						: null
+			};
+		} catch (error) {
+			throw normalizeError(error);
+		}
+	}
+
+	async listConversations(input: Omit<ListHistoryInput, 'status'>): Promise<HistoryConversationPage> {
+		const userId = uuid(input.userId, 'userId');
+		const selectedLimit = limit(input.limit);
+		const after = input.after;
+		if (after) {
+			uuid(after.id, 'cursor id');
+			historyCursorTimestamp(after.createdAtCursor);
+		}
+		try {
+			const result = await this.pool.query<ConversationSummaryRow>(
+				`WITH image_counts AS (
+				   SELECT job_id, count(*)::bigint AS image_count
+				   FROM generated_images
+				   WHERE delete_state = 'active'
+				   GROUP BY job_id
+				 ), conversation_rollups AS (
+				   SELECT j.conversation_id,
+				          min(j.created_at) AS conversation_created_at,
+				          max(j.created_at) AS conversation_updated_at,
+				          count(*)::text AS job_count,
+				          COALESCE(sum(i.image_count), 0)::text AS image_count,
+				          COALESCE(
+				            (array_agg(j.id ORDER BY j.created_at DESC, j.id DESC)
+				               FILTER (WHERE j.status IN ('queued', 'processing')))[1],
+				            (array_agg(j.id ORDER BY j.created_at DESC, j.id DESC))[1]
+				          ) AS latest_job_id,
+				          COALESCE(
+				            (array_agg(j.status ORDER BY j.created_at DESC, j.id DESC)
+				               FILTER (WHERE j.status IN ('queued', 'processing')))[1],
+				            (array_agg(j.status ORDER BY j.created_at DESC, j.id DESC))[1]
+				          ) AS status,
+				          (array_agg(j.model ORDER BY j.created_at DESC, j.id DESC))[1] AS model,
+				          (array_agg(j.prompt ORDER BY j.created_at, j.id)
+				             FILTER (WHERE j.prompt IS NOT NULL))[1] AS prompt
+				   FROM image_jobs j
+				   LEFT JOIN image_counts i ON i.job_id = j.id
+				   WHERE j.user_id = $1 AND j.hidden_at IS NULL
+				   GROUP BY j.conversation_id
+				 )
+				 SELECT conversation_id, conversation_created_at, conversation_updated_at,
+				        job_count, image_count, latest_job_id, status, model, prompt,
+				        to_char(conversation_updated_at AT TIME ZONE 'UTC',
+				                'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_cursor
+				 FROM conversation_rollups
+				 WHERE $2::timestamptz IS NULL
+				    OR (conversation_updated_at, conversation_id) < ($2::timestamptz, $3::uuid)
+				 ORDER BY conversation_updated_at DESC, conversation_id DESC
+				 LIMIT $4`,
+				[userId, after?.createdAtCursor ?? null, after?.id ?? null, selectedLimit + 1]
+			);
+			const hasMore = result.rows.length > selectedLimit;
+			const rows = hasMore ? result.rows.slice(0, selectedLimit) : result.rows;
+			const last = hasMore ? rows.at(-1) : undefined;
+			return {
+				items: rows.map(mapConversationSummary),
+				nextCursor: last
+					? {
+						createdAtCursor: historyCursorTimestamp(last.updated_cursor),
+						id: last.conversation_id
+					}
+					: null
+			};
+		} catch (error) {
+			throw normalizeError(error);
+		}
+	}
+
+	async getConversation(
+		conversationIdValue: string,
+		userIdValue: string
+	): Promise<HistoryConversationDetail> {
+		const conversationId = uuid(conversationIdValue, 'conversationId');
+		const userId = uuid(userIdValue, 'userId');
+		try {
+			const [jobResult, imageResult] = await Promise.all([
+				this.pool.query<JobDetailRow>(
+					`SELECT j.id, j.status, j.mode, j.model, j.token_id::text, j.prompt, j.params,
+					        j.requested_outputs, j.reservation_bytes::text, j.retry_of_job_id,
+					        j.attempt_count, j.error_code, j.error_message, j.cancel_requested_at,
+					        j.finished_at, j.created_at, j.updated_at,
+					        to_char(j.created_at AT TIME ZONE 'UTC',
+					                'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_cursor,
+					        (SELECT count(*)::text FROM generated_images i
+					         WHERE i.job_id = j.id AND i.delete_state = 'active') AS image_count
+					 FROM image_jobs j
+					 WHERE j.conversation_id = $1 AND j.user_id = $2 AND j.hidden_at IS NULL
+					 ORDER BY j.created_at, j.id`,
+					[conversationId, userId]
+				),
+				this.pool.query<ConversationImageRow>(
+					`SELECT job_id, id, position, mime_type, size_bytes::text, width, height,
+					        sha256, expires_at, created_at
+					 FROM generated_images
+					 WHERE user_id = $1 AND delete_state = 'active'
+					   AND job_id IN (
+					     SELECT id FROM image_jobs
+					     WHERE conversation_id = $2 AND user_id = $1 AND hidden_at IS NULL
+					   )
+					 ORDER BY job_id, position`,
+					[userId, conversationId]
+				)
+			]);
+			if (jobResult.rows.length === 0) {
+				throw new HistoryRepositoryError('NOT_FOUND', 'Conversation was not found');
+			}
+			const imagesByJob = new Map<string, HistoryImage[]>();
+			for (const row of imageResult.rows) {
+				const images = imagesByJob.get(row.job_id) ?? [];
+				images.push(mapImage(row));
+				imagesByJob.set(row.job_id, images);
+			}
+			return {
+				conversationId,
+				jobs: jobResult.rows.map((row) => ({
+					...mapSummary(row),
+					images: imagesByJob.get(row.id) ?? [],
+					params: jsonObject(row.params),
+					retryOfJobId: row.retry_of_job_id,
+					tokenId: safeNumber(row.token_id, 'token ID')
+				}))
 			};
 		} catch (error) {
 			throw normalizeError(error);
@@ -725,6 +915,113 @@ export class HistoryRepository {
 					requestId: input.requestId,
 					targetId: jobId,
 					targetType: 'job'
+				});
+				return { alreadyPending: false, pendingFiles };
+			});
+		} catch (error) {
+			throw normalizeError(error);
+		}
+	}
+
+	async requestConversationDelete(input: {
+		actorUserId: string;
+		conversationId: string;
+		requestId: string;
+		userId: string;
+	}): Promise<DeleteRequestResult> {
+		const actorUserId = uuid(input.actorUserId, 'actorUserId');
+		const conversationId = uuid(input.conversationId, 'conversationId');
+		const userId = uuid(input.userId, 'userId');
+		if (input.requestId.length < 1 || input.requestId.length > 255) {
+			throw invalid('requestId is invalid');
+		}
+		const now = this.now();
+		try {
+			return await withTransaction(this.pool, async (client) => {
+				await lockUser(client, userId);
+				const jobResult = await client.query<DeleteConversationJobRow>(
+					`SELECT id, conversation_id, user_id, status, hidden_at
+					 FROM image_jobs
+					 WHERE conversation_id = $1 AND user_id = $2
+					 ORDER BY created_at, id
+					 FOR UPDATE`,
+					[conversationId, userId]
+				);
+				if (jobResult.rows.length === 0) {
+					throw new HistoryRepositoryError('NOT_FOUND', 'Conversation was not found');
+				}
+				const visible = jobResult.rows.filter((job) => job.hidden_at === null);
+				if (visible.some((job) => job.status === 'queued' || job.status === 'processing')) {
+					throw new HistoryRepositoryError('INVALID_STATE', 'Active conversation cannot be deleted');
+				}
+				const jobIds = jobResult.rows.map((job) => job.id);
+				if (visible.length === 0) {
+					const pending = await client.query<{ count: string }>(
+						`SELECT (
+						   (SELECT count(*) FROM generated_images
+						    WHERE job_id = ANY($1::uuid[]) AND delete_state <> 'deleted')
+						   +
+						   (SELECT count(*) FROM job_input_files
+						    WHERE job_id = ANY($1::uuid[]) AND delete_state <> 'deleted')
+						 )::text AS count`,
+						[jobIds]
+					);
+					return {
+						alreadyPending: true,
+						pendingFiles: safeNumber(
+							pending.rows[0]?.count ?? '0',
+							'pending file count'
+						)
+					};
+				}
+				await client.query(
+					`UPDATE image_jobs SET hidden_at = $3
+					 WHERE conversation_id = $1 AND user_id = $2 AND hidden_at IS NULL`,
+					[conversationId, userId, now]
+				);
+				await client.query(
+					`UPDATE generated_images
+					 SET delete_state = 'pending', next_cleanup_at = $2,
+					     cleanup_lease_id = NULL, cleanup_lease_expires_at = NULL,
+					     updated_at = $2
+					 WHERE job_id = ANY($1::uuid[]) AND delete_state IN ('active', 'error')`,
+					[jobIds, now]
+				);
+				await client.query(
+					`UPDATE job_input_files
+					 SET delete_state = 'pending', next_cleanup_at = $2,
+					     cleanup_lease_id = NULL, cleanup_lease_expires_at = NULL,
+					     updated_at = $2
+					 WHERE job_id = ANY($1::uuid[]) AND delete_state IN ('active', 'error')`,
+					[jobIds, now]
+				);
+				const pendingResult = await client.query<{ count: string }>(
+					`SELECT (
+					   (SELECT count(*) FROM generated_images
+					    WHERE job_id = ANY($1::uuid[]) AND delete_state <> 'deleted')
+					   +
+					   (SELECT count(*) FROM job_input_files
+					    WHERE job_id = ANY($1::uuid[]) AND delete_state <> 'deleted')
+					 )::text AS count`,
+					[jobIds]
+				);
+				const pendingFiles = safeNumber(
+					pendingResult.rows[0]?.count ?? '0',
+					'pending file count'
+				);
+				if (pendingFiles === 0) {
+					await client.query(
+						`UPDATE image_jobs SET prompt = NULL, params = NULL
+						 WHERE conversation_id = $1 AND user_id = $2 AND hidden_at IS NOT NULL`,
+						[conversationId, userId]
+					);
+				}
+				await insertAudit(client, {
+					action: 'conversation.delete',
+					actorUserId,
+					requestId: input.requestId,
+					targetId: conversationId,
+					targetType: 'conversation'
 				});
 				return { alreadyPending: false, pendingFiles };
 			});

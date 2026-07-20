@@ -64,6 +64,7 @@ describe('history, cancellation and cleanup integration', () => {
 	async function createJob(
 		userId: string,
 		options: {
+			conversationId?: string;
 			imageBytes?: number;
 			imageExpiresAt?: Date | null;
 			inputBytes?: number;
@@ -100,6 +101,12 @@ describe('history, cancellation and cleanup integration', () => {
 				baseNow
 			]
 		);
+		if (options.conversationId) {
+			await pool.query('UPDATE image_jobs SET conversation_id = $2 WHERE id = $1', [
+				jobId,
+				options.conversationId
+			]);
+		}
 
 		let imageId: string | null = null;
 		let imageKey: string | null = null;
@@ -285,6 +292,65 @@ describe('history, cancellation and cleanup integration', () => {
 		} while (after);
 
 		expect(seen).toEqual([newest.jobId, middle.jobId, oldest.jobId]);
+	});
+
+	it('groups ordered jobs into one persistent conversation and deletes it atomically', async () => {
+		const userId = await createUser();
+		const conversationId = randomUUID();
+		const first = await createJob(userId, { conversationId, imageBytes: 10 });
+		const second = await createJob(userId, { conversationId, imageBytes: 11 });
+		await pool.query(
+			`UPDATE image_jobs
+			 SET prompt = CASE id WHEN $1 THEN 'first conversation prompt' ELSE 'second prompt' END,
+			     created_at = CASE id WHEN $1 THEN $3::timestamptz ELSE $4::timestamptz END,
+			     updated_at = CASE id WHEN $1 THEN $3::timestamptz ELSE $4::timestamptz END
+			 WHERE id = ANY($2::uuid[])`,
+			[
+				first.jobId,
+				[first.jobId, second.jobId],
+				new Date(baseNow.getTime() - 1_000),
+				baseNow
+			]
+		);
+
+		const page = await history.listConversations({ userId });
+		expect(page.items).toEqual([
+			expect.objectContaining({
+				conversationId,
+				imageCount: 2,
+				jobCount: 2,
+				latestJobId: second.jobId,
+				prompt: 'first conversation prompt'
+			})
+		]);
+		await expect(history.getConversation(conversationId, userId)).resolves.toMatchObject({
+			conversationId,
+			jobs: [
+				{ id: first.jobId, prompt: 'first conversation prompt' },
+				{ id: second.jobId, prompt: 'second prompt' }
+			]
+		});
+
+		await expect(
+			history.requestConversationDelete({
+				actorUserId: userId,
+				conversationId,
+				requestId: 'req_conversation_delete',
+				userId
+			})
+		).resolves.toEqual({ alreadyPending: false, pendingFiles: 2 });
+		const hidden = await pool.query<{ hidden_count: string }>(
+			`SELECT count(*) FILTER (WHERE hidden_at IS NOT NULL)::text AS hidden_count
+			 FROM image_jobs WHERE conversation_id = $1 AND user_id = $2`,
+			[conversationId, userId]
+		);
+		expect(hidden.rows[0]?.hidden_count).toBe('2');
+		const audit = await pool.query<{ target_id: string; target_type: string }>(
+			`SELECT target_id, target_type FROM audit_logs
+			 WHERE request_id = 'req_conversation_delete'`,
+			[]
+		);
+		expect(audit.rows).toEqual([{ target_id: conversationId, target_type: 'conversation' }]);
 	});
 
 	it('cancels queued work atomically and only requests cancellation for processing work', async () => {

@@ -484,6 +484,7 @@ func bindImageWorkerRequestContext(c *gin.Context, req *http.Request) *http.Requ
 
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	req = bindImageWorkerRequestContext(c, req)
+	tokensKingdomRecovery := prepareTokensKingdomImageRecovery(c, req, info)
 	var client *http.Client
 	var err error
 	if info.ChannelSetting.Proxy != "" {
@@ -517,6 +518,13 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if tokensKingdomRecovery && isUnexpectedEOFError(err) {
+			recovered := recoverTokensKingdomImageResponse(c.Request.Context(), client, req, info, tokensKingdomRecoveryDelays)
+			if recovered != nil {
+				logger.LogInfo(c, "recovered image response from upstream history after unexpected EOF")
+				return recovered, nil
+			}
+		}
 		logger.LogError(c, "do request failed: "+err.Error())
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}

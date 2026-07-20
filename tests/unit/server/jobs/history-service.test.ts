@@ -8,6 +8,8 @@ import {
 	type HistoryJobSummary
 } from '$lib/server/jobs/history-repository';
 import {
+	conversationDetailJson,
+	conversationSummaryJson,
 	decodeHistoryCursor,
 	encodeHistoryCursor,
 	ImageHistoryService,
@@ -18,6 +20,7 @@ import {
 const userId = '11111111-1111-4111-8111-111111111111';
 const adminId = '22222222-2222-4222-8222-222222222222';
 const jobId = '33333333-3333-4333-8333-333333333333';
+const conversationId = '55555555-5555-4555-8555-555555555555';
 const imageId = '44444444-4444-4444-8444-444444444444';
 const key = `users/${userId}/${jobId}/${imageId}.png`;
 const now = new Date('2026-07-17T12:00:00.000Z');
@@ -74,10 +77,13 @@ function fixture() {
 	const repository = {
 		cancel: vi.fn(async () => ({ kind: 'cancelled' as const, status: 'cancelled' as const })),
 		get: vi.fn(),
+		getConversation: vi.fn(),
 		getAdminImage: vi.fn(async () => authorizedImage()),
 		getOwnedImage: vi.fn(async () => authorizedImage()),
 		list: vi.fn(),
+		listConversations: vi.fn(),
 		recordAdminImageAccess: vi.fn(async () => undefined),
+		requestConversationDelete: vi.fn(async () => ({ alreadyPending: false, pendingFiles: 3 })),
 		requestImageDelete: vi.fn(async () => ({ alreadyPending: false, pendingFiles: 1 })),
 		requestJobDelete: vi.fn(async () => ({ alreadyPending: false, pendingFiles: 2 }))
 	};
@@ -113,6 +119,74 @@ describe('history cursor', () => {
 });
 
 describe('ImageHistoryService', () => {
+	it('publishes conversation summaries and ordered job details without storage keys', async () => {
+		const current = fixture();
+		const summary = {
+			conversationId,
+			createdAt: now,
+			imageCount: 2,
+			jobCount: 2,
+			latestJobId: jobId,
+			model: 'gpt-image-1',
+			prompt: '连续创作一座未来城市',
+			status: 'succeeded' as const,
+			updatedAt: now
+		};
+		const job = {
+			...historySummary('连续创作一座未来城市'),
+			images: [
+				{
+					createdAt: now,
+					expiresAt: null,
+					height: 1024,
+					id: imageId,
+					mimeType: 'image/png',
+					position: 0,
+					sha256: 'a'.repeat(64),
+					sizeBytes: 3,
+					width: 1024
+				}
+			],
+			params: { output_format: 'png' },
+			retryOfJobId: null,
+			tokenId: 42
+		};
+		current.repository.listConversations.mockResolvedValueOnce({
+			items: [summary],
+			nextCursor: null
+		});
+		current.repository.getConversation.mockResolvedValueOnce({
+			conversationId,
+			jobs: [job]
+		});
+
+		await expect(current.service.listConversations({ userId })).resolves.toEqual({
+			conversations: [conversationSummaryJson(summary)],
+			nextCursor: null
+		});
+		const detail = await current.service.getConversation(conversationId, userId);
+		expect(detail).toEqual(conversationDetailJson({ conversationId, jobs: [job] }));
+		expect(JSON.stringify(detail)).not.toContain('storageKey');
+	});
+
+	it('deletes a complete conversation through one owner-scoped repository transaction', async () => {
+		const current = fixture();
+
+		await expect(
+			current.service.deleteConversation({
+				conversationId,
+				requestId: 'req_delete_conversation',
+				userId
+			})
+		).resolves.toEqual({ pendingFiles: 3 });
+		expect(current.repository.requestConversationDelete).toHaveBeenCalledWith({
+			actorUserId: userId,
+			conversationId,
+			requestId: 'req_delete_conversation',
+			userId
+		});
+	});
+
 	it('publishes a bounded title from the first non-empty prompt line without exposing the prompt', () => {
 		const titled = historySummaryJson(historySummary('\n \t\n  未来主义   海边\t美术馆  \n不应进入标题'));
 		expect(titled).toMatchObject({ model: 'gpt-image-1', title: '未来主义 海边 美术馆' });

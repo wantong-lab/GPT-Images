@@ -20,6 +20,11 @@ import {
 } from '../../../../src/routes/api/v1/admin/images/[image_id]/content/+server';
 import { DELETE as deleteImage } from '../../../../src/routes/api/v1/images/[image_id]/+server';
 import { GET as getImage } from '../../../../src/routes/api/v1/images/[image_id]/content/+server';
+import { GET as listConversations } from '../../../../src/routes/api/v1/conversations/+server';
+import {
+	DELETE as deleteConversation,
+	GET as getConversation
+} from '../../../../src/routes/api/v1/conversations/[conversation_id]/+server';
 import { GET as listJobs } from '../../../../src/routes/api/v1/jobs/+server';
 import {
 	DELETE as deleteJob,
@@ -38,6 +43,7 @@ const USER_ID = '11111111-1111-4111-8111-111111111111';
 const ADMIN_ID = '22222222-2222-4222-8222-222222222222';
 const FOREIGN_USER_ID = '33333333-3333-4333-8333-333333333333';
 const JOB_ID = '44444444-4444-4444-8444-444444444444';
+const CONVERSATION_ID = '99999999-9999-4999-8999-999999999999';
 const IMAGE_ID = '55555555-5555-4555-8555-555555555555';
 const PERMIT = 'p'.repeat(43);
 const SHA256 = 'a'.repeat(64);
@@ -86,11 +92,25 @@ function serviceFixture() {
 			permit: PERMIT
 		})),
 		deleteImage: vi.fn(async () => undefined),
+		deleteConversation: vi.fn(async () => ({ pendingFiles: 4 })),
 		deleteJob: vi.fn(async () => ({ pendingFiles: 2 })),
 		get: vi.fn(async () => ({ id: JOB_ID, images: [], status: 'succeeded' })),
+		getConversation: vi.fn(async () => ({ id: CONVERSATION_ID, jobs: [{ id: JOB_ID }] })),
 		list: vi.fn(async () => ({
 			jobs: [{ id: JOB_ID, status: 'succeeded', title: '未来主义海边美术馆' }],
 			nextCursor: 'next_cursor'
+		})),
+		listConversations: vi.fn(async () => ({
+			conversations: [
+				{
+					id: CONVERSATION_ID,
+					image_count: 2,
+					job_count: 2,
+					latest_job_id: JOB_ID,
+					title: '未来主义海边美术馆'
+				}
+			],
+			nextCursor: 'next_conversation_cursor'
 		})),
 		openAdminImage: vi.fn(async () => ({
 			image: authorizedImage(FOREIGN_USER_ID),
@@ -109,6 +129,7 @@ let service: HistoryServiceMock;
 interface RetryRouteResult {
 	readonly disposition: 'created' | 'replayed';
 	readonly job: {
+		readonly conversationId: string;
 		readonly createdAt: Date;
 		readonly id: string;
 		readonly reservationBytes: number;
@@ -120,6 +141,7 @@ function submissionServiceFixture() {
 	const result = async (): Promise<RetryRouteResult> => ({
 		disposition: 'created' as const,
 		job: {
+			conversationId: CONVERSATION_ID,
 			createdAt: new Date('2026-07-17T12:00:00.123Z'),
 			id: '99999999-9999-4999-8999-999999999999',
 			reservationBytes: 8_388_608,
@@ -246,10 +268,11 @@ describe('POST /api/v1/jobs/{job_id}/retry', () => {
 		['created', 202],
 		['replayed', 200]
 	] as const)('returns a %s retry with status %i', async (disposition, status) => {
-		submissionService.retry.mockResolvedValueOnce({
-			disposition,
-			job: {
-				createdAt: new Date('2026-07-17T12:00:00.123Z'),
+			submissionService.retry.mockResolvedValueOnce({
+				disposition,
+				job: {
+					conversationId: CONVERSATION_ID,
+					createdAt: new Date('2026-07-17T12:00:00.123Z'),
 				id: '99999999-9999-4999-8999-999999999999',
 				reservationBytes: 8_388_608,
 				status: 'queued'
@@ -266,9 +289,10 @@ describe('POST /api/v1/jobs/{job_id}/retry', () => {
 
 		expect(response.status).toBe(status);
 		expect(response.headers.get('Cache-Control')).toBe('no-store');
-		expect(await response.json()).toEqual({
-			job: {
-				created_at: '2026-07-17T12:00:00.123Z',
+			expect(await response.json()).toEqual({
+				job: {
+					conversation_id: CONVERSATION_ID,
+					created_at: '2026-07-17T12:00:00.123Z',
 				id: '99999999-9999-4999-8999-999999999999',
 				reserved_bytes: 8_388_608,
 				status: 'queued'
@@ -357,10 +381,11 @@ describe('POST /api/v1/jobs/{job_id}/regenerate', () => {
 		['created', 202],
 		['replayed', 200]
 	] as const)('returns a %s regenerated job with status %i', async (disposition, status) => {
-		submissionService.regenerate.mockResolvedValueOnce({
-			disposition,
-			job: {
-				createdAt: new Date('2026-07-17T12:00:00.123Z'),
+			submissionService.regenerate.mockResolvedValueOnce({
+				disposition,
+				job: {
+					conversationId: CONVERSATION_ID,
+					createdAt: new Date('2026-07-17T12:00:00.123Z'),
 				id: '99999999-9999-4999-8999-999999999999',
 				reservationBytes: 8_388_608,
 				status: 'queued'
@@ -377,9 +402,10 @@ describe('POST /api/v1/jobs/{job_id}/regenerate', () => {
 
 		expect(response.status).toBe(status);
 		expect(response.headers.get('Cache-Control')).toBe('no-store');
-		expect(await response.json()).toEqual({
-			job: {
-				created_at: '2026-07-17T12:00:00.123Z',
+			expect(await response.json()).toEqual({
+				job: {
+					conversation_id: CONVERSATION_ID,
+					created_at: '2026-07-17T12:00:00.123Z',
 				id: '99999999-9999-4999-8999-999999999999',
 				reserved_bytes: 8_388_608,
 				status: 'queued'
@@ -480,6 +506,82 @@ describe('GET /api/v1/jobs', () => {
 		await expectError(response, 400, 'INVALID_REQUEST');
 		expect(service.list).not.toHaveBeenCalled();
 	});
+});
+
+describe('conversation history routes', () => {
+	it('lists one history record per authenticated conversation', async () => {
+		const response = await listConversations(
+			readEvent({
+				path: '/api/v1/conversations',
+				query: '?cursor=conversation_cursor&limit=30'
+			}) as never
+		);
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({
+			conversations: [
+				{
+					id: CONVERSATION_ID,
+					image_count: 2,
+					job_count: 2,
+					latest_job_id: JOB_ID,
+					title: '未来主义海边美术馆'
+				}
+			],
+			next_cursor: 'next_conversation_cursor'
+		});
+		expect(service.listConversations).toHaveBeenCalledWith({
+			cursor: 'conversation_cursor',
+			limit: 30,
+			userId: USER_ID
+		});
+	});
+
+	it('loads every ordered turn from one owner-scoped conversation', async () => {
+		const response = await getConversation(
+			readEvent({
+				params: { conversation_id: CONVERSATION_ID },
+				path: `/api/v1/conversations/${CONVERSATION_ID}`
+			}) as never
+		);
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({
+			conversation: { id: CONVERSATION_ID, jobs: [{ id: JOB_ID }] }
+		});
+		expect(service.getConversation).toHaveBeenCalledWith(CONVERSATION_ID, USER_ID);
+	});
+
+	it('deletes the complete conversation with owner CSRF binding', async () => {
+		const response = await deleteConversation(
+			mutationEvent({
+				method: 'DELETE',
+				params: { conversation_id: CONVERSATION_ID },
+				path: `/api/v1/conversations/${CONVERSATION_ID}`
+			}) as never
+		);
+
+		expect(response.status).toBe(202);
+		expect(await response.json()).toEqual({
+			deletion: { pending_files: 4, status: 'pending' }
+		});
+		expect(service.deleteConversation).toHaveBeenCalledWith({
+			conversationId: CONVERSATION_ID,
+			requestId: 'req_history_route',
+			userId: USER_ID
+		});
+	});
+
+	it.each(['?limit=0', '?limit=01', '?status=succeeded', '?limit=1&limit=2'])(
+		'rejects invalid conversation list query %s before lookup',
+		async (query) => {
+			const response = await listConversations(
+				readEvent({ path: '/api/v1/conversations', query }) as never
+			);
+			await expectError(response, 400, 'INVALID_REQUEST');
+			expect(service.listConversations).not.toHaveBeenCalled();
+		}
+	);
 });
 
 describe('GET /api/v1/jobs/{job_id}', () => {

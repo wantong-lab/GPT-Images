@@ -44,6 +44,7 @@ function submissionInput(
 	overrides: Partial<SubmitImageJobInput> = {}
 ): SubmitImageJobInput {
 	return {
+		conversationId: overrides.conversationId ?? randomUUID(),
 		expectedModelCapabilities: MODEL_CAPABILITIES,
 		idempotencyKey: randomUUID(),
 		inputFiles: [],
@@ -448,10 +449,16 @@ describe('image job submission repository', () => {
 	it('serializes equal idempotency keys into one job and one reservation', async () => {
 		const userId = await createUser();
 		const idempotencyKey = randomUUID();
+		const conversationId = randomUUID();
 		const requestFingerprint = fingerprint(5);
 		const attempts = Array.from({ length: 12 }, () =>
 			repository.submit(
-				submissionInput(userId, { idempotencyKey, requestFingerprint, jobId: randomUUID() })
+				submissionInput(userId, {
+					conversationId,
+					idempotencyKey,
+					jobId: randomUUID(),
+					requestFingerprint
+				})
 			)
 		);
 
@@ -477,15 +484,38 @@ describe('image job submission repository', () => {
 		const userId = await createUser();
 		const input = submissionInput(userId, { requestFingerprint: fingerprint(51) });
 		await expect(
-			repository.findIdempotent(userId, input.idempotencyKey, input.requestFingerprint)
+			repository.findIdempotent(
+				userId,
+				input.idempotencyKey,
+				input.requestFingerprint,
+				input.conversationId
+			)
 		).resolves.toEqual({ kind: 'missing' });
 
 		const created = await repository.submit(input);
 		await expect(
-			repository.findIdempotent(userId, input.idempotencyKey, input.requestFingerprint)
+			repository.findIdempotent(
+				userId,
+				input.idempotencyKey,
+				input.requestFingerprint,
+				input.conversationId
+			)
 		).resolves.toMatchObject({ kind: 'match', job: { id: created.job.id } });
 		await expect(
-			repository.findIdempotent(userId, input.idempotencyKey, fingerprint(52))
+			repository.findIdempotent(
+				userId,
+				input.idempotencyKey,
+				fingerprint(52),
+				input.conversationId
+			)
+		).resolves.toEqual({ kind: 'conflict' });
+		await expect(
+			repository.findIdempotent(
+				userId,
+				input.idempotencyKey,
+				input.requestFingerprint,
+				randomUUID()
+			)
 		).resolves.toEqual({ kind: 'conflict' });
 	});
 
@@ -703,6 +733,7 @@ describe('image job submission repository', () => {
 		await expect(
 			repository.submit(
 				submissionInput(userId, {
+					conversationId: input.conversationId,
 					idempotencyKey: input.idempotencyKey,
 					requestFingerprint: input.requestFingerprint
 				})

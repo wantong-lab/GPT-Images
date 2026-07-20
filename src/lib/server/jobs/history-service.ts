@@ -11,6 +11,9 @@ import {
 	type CancelJobResult,
 	type HistoryAttempt,
 	type HistoryCursor,
+	type HistoryConversationDetail,
+	type HistoryConversationJob,
+	type HistoryConversationSummary,
 	type HistoryImage,
 	type HistoryJobDetail,
 	type HistoryJobSummary,
@@ -191,6 +194,42 @@ export function historyDetailJson(job: HistoryJobDetail): Record<string, unknown
 	};
 }
 
+export function conversationSummaryJson(
+	conversation: HistoryConversationSummary
+): Record<string, unknown> {
+	return {
+		created_at: conversation.createdAt.toISOString(),
+		id: conversation.conversationId,
+		image_count: conversation.imageCount,
+		job_count: conversation.jobCount,
+		latest_job_id: conversation.latestJobId,
+		model: conversation.model,
+		status: conversation.status,
+		title: historyTitle(conversation.prompt),
+		updated_at: conversation.updatedAt.toISOString()
+	};
+}
+
+function conversationJobJson(job: HistoryConversationJob): Record<string, unknown> {
+	return {
+		...historySummaryJson(job),
+		images: job.images.map(imageJson),
+		params: job.params,
+		prompt: job.prompt,
+		retry_of_job_id: job.retryOfJobId,
+		token_id: job.tokenId
+	};
+}
+
+export function conversationDetailJson(
+	conversation: HistoryConversationDetail
+): Record<string, unknown> {
+	return {
+		id: conversation.conversationId,
+		jobs: conversation.jobs.map(conversationJobJson)
+	};
+}
+
 function permitKey(permit: string): string {
 	return `${ADMIN_PERMIT_PREFIX}${createHash('sha256').update(permit, 'utf8').digest('hex')}`;
 }
@@ -280,6 +319,36 @@ export class ImageHistoryService {
 		}
 	}
 
+	async listConversations(input: {
+		cursor?: string;
+		limit?: number;
+		userId: string;
+	}): Promise<{ conversations: Record<string, unknown>[]; nextCursor: string | null }> {
+		try {
+			const page = await this.#repository.listConversations({
+				after: decodeHistoryCursor(input.cursor ?? null),
+				limit: input.limit,
+				userId: input.userId
+			});
+			return {
+				conversations: page.items.map(conversationSummaryJson),
+				nextCursor: page.nextCursor ? encodeHistoryCursor(page.nextCursor) : null
+			};
+		} catch (error) {
+			throwMapped(error);
+		}
+	}
+
+	async getConversation(conversationId: string, userId: string): Promise<Record<string, unknown>> {
+		try {
+			return conversationDetailJson(
+				await this.#repository.getConversation(conversationId, userId)
+			);
+		} catch (error) {
+			throwMapped(error);
+		}
+	}
+
 	async get(jobId: string, userId: string): Promise<Record<string, unknown>> {
 		try {
 			return historyDetailJson(await this.#repository.get(jobId, userId));
@@ -313,6 +382,27 @@ export class ImageHistoryService {
 			const result = await this.#repository.requestJobDelete({
 				actorUserId: input.userId,
 				jobId: input.jobId,
+				requestId: input.requestId,
+				userId: input.userId
+			});
+			if (result.alreadyPending) {
+				throw new AppError('DELETE_PENDING', '删除操作正在处理中。', 409);
+			}
+			return { pendingFiles: result.pendingFiles };
+		} catch (error) {
+			throwMapped(error);
+		}
+	}
+
+	async deleteConversation(input: {
+		conversationId: string;
+		requestId: string;
+		userId: string;
+	}): Promise<{ pendingFiles: number }> {
+		try {
+			const result = await this.#repository.requestConversationDelete({
+				actorUserId: input.userId,
+				conversationId: input.conversationId,
 				requestId: input.requestId,
 				userId: input.userId
 			});

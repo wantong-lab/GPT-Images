@@ -13,6 +13,9 @@ export const settingsPatchSchema = z
 		per_user_queued_limit: z.number().int().nonnegative().safe(),
 		per_user_running_limit: z.number().int().nonnegative().safe(),
 		retention_days: z.number().int().min(0).max(36500),
+		workbench_show_custom_dimensions: z.boolean(),
+		workbench_show_quality: z.boolean(),
+		workbench_show_resolution: z.boolean(),
 		worker_concurrency: z.number().int().min(1).safe()
 	})
 	.partial()
